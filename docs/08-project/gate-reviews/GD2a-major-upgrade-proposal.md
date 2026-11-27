@@ -40,5 +40,15 @@ Mốc đối chiếu hiện tại: **`2026-11-27`** (bản ưu tiên ≥ 2 tuầ
   3. **Next.js `16.4.6` Turbopack** crash `PostCssTransformedAsset` (`node process exited before we could connect to it with exit status: 0`) khi `apps/web/postcss.config.mjs` dùng cú pháp mảng `plugins: ["@tailwindcss/postcss"]` → đã chuyển sang cú pháp object `plugins: { "@tailwindcss/postcss": {} }`, Turbopack biên dịch thành công (`Compiled successfully in 3.4s`).
 - **Kết quả kiểm tra cục bộ sau nâng cấp Nhóm (a):** `pnpm audit --audit-level=high` (`0` high/critical), `pnpm build`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm audit:deps`, `pnpm test:unit` (`4/4`), `pnpm test:integration` (`3` files / `13/13`), smoke test 4 dịch vụ (`api`, `gateway`, `worker`, `web`) đều pass.
 
-### 2.2 Nhóm (b): `NestJS 12`
-*(Chưa chạy — tiến hành ngay sau commit Nhóm (a).)*
+### 2.2 Nhóm (b): `NestJS 12.5.0` (`@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express`) (**ĐÃ CHẠY & PASS**)
+- **Ghi nhận thực tế:**
+  - Cố định đúng phiên bản `12.5.0` (`2026-11-12`, ≥ 2 tuần) thay vì `12.6.3` (`2026-11-26`, mới 1 ngày).
+  - Tương thích hoàn toàn với `TypeScript 5.9.3` (`experimentalDecorators` + `emitDecoratorMetadata` + `NodeNext`), `DatabaseService.onModuleInit` (`assertNonBypassRlsConnection`), `OnModuleDestroy` và `OutboxService`.
+- **Kết quả kiểm tra cục bộ sau nâng cấp Nhóm (b):** `pnpm audit --audit-level=high` (`0` high/critical), `pnpm build`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm audit:deps`, `pnpm test:unit` (`4/4`), `pnpm test:integration` (`3` files / `13/13`), smoke test 4 dịch vụ (`api`, `gateway`, `worker`, `web`) đều pass.
+
+### 2.3 Đánh giá `Vitest 5.1.0` *(kiểm chứng sau khi (a) và (b) ổn định)*
+- **Lý do cụ thể cân nhắc nâng `vitest` từ `3.2.7` lên `5.1.0` (phát hành `2026-11-02`, 25 ngày tuổi):**
+  1. `vitest 5.1.0` bỏ `tinypool` khỏi dependency trực tiếp (giảm phụ thuộc vào `overrides.tinypool` để vá CVE critical trên Vitest 3).
+  2. Bật `clearMocks: true` mặc định, tránh rò rỉ trạng thái mock giữa các test case trước khi viết hàng loạt unit test Auth/RBAC ở GĐ2b–GĐ5.
+  3. Hiện repo chỉ có `5` tệp test (`2` unit + `3` integration), chi phí thử và chuyển đổi gần như bằng 0.
+- **Rủi ro cần thử nghiệm:** Yêu cầu `vite >= 6.4.0` peer dependency; phải chạy lại toàn bộ `unit`, `integration` (Testcontainers), `audit --audit-level=high`. *(Đang thử nghiệm và chốt kết quả ngay sau bước này.)*

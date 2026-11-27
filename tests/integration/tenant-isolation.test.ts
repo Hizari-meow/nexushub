@@ -156,6 +156,12 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
     }
   });
 
+  it("denies app_rls_user from executing ensure_messages_partitions", async () => {
+    await expect(env.appPool.query(`SELECT public.ensure_messages_partitions(1)`)).rejects.toThrow(
+      /permission denied for function ensure_messages_partitions/,
+    );
+  });
+
   it("confirms workspaces catalog remains queryable by app_rls_user", async () => {
     const r = await env.appPool.query(`SELECT id FROM workspaces ORDER BY slug ASC`);
     expect(r.rows.length).toBeGreaterThanOrEqual(2);

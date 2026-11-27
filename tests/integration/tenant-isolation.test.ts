@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
+  assertNonBypassRlsConnection,
   channels,
   channelMembers,
   channelSequences,
@@ -228,5 +229,19 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
       [outboxRowId],
     );
     expect(historicalRead.rows).toHaveLength(0);
+  });
+
+  it("refuses startup connection when role is SUPERUSER or BYPASSRLS and accepts app/worker roles", async () => {
+    await expect(assertNonBypassRlsConnection(env.appPool, "app_rls_user")).resolves.toEqual({
+      roleName: "app_rls_user",
+    });
+    await expect(
+      assertNonBypassRlsConnection(env.workerPool, "worker_system_user"),
+    ).resolves.toEqual({
+      roleName: "worker_system_user",
+    });
+    await expect(assertNonBypassRlsConnection(env.ownerPool)).rejects.toThrow(
+      /SUPERUSER and BYPASSRLS bypass FORCE ROW LEVEL SECURITY/,
+    );
   });
 });

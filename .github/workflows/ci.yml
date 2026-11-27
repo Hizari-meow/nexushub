@@ -36,11 +36,11 @@ jobs:
       - name: Lint & Format check
         run: pnpm lint && pnpm format:check
 
+      - name: Build all packages & apps (must precede typecheck/vitest on clean checkout)
+        run: pnpm build
+
       - name: Typecheck
         run: pnpm typecheck
-
-      - name: Build all packages & apps (required before Vitest imports dist/*)
-        run: pnpm build
 
       - name: Unit tests
         run: pnpm test:unit

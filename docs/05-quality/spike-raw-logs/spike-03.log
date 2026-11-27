@@ -1,0 +1,88 @@
+=== SPIKE-03 START ===
+{
+  "scenario": "A_REVOKE_WHILE_SEARCHING_1500MS_LAG",
+  "iterations": 20,
+  "totalLeaksAfterRevoke": 0,
+  "indexConvergenceLagMs": {
+    "count": 20,
+    "p50": 1616,
+    "p95": 1621,
+    "p99": 1632,
+    "max": 1632
+  },
+  "pass": true
+}
+{
+  "scenario": "B_OUT_OF_ORDER_DELETE_BEFORE_UPDATE",
+  "iterations": 20,
+  "resurrectedCount": 0,
+  "pass": true
+}
+{
+  "scenario": "C_PAGINATION_AFTER_ACL_POST_CHECK",
+  "validTotalInDb": 10,
+  "staleFilteredOutRatio": "30/40 (75%)",
+  "naive_1x": {
+    "page1ItemsReturned": 0,
+    "latencyMs": {
+      "count": 20,
+      "p50": 6.4,
+      "p95": 8.42,
+      "p99": 9.28,
+      "max": 9.28
+    }
+  },
+  "oversample_4x": {
+    "page1ItemsReturned": 10,
+    "latencyMs": {
+      "count": 20,
+      "p50": 7.28,
+      "p95": 8.25,
+      "p99": 9.71,
+      "max": 9.71
+    }
+  }
+}
+{
+  "scenario": "D_VIETNAMESE_AND_D_STROKE",
+  "results": [
+    {
+      "query": "quy trinh dieu phoi",
+      "desc": "Không dấu + chữ đ->d",
+      "rawMeiliMatched": true,
+      "withFoldedFieldMatched": true
+    },
+    {
+      "query": "duong dai",
+      "desc": "Chữ đ->d + dấu",
+      "rawMeiliMatched": true,
+      "withFoldedFieldMatched": true
+    },
+    {
+      "query": "da nang",
+      "desc": "Chữ Đ hoa -> d",
+      "rawMeiliMatched": true,
+      "withFoldedFieldMatched": true
+    },
+    {
+      "query": "trien kah",
+      "desc": "Không dấu + typo nhẹ",
+      "rawMeiliMatched": true,
+      "withFoldedFieldMatched": true
+    },
+    {
+      "query": "danh gia dinh ky",
+      "desc": "Nhiều chữ đ trong cụm",
+      "rawMeiliMatched": true,
+      "withFoldedFieldMatched": true
+    }
+  ]
+}
+{
+  "scenario": "E_GUEST_MEMBER_DIRECTORY_ISOLATION",
+  "iterations": 20,
+  "guestLeaks": 0,
+  "memberFoundCount": 20,
+  "pass": true
+}
+=== SPIKE-03 END ===

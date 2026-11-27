@@ -1,0 +1,77 @@
+# Changelog — NexusHub
+
+Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.6.0] — Hoàn thiện Nền tảng Kỹ thuật GĐ2a (2026-11-27)
+### Added
+- `[Architect/BE]` Dựng pnpm monorepo TypeScript strict gồm `apps/web` (Next.js 15 App Router + Tailwind), `apps/api` (NestJS Modular Monolith), `apps/gateway` (`ws` + Redis), `apps/worker` (Partition Maintenance + Outbox Relay), `packages/shared`, `packages/db`, `packages/observability`.
+- `[DevOps/SRE]` Tạo `docker-compose.yml` tách profile (`core`: PostgreSQL 16 + Redis 7; `search`: Meilisearch; `storage`: MinIO; `observability`: OTel Collector + Prometheus + Grafana; `loadtest`: k6) và CI GitHub Actions (`.github/workflows/ci.yml`) kèm template PR (`.github/PULL_REQUEST_TEMPLATE.md`).
+- `[BE/Security]` Triển khai migration `packages/db/migrations/0001_roles_and_core.sql` (2 DB role `app_rls_user` & `worker_system_user` đều `NOBYPASSRLS`, bảng `messages` phân vùng theo tháng, `outbox_events`, hàm `SECURITY DEFINER ensure_messages_partitions`), helper `withTenantTx` (`SET LOCAL app.workspace_id`), và bộ test tích hợp Testcontainers (`CI-RLS-CHECK`, cô lập multi-tenant, nối W3C TraceContext qua Outbox).
+- `[QA/BE]` Thực thi Baseline RLS benchmark 300 vòng ghi thật qua `app_rls_user` (`FORCE RLS` + `SET LOCAL` + kiểm tra thành viên) tại [baseline-rls.md](../05-quality/baseline-rls.md) và lập tài liệu học tập [code-tour-GD2a.md](../09-learning/code-tour-GD2a.md).
+
+### Changed
+- `[Architect/Security]` Cập nhật [ADR-0005](../03-architecture/adr/ADR-0005-multi-tenant-rls-and-partitioning.md), [ADR-0002](../03-architecture/adr/ADR-0002-event-bus-redis-streams-vs-nats-kafka.md), [data-model.md](../03-architecture/data-model.md) và [decision-briefs.md](../03-architecture/decision-briefs.md): thắt chặt `worker_system_user` sang mô hình **Least Privilege (`NOBYPASSRLS`)**, bỏ cấp `BYPASSRLS` toàn cục.
+- `[Security]` Nâng cấp `drizzle-orm` (`^0.45.4`), `zod` (`^4.6.7`), `@opentelemetry/*` (`^2.12.0`), và thêm `overrides` trong `pnpm-workspace.yaml` để đạt `0` lỗ hổng `high`/`critical` khi chạy `pnpm audit --audit-level=high`; bổ sung `RSK-022` và cập nhật `RSK-017` sang `Controlled` trong [risk-register.md](./risk-register.md).
+
+---
+
+## [0.5.0] — Cập nhật Thiết kế dựa trên Kết quả 3 Spike (2026-11-27)
+### Added
+- `[QA/Tech Lead]` Tạo [test-strategy.md](../05-quality/test-strategy.md) quy định tháp kiểm thử và chuyển toàn bộ kịch bản gây lỗi của 3 spike thành test tích hợp thường trực ở GĐ3/GĐ4/GĐ5 (kèm randomized stress test cho Yjs đa Gateway).
+- `[QA]` Lưu trữ nguyên văn dữ liệu thô các lần chạy spike vào `docs/05-quality/spike-raw-logs/` và thêm hướng dẫn tái lập tại `spikes/README.md`.
+- `[Architect/QA]` Bổ sung rủi ro `RSK-021` vào [risk-register.md](./risk-register.md) (bộ lọc `acl_tokens` hàng trăm token trên 50.000+ tài liệu) kèm kế hoạch mini-spike `SPIKE-03B` ở đầu GĐ5 trong [spikes.md](./spikes.md).
+
+### Changed
+- `[Architect]` Cập nhật [ADR-0006](../03-architecture/adr/ADR-0006-chat-reliability-and-fanout.md) & [realtime-protocol.md](../03-architecture/realtime-protocol.md): chốt **Mode 1** mặc định vì **đơn giản hơn** (một đường phát, dù Mode 2 p95 thấp hơn), thêm khử trùng `(channelId, seq)` tại Gateway, polling dự phòng khi mất `outbox:wakeup`, bắt buộc client reorder buffer theo `seq`, và làm rõ cửa sổ phát hiện chậm tới 25s trên kênh im ắng vs reconnect bù ngay khi Gateway chết.
+- `[BA]` Sửa [SRS.md](../01-requirements/SRS.md) `NFR-03` thành bất biến **"số câu lệnh SQL mỗi tin không đổi khi kích thước kênh tăng (50 / 500 / 5.000)"** (không nới số câu lệnh cho vừa spike); cập nhật [spike-report.md](../05-quality/spike-report.md) ghi rõ `SPIKE-01` chưa phản ánh chi phí `FORCE RLS` + `SET LOCAL` + kiểm tra thành viên.
+- `[Architect]` Cập nhật [ADR-0011](../03-architecture/adr/ADR-0011-channel-sequence-and-unread-accounting.md): ghi nhận `~213 msg/s` (`ack p95 = 383 ms`) là trần thông lượng một kênh trên phần cứng test, dựa vào rate limit theo kênh và ghi mục tối ưu thứ tự transaction (lấy `seq` muộn nhất có thể).
+- `[Architect]` Cập nhật [ADR-0004](../03-architecture/adr/ADR-0004-crdt-yjs-vs-ot-and-tiptap-mit.md) & [realtime-protocol.md](../03-architecture/realtime-protocol.md): bổ sung 3 cơ chế từ `SPIKE-02` (`earlyQueue`, `loadingRooms`, subscribe Redis trước khi đọc DB + `gw_sync_step1`), sửa câu chữ đánh đổi 400ms ("nếu gateway chết VÀ client không quay lại"), và thêm kế hoạch test ngẫu nhiên dài hạn.
+- `[Architect]` Cập nhật [ADR-0010](../03-architecture/adr/ADR-0010-unified-authorization-and-search-acl-sync.md): chốt phân trang bằng vòng lặp có trần (`MAX_FETCH_ROUNDS`) và cursor trên thứ hạng gốc (không dùng offset sau lọc hay lấy dư cố định), đồng thời ghi rõ tiếng Việt mới kiểm tra trên 5 mẫu.
+- `[Architect/Tech Lead]` Cập nhật [decision-briefs.md](../03-architecture/decision-briefs.md) đồng bộ các thay đổi trên.
+
+---
+
+## [0.4.0] — Thực thi & Báo cáo 3 Spike Kỹ thuật (2026-11-27)
+### Added
+- `[BE/QA/Architect]` Dựng mã nguồn thử nghiệm bỏ đi tại `spikes/` (`docker-compose.yml`, `spike-01-chat-outbox/`, `spike-02-yjs-compaction/`, `spike-03-search-acl/`) và **CHẠY THẬT** toàn bộ 3 spike trên PostgreSQL `16.15`, Redis `7.2.16`, Meilisearch `1.12.8`.
+- `[QA/Architect/Tech Lead]` Lập báo cáo kết quả thực nghiệm [spike-report.md](../05-quality/spike-report.md) với số liệu p50/p95/p99 thật, bao gồm cả lần FAIL đầu tiên của `SPIKE-02` (kịch bản A, B `0/20`) trước khi sửa bug đồng bộ multi-GW và pass `20/20` ở lượt chạy 2, cùng đề xuất cập nhật `ADR-0004`, `ADR-0006`, `ADR-0010`, `ADR-0011`, `SRS.md`.
+- `[Architect/Security]` Bổ sung 3 rủi ro mới phát hiện từ thực nghiệm vào [risk-register.md](./risk-register.md): `RSK-018` (row-lock `channel_sequences` ở 213 msg/s → ack `p95 = 383 ms`), `RSK-019` (race condition load room Yjs & mất update giữa 2 Gateway), `RSK-020` (phân trang Search trả rỗng sau post-check nếu không oversample).
+
+> **Lưu ý quy trình:** Chưa chỉnh sửa các ADR và SRS trong bước này theo đúng nguyên tắc cô lập spike; chờ người dùng duyệt báo cáo trước khi cập nhật ADR hoặc bước vào GĐ2.
+
+---
+
+## [0.3.0] — Khắc phục 15 Phát hiện Review Độc lập GĐ0–GĐ1 (2026-11-27)
+### Added
+- `[All Roles]` Lập [review-response-GD1.md](./review-response-GD1.md) phản hồi đầy đủ `F-01`..`F-15` kèm xác minh bằng chứng, đếm lại số lượng `SRS.md` và quyết định kỹ thuật.
+- `[Architect/Security]` Ban hành 2 ADR mới cho GĐ2: [ADR-0007](../03-architecture/adr/ADR-0007-auth-session-ws-ticket-and-db-tooling.md) (Pre-auth Workspace Picker, One-time WS Ticket, `Origin` check, `auth.refresh`, Drizzle ORM + `SET LOCAL` + Partition automation) và [ADR-0009](../03-architecture/adr/ADR-0009-observability-otel-pino-prometheus.md) (Distributed Tracing qua Outbox, Pino redaction, Prometheus).
+- `[BA/Security]` Bổ sung `FR-BASE-02` (XSS sanitization & CSP) và `BASE-001` trong [SRS.md](../01-requirements/SRS.md) và [mvp-core-stories.md](../01-requirements/user-stories/mvp-core-stories.md).
+- `[Tech Lead/Security]` Bổ sung `RSK-017` (Migration bảng partitioned & quên bật `FORCE RLS`) vào [risk-register.md](./risk-register.md) và `CI-RLS-CHECK` vào [definition-of-ready-done.md](./definition-of-ready-done.md).
+- `[Tech Lead]` Bổ sung 3 kịch bản **GÂY LỖI** vào [spikes.md](./spikes.md) (kill GW ngay sau commit, 2 GW sửa đồng thời + compaction song song, thu hồi quyền khi đang search).
+
+### Changed
+- `[Architect]` Chuyển phát `chat.message` lên Redis Pub/Sub sang **Outbox Relay Worker** (`at-least-once`, `SKIP LOCKED`, client dedup theo `seq`), thêm `last_seq` vào heartbeat WS, và quy định `DUPLICATE` không phát lại Pub/Sub (`ADR-0001`, `ADR-0002`, `ADR-0006`, `realtime-protocol.md`).
+- `[Architect]` Sửa `data-model.md` & `ADR-0005`: tách 2 DB roles (`app_rls_user` vs `worker_system_user`), xử lý composite FK trên `message_reactions` & bỏ FK vật lý `parent_message_id` trên bảng partitioned `messages`.
+- `[Architect]` Chốt Yjs multi-GW sync, batching 400ms và compaction an toàn dùng **`pg_advisory_xact_lock`** + chỉ xoá đúng **`id = ANY($mergedIds)`** (cấm xoá khoảng theo `BIGSERIAL`) trong `ADR-0004` & `data-model.md`.
+- `[Architect/Security]` Sửa `ADR-0010` & `ADR-0011`: tách **Joined Channels** vs **Browse Public Channels** (tối đa 50 active topic + polling 30s), bỏ Redis cache `scopes` để fail-closed 0ms, cấm trả `total_hits` thô chưa post-check, lọc ACL cho Backlinks & Member search, kiểm tra version khi index Meilisearch.
+- `[PO/BA]` Tinh gọn MVP Lõi trong `PRD.md`, `roadmap.md`, `epics-mvp-core.md`: cắt Wiki Templates & Visual Diff sang Đợt 2; dời Mock OIDC sang GĐ6; chốt Wiki live-editing; gắn lịch Upload `complete` magic bytes ở cuối GĐ3; viết lại `NFR-01..08` tách bất biến độc lập máy.
+- `[All]` Đồng bộ hằng số `LARGE_CHANNEL_THRESHOLD = 300`, đường dẫn WS duy nhất (`/ws/chat`, `/ws/docs/:docId`), tổng RAM/Docker Compose profiles trong `capacity-assumptions.md`, cập nhật `decision-briefs.md` và sửa số kiểm kê chính xác (`29 FR + 8 NFR`) trong [GD1-requirements-design-review.md](./gate-reviews/GD1-requirements-design-review.md).
+
+---
+
+## [0.2.0] — Hoàn tất GĐ1: Yêu cầu & Thiết kế (2026-11-27)
+### Changed
+- `[PO]` Cập nhật `PRD.md` v0.2.0 theo Phương án `b` (~5.000 thành viên/Workspace & Kênh).
+- `[BA/UX/Architect/Tech Lead]` Lập bộ tài liệu GĐ1 ban đầu (`SRS.md`, User Stories, UX, C4, Data Model, Realtime Protocol, Capacity, ADRs, Decision Briefs, Spikes, DoR/DoD, Epics, Review GĐ1).
+
+---
+
+## [0.1.0] — Sửa lỗi GĐ0 (Bước 0.2–0.4) (2026-11-27)
+### Changed
+- Cắt phạm vi MVP Lõi vs Mở rộng, bổ sung `RSK-011..014`, đổi toàn bộ link sang đường dẫn tương đối.
+
+---
+
+## [0.0.1] — GĐ0: Khởi động (2026-11-27)
+### Added
+- Khởi tạo bộ tài liệu tầm nhìn, personas, roadmap, risk register, kiến trúc sơ bộ và danh sách ADR ban đầu.

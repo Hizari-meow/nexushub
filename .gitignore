@@ -1,0 +1,8 @@
+node_modules
+dist
+.next
+coverage
+.env
+*.tsbuildinfo
+.DS_Store
+spikes/*/node_modules

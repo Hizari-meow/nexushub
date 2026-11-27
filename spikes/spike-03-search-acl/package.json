@@ -1,0 +1,18 @@
+{
+  "name": "spike-03-search-acl",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "run": "node --experimental-strip-types run-spike-03.ts"
+  },
+  "dependencies": {
+    "meilisearch": "^0.46.0",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.2"
+  }
+}

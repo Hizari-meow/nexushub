@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nexushub_spike_pg
+    environment:
+      POSTGRES_USER: spike
+      POSTGRES_PASSWORD: spike_password
+      POSTGRES_DB: nexushub_spike
+    ports:
+      - "15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spike -d nexushub_spike"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: nexushub_spike_redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.12
+    container_name: nexushub_spike_meili
+    profiles: ["search"]
+    environment:
+      MEILI_MASTER_KEY: spike_master_key_12345
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      - "17700:7700"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:7700/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 15

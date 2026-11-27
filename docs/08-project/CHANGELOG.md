@@ -2,6 +2,20 @@
 
 Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.1] — Khắc phục Tồn đọng GĐ2a (Bước 0: 6/6 mục hoàn tất, chờ duyệt nâng major) (2026-11-27)
+### Added
+- `[Security/DB]` Tạo migration `0002_worker_outbox_column_rls.sql` (thêm `sent_at`, giới hạn `worker_system_user` chỉ `UPDATE` 4 cột `status, retry_count, next_retry_at, sent_at`, thay `USING (true)` bằng policy hẹp theo `PENDING`/cửa sổ `SENT` 1 phút) và `0003_partition_fn_least_privilege.sql` (`nexushub_schema_owner` `NOSUPERUSER NOBYPASSRLS` sở hữu `messages` và `ensure_messages_partitions`, `REVOKE ALL FROM PUBLIC`, chỉ cấp `EXECUTE` cho `worker_system_user`).
+- `[Security/BE]` Bổ sung `assertNonBypassRlsConnection` trong `packages/db/src/tenant-tx.ts` và gọi lúc khởi động ở cả `apps/api` (`DatabaseService.onModuleInit`) lẫn `apps/worker` (`bootstrap`) để fail-fast nếu kết nối nhầm bằng `SUPERUSER` hoặc `BYPASSRLS`; bổ sung kiểm tra payload mỏng trong `OutboxService.enqueue`.
+- `[QA/Test]` Thêm test chứng minh `worker_system_user` bị `permission denied` khi sửa `payload`/`workspace_id`, `app_rls_user` bị từ chối chạy `ensure_messages_partitions`, `CI-RLS-CHECK` xác nhận chủ sở hữu hàm partition là `nexushub_schema_owner` (`rolsuper = false`), và `assertNonBypassRlsConnection` từ chối `ownerPool`.
+- `[Tech Lead]` Lập báo cáo đánh giá rủi ro nâng cấp major tại [GD2a-major-upgrade-proposal.md](./gate-reviews/GD2a-major-upgrade-proposal.md).
+
+### Changed
+- `[CI/Docs]` Sửa thứ tự [.github/workflows/ci.yml](../../.github/workflows/ci.yml) (`pnpm build` chạy trước `typecheck`/`vitest`, bỏ `version` trùng trên `pnpm/action-setup@v4`); cập nhật [README.md](../../README.md) hướng dẫn đẩy GitHub & [GD2a-foundation-review.md](./gate-reviews/GD2a-foundation-review.md) ghi rõ kết quả hiện tại chỉ là **chạy cục bộ**.
+- `[QA/BE]` Chạy lại Baseline RLS đa cỡ kênh (`50`, `500`, `5.000` thành viên × `300` vòng/cỡ) tại [baseline-rls.md](../05-quality/baseline-rls.md), xác nhận giữ vững bất biến `O(1)` tầng DB (`7` câu SQL/tin ở cả 3 cỡ).
+- `[Learning]` Cập nhật câu trả lời #2 trong [code-tour-GD2a.md](../09-learning/code-tour-GD2a.md) nhấn mạnh `SUPERUSER` và `BYPASSRLS` vẫn bỏ qua `FORCE ROW LEVEL SECURITY`.
+
+---
+
 ## [0.6.0] — Hoàn thiện Nền tảng Kỹ thuật GĐ2a (2026-11-27)
 ### Added
 - `[Architect/BE]` Dựng pnpm monorepo TypeScript strict gồm `apps/web` (Next.js 15 App Router + Tailwind), `apps/api` (NestJS Modular Monolith), `apps/gateway` (`ws` + Redis), `apps/worker` (Partition Maintenance + Outbox Relay), `packages/shared`, `packages/db`, `packages/observability`.

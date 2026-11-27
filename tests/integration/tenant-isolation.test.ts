@@ -162,4 +162,65 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
     // Không dùng biến Drizzle unused: xác nhận schema workspaces export hợp lệ
     expect(workspaces.id.name).toBe("id");
   });
+
+  it("denies worker_system_user from mutating outbox payload, workspace_id, or reading SENT rows", async () => {
+    const outboxRowId = await withTenantTx(env.appPool, wsA, async ({ client }) => {
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO outbox_events (workspace_id, aggregate_type, aggregate_id, event_type, payload)
+         VALUES ($1, 'message', $2, 'chat.message', $3::jsonb)
+         RETURNING id`,
+        [wsA, randomUUID(), JSON.stringify({ channelId: chA, seq: 99 })],
+      );
+      return Number(inserted.rows[0]!.id);
+    });
+
+    // Không thể sửa payload, workspace_id, hoặc DELETE/INSERT outbox_events
+    await expect(
+      env.workerPool.query(
+        `UPDATE outbox_events SET payload = '{"tampered":true}'::jsonb WHERE id = $1`,
+        [outboxRowId],
+      ),
+    ).rejects.toThrow(/permission denied/);
+
+    await expect(
+      env.workerPool.query(`UPDATE outbox_events SET workspace_id = $1 WHERE id = $2`, [
+        wsB,
+        outboxRowId,
+      ]),
+    ).rejects.toThrow(/permission denied/);
+
+    await expect(
+      env.workerPool.query(`DELETE FROM outbox_events WHERE id = $1`, [outboxRowId]),
+    ).rejects.toThrow(/permission denied/);
+
+    // Đọc PENDING OK và cập nhật đúng 4 cột vận hành (status, sent_at, ...) OK
+    const pendingBefore = await env.workerPool.query<{ id: string }>(
+      `SELECT id FROM outbox_events WHERE id = $1`,
+      [outboxRowId],
+    );
+    expect(pendingBefore.rows).toHaveLength(1);
+
+    await env.workerPool.query(
+      `UPDATE outbox_events SET status = 'SENT', sent_at = now() WHERE id = $1`,
+      [outboxRowId],
+    );
+
+    // Không được sửa lại dòng đã chuyển sang SENT (policy UPDATE USING status = 'PENDING')
+    const reUpdateSent = await env.workerPool.query(
+      `UPDATE outbox_events SET retry_count = 99 WHERE id = $1`,
+      [outboxRowId],
+    );
+    expect(reUpdateSent.rowCount).toBe(0);
+
+    // Dữ liệu SENT lịch sử (> 1 phút) bị ẩn hoàn toàn khỏi worker_system_user
+    await env.ownerPool.query(
+      `UPDATE outbox_events SET sent_at = now() - interval '5 minutes' WHERE id = $1`,
+      [outboxRowId],
+    );
+    const historicalRead = await env.workerPool.query<{ id: string }>(
+      `SELECT id FROM outbox_events WHERE id = $1`,
+      [outboxRowId],
+    );
+    expect(historicalRead.rows).toHaveLength(0);
+  });
 });

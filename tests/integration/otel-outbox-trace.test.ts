@@ -47,7 +47,7 @@ describe("OpenTelemetry Trace Propagation: API -> Outbox -> Worker", () => {
           aggregateType: "message",
           aggregateId: randomUUID(),
           eventType: "chat.message",
-          payload: { hello: "trace" },
+          payload: { channelId: randomUUID(), seq: 1 },
           traceId: traceParent,
         });
       });

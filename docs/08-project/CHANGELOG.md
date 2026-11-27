@@ -2,6 +2,21 @@
 
 Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.2] — Xác nhận CI GitHub Xanh, Nâng cấp Major (a)/(b)/Vitest 5 & Khoá Partition/Migration (2026-11-27)
+### Verified
+- `[CI]` Xác nhận GitHub Actions workflow `.github/workflows/ci.yml` (Run #1 trên `6311e54`, `1m 58s`) chạy xanh toàn phần trên `ubuntu-latest`.
+
+### Changed
+- `[Deps/a]` Nâng cấp `eslint@10.15.0` (`@eslint/js@10.0.1`), `next@16.4.6` (Turbopack), bổ sung `@next/eslint-plugin-next@16.4.6` vào `eslint.config.mjs`; sửa `no-useless-assignment` tại `apps/worker/src/outbox-relay.ts` và chuyển `apps/web/postcss.config.mjs` sang cú pháp object cho Turbopack.
+- `[Deps/b]` Nâng cấp `@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express` lên `12.5.0` (bản ≥ 2 tuần tuổi, giữ nguyên `ioredis`, `pino`, `typescript@5.9.3`).
+- `[Deps/Test]` Nâng cấp `vitest@5.1.0` (bỏ được override `tinypool`, giảm lỗ hổng moderate từ 7 xuống 4, `0` high/critical). Chi tiết tại [GD2a-major-upgrade-proposal.md](./gate-reviews/GD2a-major-upgrade-proposal.md).
+
+### Security & Database
+- `[DB/Security]` Migration `0004_partition_direct_access_lockdown.sql`: thu hồi mọi quyền trực tiếp trên các bảng con partition của `messages` (cả hiện tại lẫn mới tạo trong `ensure_messages_partitions`), mở rộng `CI-RLS-CHECK` kiểm tra bảng con và thêm test chứng minh `app_rls_user` truy vấn thẳng vào partition bị từ chối `permission denied`.
+- `[DB/Ops]` Migration `0005_schema_owner_migrations.sql`: cấp quyền `LOGIN` (`NOSUPERUSER NOBYPASSRLS`) cho `nexushub_schema_owner`, chuyển quyền sở hữu toàn bộ bảng/sequence sang role này; cập nhật `packages/db/src/migrate-cli.ts` chạy migration `0006+` bằng `nexushub_schema_owner` và ghi quy ước vào [README.md](../../README.md).
+
+---
+
 ## [0.6.1] — Khắc phục Tồn đọng GĐ2a (Bước 0: 6/6 mục hoàn tất, chờ duyệt nâng major) (2026-11-27)
 ### Added
 - `[Security/DB]` Tạo migration `0002_worker_outbox_column_rls.sql` (thêm `sent_at`, giới hạn `worker_system_user` chỉ `UPDATE` 4 cột `status, retry_count, next_retry_at, sent_at`, thay `USING (true)` bằng policy hẹp theo `PENDING`/cửa sổ `SENT` 1 phút) và `0003_partition_fn_least_privilege.sql` (`nexushub_schema_owner` `NOSUPERUSER NOBYPASSRLS` sở hữu `messages` và `ensure_messages_partitions`, `REVOKE ALL FROM PUBLIC`, chỉ cấp `EXECUTE` cho `worker_system_user`).

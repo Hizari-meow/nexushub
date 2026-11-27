@@ -1,4 +1,8 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { runMigrations } from "@nexushub/db";
 import { startPostgresTestEnv, type PostgresTestEnv } from "./helpers/containers.js";
 
 describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORCE RLS", () => {
@@ -143,5 +147,55 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
     expect(fn.public_can_exec).toBe(false);
     expect(fn.app_can_exec).toBe(false);
     expect(fn.worker_can_exec).toBe(true);
+  });
+
+  it("verifies migrations 0006+ run cleanly under non-superuser nexushub_schema_owner", async () => {
+    const roleRes = await env.schemaOwnerPool.query<{
+      role_name: string;
+      rolsuper: boolean;
+      rolbypassrls: boolean;
+    }>(
+      `SELECT current_user AS role_name, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`,
+    );
+    expect(roleRes.rows[0]).toEqual({
+      role_name: "nexushub_schema_owner",
+      rolsuper: false,
+      rolbypassrls: false,
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexushub-mig-owner-"));
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, "0099_test_schema_owner_table.sql"),
+        `
+        CREATE TABLE IF NOT EXISTS schema_owner_probe (
+          id UUID PRIMARY KEY,
+          workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE
+        );
+        ALTER TABLE schema_owner_probe ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE schema_owner_probe FORCE ROW LEVEL SECURITY;
+        CREATE POLICY tenant_isolation_app ON schema_owner_probe
+          FOR ALL TO app_rls_user
+          USING (workspace_id = NULLIF(current_setting('app.workspace_id', true), '')::uuid)
+          WITH CHECK (workspace_id = NULLIF(current_setting('app.workspace_id', true), '')::uuid);
+        GRANT SELECT, INSERT ON schema_owner_probe TO app_rls_user;
+        `,
+        "utf8",
+      );
+
+      const applied = await runMigrations(env.schemaOwnerPool, tmpDir);
+      expect(applied).toEqual(["0099_test_schema_owner_table.sql"]);
+
+      const ownerCheck = await env.ownerPool.query<{ tableowner: string }>(
+        `SELECT tableowner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'schema_owner_probe'`,
+      );
+      expect(ownerCheck.rows[0]?.tableowner).toBe("nexushub_schema_owner");
+    } finally {
+      await env.schemaOwnerPool.query(`DROP TABLE IF EXISTS schema_owner_probe`);
+      await env.schemaOwnerPool.query(
+        `DELETE FROM schema_migrations WHERE filename = '0099_test_schema_owner_table.sql'`,
+      );
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

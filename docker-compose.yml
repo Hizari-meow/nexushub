@@ -1,0 +1,98 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nexushub_pg
+    profiles: ["core"]
+    environment:
+      POSTGRES_USER: ${PG_OWNER_USER:-nexushub_owner}
+      POSTGRES_PASSWORD: ${PG_OWNER_PASS:-nexushub_owner_dev_pass}
+      POSTGRES_DB: ${PG_DB:-nexushub}
+    ports:
+      - "${PG_PORT:-5436}:5432"
+    volumes:
+      - nexushub_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_OWNER_USER:-nexushub_owner} -d ${PG_DB:-nexushub}"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: nexushub_redis
+    profiles: ["core"]
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6382}:6379"
+    volumes:
+      - nexushub_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.12
+    container_name: nexushub_meili
+    profiles: ["search", "extra"]
+    environment:
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-nexushub_meili_dev_key_12345}
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      - "${MEILI_PORT:-7702}:7700"
+    volumes:
+      - nexushub_meili_data:/meili_data
+
+  minio:
+    image: elestio/minio:latest
+    container_name: nexushub_minio
+    profiles: ["storage", "extra"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-nexushub_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-nexushub_minio_dev_pass}
+    ports:
+      - "${MINIO_API_PORT:-9004}:9000"
+      - "${MINIO_CONSOLE_PORT:-9005}:9001"
+    volumes:
+      - nexushub_minio_data:/data
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    container_name: nexushub_otel
+    profiles: ["observability", "extra"]
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./infra/observability/otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: nexushub_prom
+    profiles: ["observability", "extra"]
+    volumes:
+      - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${PROMETHEUS_PORT:-9092}:9090"
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: nexushub_grafana
+    profiles: ["observability", "extra"]
+    ports:
+      - "${GRAFANA_PORT:-3006}:3000"
+
+  k6:
+    image: grafana/k6:latest
+    container_name: nexushub_k6
+    profiles: ["loadtest"]
+    entrypoint: ["sleep", "infinity"]
+
+volumes:
+  nexushub_pg_data:
+  nexushub_redis_data:
+  nexushub_meili_data:
+  nexushub_minio_data:

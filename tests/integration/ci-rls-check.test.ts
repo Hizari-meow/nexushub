@@ -44,6 +44,56 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
     }
   });
 
+  it("handles child partitions: verifies parent FORCE RLS and zero direct privileges for app/worker/PUBLIC", async () => {
+    const partRes = await env.ownerPool.query<{
+      partition_name: string;
+      parent_name: string;
+      parent_rls: boolean;
+      parent_force_rls: boolean;
+      app_direct_priv: boolean;
+      worker_direct_priv: boolean;
+      public_direct_priv: boolean;
+    }>(`
+      SELECT
+        c.relname AS partition_name,
+        p.relname AS parent_name,
+        p.relrowsecurity AS parent_rls,
+        p.relforcerowsecurity AS parent_force_rls,
+        has_table_privilege('app_rls_user', c.oid, 'SELECT, INSERT, UPDATE, DELETE') AS app_direct_priv,
+        has_table_privilege('worker_system_user', c.oid, 'SELECT, INSERT, UPDATE, DELETE') AS worker_direct_priv,
+        has_table_privilege('public', c.oid, 'SELECT, INSERT, UPDATE, DELETE') AS public_direct_priv
+      FROM information_schema.columns col
+      JOIN pg_class c ON c.relname = col.table_name
+      JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = col.table_schema
+      JOIN pg_inherits i ON i.inhrelid = c.oid
+      JOIN pg_class p ON p.oid = i.inhparent
+      WHERE col.table_schema = 'public'
+        AND col.column_name = 'workspace_id'
+        AND c.relispartition = true
+      ORDER BY c.relname;
+    `);
+
+    expect(partRes.rows.length).toBeGreaterThanOrEqual(4);
+    for (const part of partRes.rows) {
+      expect(
+        part.parent_rls && part.parent_force_rls,
+        `Parent ${part.parent_name} of partition ${part.partition_name} must enforce FORCE RLS`,
+      ).toBe(true);
+      expect(
+        part.app_direct_priv,
+        `app_rls_user must NOT have direct table privilege on partition ${part.partition_name}`,
+      ).toBe(false);
+      expect(
+        part.worker_direct_priv,
+        `worker_system_user must NOT have direct table privilege on partition ${part.partition_name}`,
+      ).toBe(false);
+      expect(
+        part.public_direct_priv,
+        `PUBLIC must NOT have direct table privilege on partition ${part.partition_name}`,
+      ).toBe(false);
+    }
+  });
+
   it("verifies neither app_rls_user nor worker_system_user has BYPASSRLS or SUPERUSER", async () => {
     const res = await env.ownerPool.query<{
       rolname: string;

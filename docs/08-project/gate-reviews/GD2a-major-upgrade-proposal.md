@@ -46,9 +46,13 @@ Mốc đối chiếu hiện tại: **`2026-11-27`** (bản ưu tiên ≥ 2 tuầ
   - Tương thích hoàn toàn với `TypeScript 5.9.3` (`experimentalDecorators` + `emitDecoratorMetadata` + `NodeNext`), `DatabaseService.onModuleInit` (`assertNonBypassRlsConnection`), `OnModuleDestroy` và `OutboxService`.
 - **Kết quả kiểm tra cục bộ sau nâng cấp Nhóm (b):** `pnpm audit --audit-level=high` (`0` high/critical), `pnpm build`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm audit:deps`, `pnpm test:unit` (`4/4`), `pnpm test:integration` (`3` files / `13/13`), smoke test 4 dịch vụ (`api`, `gateway`, `worker`, `web`) đều pass.
 
-### 2.3 Đánh giá `Vitest 5.1.0` *(kiểm chứng sau khi (a) và (b) ổn định)*
-- **Lý do cụ thể cân nhắc nâng `vitest` từ `3.2.7` lên `5.1.0` (phát hành `2026-11-02`, 25 ngày tuổi):**
-  1. `vitest 5.1.0` bỏ `tinypool` khỏi dependency trực tiếp (giảm phụ thuộc vào `overrides.tinypool` để vá CVE critical trên Vitest 3).
-  2. Bật `clearMocks: true` mặc định, tránh rò rỉ trạng thái mock giữa các test case trước khi viết hàng loạt unit test Auth/RBAC ở GĐ2b–GĐ5.
-  3. Hiện repo chỉ có `5` tệp test (`2` unit + `3` integration), chi phí thử và chuyển đổi gần như bằng 0.
-- **Rủi ro cần thử nghiệm:** Yêu cầu `vite >= 6.4.0` peer dependency; phải chạy lại toàn bộ `unit`, `integration` (Testcontainers), `audit --audit-level=high`. *(Đang thử nghiệm và chốt kết quả ngay sau bước này.)*
+### 2.3 Quyết định & Kết quả `Vitest 5.1.0` (**ĐÃ NÂNG & PASS**)
+- **Lý do cụ thể nâng `vitest` từ `3.2.7` lên `5.1.0` (phát hành `2026-11-02`, 25 ngày tuổi ≥ 2 tuần; không lấy `5.1.2` mới 2 ngày):**
+  1. `vitest 5.1.0` loại bỏ `tinypool` khỏi dependency trực tiếp, giúp xoá được workaround `overrides.tinypool` trong `pnpm-workspace.yaml` và giảm tổng cảnh báo `pnpm audit` từ `7 moderate` xuống còn `4 moderate` (`0` high/critical).
+  2. Bật `clearMocks: true` mặc định, giúp ngăn rò rỉ trạng thái mock giữa các test case trước khi viết hàng loạt unit test Auth/RBAC ở GĐ2b–GĐ5.
+  3. Cả Nhóm (a) và Nhóm (b) đã chạy ổn định, và repo hiện mới chỉ có `5` tệp test nên chi phí chuyển đổi gần như bằng 0.
+- **Kết quả kiểm tra cục bộ sau nâng cấp `Vitest 5.1.0`:**
+  - `pnpm audit --audit-level=high`: Exit `0` (`0` high/critical, `4` moderate).
+  - `pnpm build && pnpm lint && pnpm format:check && pnpm typecheck && pnpm audit:deps && pnpm test:unit`: Exit `0` (`2` files / `4/4` unit tests pass trong `649 ms`).
+  - `pnpm test:integration` (Testcontainers): Exit `0` (`3` files / `13/13` integration tests pass trong `8.65 s`).
+  - Smoke test 4 dịch vụ (`api`, `gateway`, `worker`, `web`): Cả 4 dịch vụ trả `/readyz` HTTP `200` và thoát `SIGTERM` bình thường.

@@ -80,30 +80,24 @@ pnpm test:unit
 pnpm test:integration   # Chạy Testcontainers + CI-RLS-CHECK + Tenant Isolation + OTel Trace
 ```
 
+#### Quy ước Migration (`nexushub_schema_owner` — không dùng Superuser)
+- Các file `0001`–`0005` trong `packages/db/migrations/` là **bước bootstrap ban đầu** để tạo roles (`app_rls_user`, `worker_system_user`, `nexushub_schema_owner`) và chuyển quyền sở hữu bảng/hàm/sequence sang `nexushub_schema_owner`.
+- **Từ `0006+` trở đi, mọi migration nghiệp vụ BẮT BUỘC phải chạy dưới role `nexushub_schema_owner`** (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`, biến `PG_SCHEMA_OWNER_USER` / `DATABASE_MIGRATE_URL`), tuyệt đối không dùng tài khoản `SUPERUSER` (`postgres` / `nexushub_owner`) để chạy migration thường ngày.
+- Công cụ `pnpm db:migrate` ([packages/db/src/migrate-cli.ts](packages/db/src/migrate-cli.ts)) tự động nhận diện: chỉ dùng `PG_OWNER_USER` khi DB trống chưa chạy `0005`, và tự động kết nối bằng `nexushub_schema_owner` (kèm kiểm tra `rolsuper = false AND rolbypassrls = false`) cho mọi migration `0006+`.
+- **Checklist bắt buộc khi thêm bảng mới có `workspace_id`:**
+  1. Bật cả `ENABLE ROW LEVEL SECURITY` và `FORCE ROW LEVEL SECURITY` + policy `tenant_isolation_app`.
+  2. Cấp `GRANT` tối thiểu cho `app_rls_user`; nếu là bảng partitioned thì `REVOKE ALL` trên mọi bảng con.
+  3. Chạy `pnpm test:integration` để `CI-RLS-CHECK` xác nhận.
+
 ---
 
 ## Quy ước Đóng góp (Contributing)
 - **Git workflow:** Trunk-based, nhánh ngắn `feat/<STORY-ID>-...` hoặc `fix/...`, commit theo **Conventional Commits** (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
 - **Pull Request:** Sử dụng mẫu [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md); phải chạy xanh CI (`lint`, `typecheck`, `build`, `test:unit`, `test:integration`, `CI-RLS-CHECK`, `audit:deps`) và điền đủ Reviewer Checklist trước khi merge.
 
-### 4. Đẩy Repo lên GitHub & Xác nhận Workflow CI Xanh
-Hiện repo mới khởi tạo Git cục bộ (chưa gắn remote `origin`). Để chạy và xác nhận workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) trên GitHub Actions runner thật:
-
-```bash
-# 1. Tạo repository trống trên GitHub (không tích README/.gitignore để tránh xung đột lịch sử)
-# 2. Gắn remote và đẩy nhánh main lên GitHub:
-git remote add origin git@github.com:<ORG_HOẶC_USERNAME>/nexushub.git
-git push -u origin main
-
-# 3. Kiểm tra tab Actions trên GitHub (workflow "CI" -> job "quality-and-tests"):
-#    hoặc nếu đã cài GitHub CLI (`gh`):
-gh run list --workflow=ci.yml --limit 5
-gh run watch
-```
-
-> **Lưu ý runner GitHub (`ubuntu-latest`):**
-> - Đã sửa 2 lỗi tiềm ẩn trên runner trước khi đẩy: bỏ `with.version` bị trùng trong `pnpm/action-setup@v4` (vì `package.json` đã khai báo `packageManager: "pnpm@12.9.1"`) và đặt `pnpm build` chạy **trước** `pnpm test:unit` / `pnpm test:integration` để các gói `packages/*` có sẵn `dist/` khi Vitest import trên runner sạch.
-> - **Nguyên tắc trung thực:** Khi chưa đẩy lên GitHub và thấy `quality-and-tests` xanh trên `ubuntu-latest`, mọi kết quả kiểm tra trong tài liệu chỉ được ghi nhận là **chạy cục bộ**.
+### 4. Repo GitHub & Xác nhận Workflow CI
+- Repository: `https://github.com/Hizari-meow/nexushub.git` (`git@github.com:Hizari-meow/nexushub.git`).
+- Workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) đã được đẩy lên nhánh `main` và chạy xanh (Run #1 trên `6311e54`, `1m 58s`). Sau mỗi lần merge mới lên `main`, tiếp tục kiểm tra tab Actions để đảm bảo CI xanh trước khi ghi nhận hoàn tất.
 
 ---
 

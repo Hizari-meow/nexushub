@@ -163,6 +163,25 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
     );
   });
 
+  it("denies app_rls_user from querying messages child partitions directly (existing and newly created)", async () => {
+    const created = await ensureFuturePartitions(env.workerPool, 4);
+    expect(created).toHaveLength(5);
+    const currentPart = created[0]!;
+    const newestPart = created[created.length - 1]!;
+
+    await expect(env.appPool.query(`SELECT id FROM public.${currentPart}`)).rejects.toThrow(
+      new RegExp(`permission denied for (?:table|relation) ${currentPart}`),
+    );
+    await expect(env.appPool.query(`SELECT id FROM public.${newestPart}`)).rejects.toThrow(
+      new RegExp(`permission denied for (?:table|relation) ${newestPart}`),
+    );
+    await expect(
+      withTenantTx(env.appPool, wsA, async ({ client }) => {
+        await client.query(`SELECT id FROM public.${newestPart}`);
+      }),
+    ).rejects.toThrow(new RegExp(`permission denied for (?:table|relation) ${newestPart}`));
+  });
+
   it("confirms workspaces catalog remains queryable by app_rls_user", async () => {
     const r = await env.appPool.query(`SELECT id FROM workspaces ORDER BY slug ASC`);
     expect(r.rows.length).toBeGreaterThanOrEqual(2);

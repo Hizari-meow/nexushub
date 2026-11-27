@@ -24,7 +24,7 @@ export async function processOutboxBatch(
   batchSize = 50,
 ): Promise<Array<{ id: number; traceId: string }>> {
   const client = await workerPool.connect();
-  let rows: OutboxRow[] = [];
+  let rows: OutboxRow[];
 
   try {
     await client.query("BEGIN");

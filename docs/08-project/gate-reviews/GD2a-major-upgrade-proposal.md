@@ -1,52 +1,58 @@
-# Đề xuất Nâng cấp Phiên bản Major Thư viện Trước Khi Vào GĐ2b — NexusHub
+# Đề xuất & Nhật ký Nâng cấp Phiên bản Major Thư viện Trước Khi Vào GĐ2b — NexusHub
 
 **Người lập:** `[VAI: Tech Lead / Scrum Master]`, `[VAI: Solution Architect]`, `[VAI: Security Engineer]`  
-**Ngày kiểm tra npm registry:** 2026-11-27 (`npm view <pkg> dist-tags / peerDependencies`)  
-**Trạng thái:** **DỪNG CHỜ NGƯỜI DÙNG QUYẾT ĐỊNH** trước khi bắt đầu Bước 1 (`GĐ2b: Identity & Workspace`).
+**Ngày kiểm tra npm registry:** 2026-11-27 (`npm view <pkg> time / dist-tags / peerDependencies`)  
+**Quyết định đã chốt:** **Phương án A điều chỉnh** (sau khi GitHub Actions CI Run #1 tại `6311e54` xanh hoàn toàn sau `1m 58s`; lưu ý runner có warning non-fatal `actions/checkout@v4`, `setup-node@v4`, `pnpm/action-setup@v4` target Node 20 đang chuyển sang Node 24).
 
 ---
 
-## 1. Bảng Đối chiếu Phiên bản Hiện tại vs Major Ổn định Mới nhất
+## 1. Kiểm tra Ngày Phát hành (>= 2 tuần) & Breaking Changes TRƯỚC Khi Cài Đặt
 
-| Thư viện | Đang cài trong repo | Bản ổn định mới nhất (`latest`) | Trạng thái peer / ổn định | Đề xuất |
-|---|---|---|---|---|
-| `next` | `15.5.29` | **`16.4.6`** (`16.5.0` mới là preview/canary) | Hỗ trợ React `^19.0.0` (repo đang dùng `19.3.1`), Node `>=20.9.0` | **NÂNG NGAY (`16.4.6`)** |
-| `react` / `react-dom` | `19.3.1` | `19.3.1` | Đã ở major & minor mới nhất | Giữ nguyên |
-| `tailwindcss` | `4.3.5` | `4.3.5` | Đã ở major mới nhất | Giữ nguyên |
-| `@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express` | `11.2.12` | **`12.6.3`** | Node `>=20`, `rxjs ^7.1.0`, `reflect-metadata ^0.2.0` | **NÂNG NGAY (`^12.6.3`)** |
-| `eslint` | `9.39.5` *(bị npm cảnh báo deprecated)* | **`10.15.0`** | `@typescript-eslint/eslint-plugin@8.74.0` hỗ trợ `eslint ^10.0.0` | **NÂNG NGAY (`^10.15.0`)** |
-| `vitest` | `3.2.7` | **`5.1.2`** *(cũng có nhánh `4.1.12`)* | Node `>=22.12.0`, `@opentelemetry/api ^1.9.0` | **NÂNG (`^5.1.2`)** *(kiểm tra lại `vitest.config.ts`)* |
-| `ioredis` | `5.11.1` | **`6.1.0`** | Node `>=20.0.0`; hiện mới dùng `.ping()`, `.publish()`, `.subscribe()` | **Cân nhắc nâng (`^6.1.0`)** |
-| `pino` | `9.14.0` | **`10.4.0`** | Hiện chỉ bọc trong `packages/observability` | **Cân nhắc nâng (`^10.4.0`)** |
-| `typescript` | `5.9.3` | **`7.0.2`** | **`@typescript-eslint/eslint-plugin@8.74.0` chỉ nhận `typescript <6.1.0`** | **KHÔNG NÂNG (`giữ ^5.9.3`)** |
-| `drizzle-orm` | `0.45.4` | `0.45.4` (`1.0.0-rc.6` chưa ổn định) | `1.0` mới ở mức `rc.6` | Giữ `0.45.4` |
-| `zod` | `4.6.7` | `4.6.7` | Đã ở major mới nhất | Giữ nguyên |
-| `pg` / `ws` | `8.23.1` / `8.23.0` | `8.23.1` / `8.23.0` | Đã ở major mới nhất | Giữ nguyên |
+Mốc đối chiếu hiện tại: **`2026-11-27`** (bản ưu tiên ≥ 2 tuần phải phát hành `<= 2026-11-13`).
 
-*(Ghi chú chuẩn bị GĐ2b: hai thư viện chưa cài là `argon2` có `latest = 0.45.2` (`1.0.0-beta.1` chưa ổn định) và `@playwright/test` có `latest = 1.65.1`.)*
+### Nhóm (a): `eslint 10` + `@eslint/js 10` + `next 16` + `@next/eslint-plugin-next`
+| Thư viện | Bản cũ | Bản mới chọn | Ngày phát hành (npm `time`) | Tuổi bản phát hành | Breaking changes đã đọc & tác động lên NexusHub |
+|---|---|---|---|---|---|
+| `eslint` | `9.39.5` | **`10.15.0`** | `2026-11-13T21:33:34Z` | **14 ngày (≥ 2 tuần)** | Bỏ hoàn toàn `.eslintrc*` cũ, chỉ hỗ trợ Flat Config (`eslint.config.mjs` — repo đã dùng sẵn); yêu cầu Node `^20.19.0 \|\| ^22.13.0 \|\| >=24`. |
+| `@eslint/js` | `9.39.5` | **`10.0.1`** | `2026-02-06T22:34:56Z` | **> 9 tháng** | Yêu cầu peer `eslint ^10.0.0`. |
+| `next` | `15.5.29` | **`16.4.6`** | `2026-11-09T20:33:38Z` | **18 ngày (≥ 2 tuần)** | **Bỏ lệnh `next lint` và không tự chạy ESLint trong `next build`**; bỏ khóa `eslint` trong `next.config.ts` (repo không dùng); yêu cầu Node `>= 20.9.0`, React `^19.0.0` (repo đang dùng `19.3.1`). Vì `next build` không tự chạy lint nữa, CI bắt buộc chạy `pnpm lint` tường minh (`.github/workflows/ci.yml` đã có). |
+| `@next/eslint-plugin-next` | *(chưa cài)* | **`16.4.6`** | `2026-11-09T20:22:45Z` | **18 ngày (≥ 2 tuần)** | Gắn trực tiếp vào `eslint.config.mjs` (scoped cho `apps/web/**/*.{ts,tsx}`) để xử lý tồn đọng cảnh báo thiếu Next.js ESLint plugin từ GĐ2a. |
 
----
+### Nhóm (b): `NestJS 12` (`@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express`)
+| Thư viện | Bản cũ | Bản mới chọn | Ngày phát hành (npm `time`) | Tuổi bản phát hành | Breaking changes đã đọc & tác động lên NexusHub |
+|---|---|---|---|---|---|
+| `@nestjs/core` | `11.2.12` | **`12.5.0`** *(không lấy `12.6.3` mới 1 ngày)* | `2026-11-12T13:13:48Z` | **15 ngày (≥ 2 tuần)** | Đẩy mạnh ESM chuẩn (`tsconfig.base.json` của repo đã là `NodeNext`), bổ sung phát hiện xung đột route khi khởi động và hỗ trợ Standard Schema. `12.6.3` mới ra ngày `2026-11-26` (1 ngày) nên cố định `12.5.0` để đảm bảo tiêu chuẩn ≥ 2 tuần. |
+| `@nestjs/common` | `11.2.12` | **`12.5.0`** | `2026-11-12T13:13:16Z` | **15 ngày (≥ 2 tuần)** | Yêu cầu `rxjs ^7.1.0`, `reflect-metadata ^0.1.12 \|\| ^0.2.0` (repo đều thoả mãn). |
+| `@nestjs/platform-express` | `11.2.12` | **`12.5.0`** | `2026-11-12T13:13:50Z` | **15 ngày (≥ 2 tuần)** | Đồng bộ `^12.0.0` với `core` và `common`. |
 
-## 2. Đánh giá Rủi ro Chi tiết Theo Nhóm
-
-### 2.1 Nhóm Khuyến nghị Nâng Ngay Trước GĐ2b (`next 16.4.6`, `@nestjs/* 12.6.3`, `eslint 10.15.0`, `vitest 5.1.2`)
-- **Vì sao nên nâng NGAY lúc này:**
-  - `apps/web` hiện chỉ có 2 tệp đơn giản (`page.tsx`, `/api/health`) và `apps/api` chỉ có 4 tệp khung (`AppModule`, `HealthController`, `DatabaseService`, `OutboxService`). Chi phí sửa breaking changes ở thời điểm GĐ2a gần như bằng 0; nếu để tới sau GĐ2b (khi đã viết Auth cookies, Middleware/Proxy, RBAC Guards, Playwright E2E) thì chi phí nâng cấp sẽ lớn hơn nhiều.
-  - Nâng `eslint` lên `10.15.0` loại bỏ cảnh báo `deprecated eslint@9.39.5` hiện tại và có thể kết hợp bổ sung `@next/eslint-plugin-next` (xử lý luôn tồn đọng từ GĐ2a).
-- **Rủi ro cần kiểm chứng khi nâng:**
-  1. `next 16`: thay đổi API bất đồng bộ (`cookies()`, `headers()`, `params`), Turbopack mặc định, hoặc cấu hình ESLint Flat Config với `@next/eslint-plugin-next`.
-  2. `@nestjs/core 12`: kiểm tra thay đổi lifecycle hooks (`OnModuleInit` / `OnModuleDestroy` của `DatabaseService`) và DI token với TypeScript `5.9.3`.
-  3. `vitest 5`: kiểm tra cấu hình `test.projects` trong [vitest.config.ts](../../../vitest.config.ts) và khả năng tương thích với `testcontainers` (`10.28.0`).
-  4. `ioredis 6` / `pino 10`: kiểm tra kiểu TypeScript và hành vi `.quit()` / `.subscribe()` trong `otel-outbox-trace.test.ts` và `apps/worker`.
-
-### 2.2 Nhóm Khuyến nghị KHÔNG Nâng (`typescript 7.0.2`, `drizzle-orm 1.0.0-rc.6`)
-- **`typescript 7.0.2` (Rủi ro CAO):** Kiểm tra `npm view @typescript-eslint/eslint-plugin@latest peerDependencies` xác nhận bản mới nhất `8.74.0` giới hạn cứng `typescript: ">=4.8.4 <6.1.0"`. Nâng TS 7 ngay sẽ làm gãy toàn bộ ESLint TypeScript ruleset và có nguy cơ ảnh hưởng `emitDecoratorMetadata` của NestJS.
-- **`drizzle-orm 1.0.0-rc.6` (Rủi ro CAO):** Vẫn là Release Candidate, chưa phải bản ổn định.
+### Đánh giá Nhóm không nâng & `Vitest 5`
+- **KHÔNG nâng** `ioredis` (giữ `5.11.1`), `pino` (giữ `9.14.0`), `typescript` (giữ `5.9.3` vì `@typescript-eslint/eslint-plugin@8.74.0` giới hạn `typescript <6.1.0`), `drizzle-orm` (giữ `0.45.4` vì `1.0` mới là `rc.6`).
+- **`vitest`:** Đang dùng `3.2.7` ổn định. Bản `5.1.0` phát hành `2026-11-02` (25 ngày, trong khi `5.1.2` mới ra `2026-11-25` — chỉ 2 ngày). Breaking changes của Vitest 5 gồm bật `clearMocks: true` mặc định, yêu cầu `vite >= 6.4`, Node `>= 22.12.0`, và đổi thư mục output report sang `.vitest/`. **Quyết định đánh giá sau khi hoàn tất xong Nhóm (a) và Nhóm (b)** — ghi kết luận cụ thể ở Mục 3 bên dưới.
 
 ---
 
-## 3. Lựa chọn Đề xuất cho Bạn Quyết định (Trước Khi Vào Bước 1 — GĐ2b)
+## 2. Kết quả Nâng cấp Thực tế Theo Từng Nhóm
 
-- **Phương án A (Khuyến nghị):** Nâng **Gói An toàn** gồm `next@^16.4.6` (+ thêm `@next/eslint-plugin-next`), `@nestjs/*@^12.6.3`, `eslint@^10.15.0`, `vitest@^5.1.2` (và thử `ioredis@^6.1.0`, `pino@^10.4.0`), **giữ `typescript ^5.9.3`** và `drizzle-orm ^0.45.4`, chạy lại toàn bộ `build + lint + typecheck + unit + integration + smoke test` trước khi code GĐ2b.
-- **Phương án B (Tối giản):** Chỉ nâng `next@^16.4.6` và `eslint@^10.15.0` (vì Next.js 16 ảnh hưởng trực tiếp tới UI/Auth cookies sắp viết ở GĐ2b), giữ nguyên NestJS 11 / Vitest 3 / ioredis 5 / pino 9.
-- **Phương án C (Giữ nguyên hiện trạng):** Không nâng major nào trong GĐ2, bắt đầu GĐ2b ngay trên Next 15.5 / Nest 11.
+### 2.1 Nhóm (a): `eslint 10.15.0` + `@eslint/js 10.0.1` + `next 16.4.6` + `@next/eslint-plugin-next 16.4.6` (**ĐÃ CHẠY & PASS**)
+- **Vấn đề phát hiện khi nâng và đã xử lý ngay:**
+  1. `eslint@10` (`no-useless-assignment`) bắt lỗi gán thừa `let rows: OutboxRow[] = [];` tại `apps/worker/src/outbox-relay.ts` → đã bỏ giá trị khởi tạo thừa.
+  2. `@next/eslint-plugin-next` báo không tìm thấy thư mục `pages/` ở root monorepo cho rule `no-html-link-for-pages` → đã cấu hình `settings: { next: { rootDir: "apps/web" } }` và tắt `"@next/next/no-html-link-for-pages": "off"` (repo chỉ dùng Next App Router).
+  3. **Next.js `16.4.6` Turbopack** crash `PostCssTransformedAsset` (`node process exited before we could connect to it with exit status: 0`) khi `apps/web/postcss.config.mjs` dùng cú pháp mảng `plugins: ["@tailwindcss/postcss"]` → đã chuyển sang cú pháp object `plugins: { "@tailwindcss/postcss": {} }`, Turbopack biên dịch thành công (`Compiled successfully in 3.4s`).
+- **Kết quả kiểm tra cục bộ sau nâng cấp Nhóm (a):** `pnpm audit --audit-level=high` (`0` high/critical), `pnpm build`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm audit:deps`, `pnpm test:unit` (`4/4`), `pnpm test:integration` (`3` files / `13/13`), smoke test 4 dịch vụ (`api`, `gateway`, `worker`, `web`) đều pass.
+
+### 2.2 Nhóm (b): `NestJS 12.5.0` (`@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express`) (**ĐÃ CHẠY & PASS**)
+- **Ghi nhận thực tế:**
+  - Cố định đúng phiên bản `12.5.0` (`2026-11-12`, ≥ 2 tuần) thay vì `12.6.3` (`2026-11-26`, mới 1 ngày).
+  - Tương thích hoàn toàn với `TypeScript 5.9.3` (`experimentalDecorators` + `emitDecoratorMetadata` + `NodeNext`), `DatabaseService.onModuleInit` (`assertNonBypassRlsConnection`), `OnModuleDestroy` và `OutboxService`.
+- **Kết quả kiểm tra cục bộ sau nâng cấp Nhóm (b):** `pnpm audit --audit-level=high` (`0` high/critical), `pnpm build`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm audit:deps`, `pnpm test:unit` (`4/4`), `pnpm test:integration` (`3` files / `13/13`), smoke test 4 dịch vụ (`api`, `gateway`, `worker`, `web`) đều pass.
+
+### 2.3 Quyết định & Kết quả `Vitest 5.1.0` (**ĐÃ NÂNG & PASS**)
+- **Lý do cụ thể nâng `vitest` từ `3.2.7` lên `5.1.0` (phát hành `2026-11-02`, 25 ngày tuổi ≥ 2 tuần; không lấy `5.1.2` mới 2 ngày):**
+  1. `vitest 5.1.0` loại bỏ `tinypool` khỏi dependency trực tiếp, giúp xoá được workaround `overrides.tinypool` trong `pnpm-workspace.yaml` và giảm tổng cảnh báo `pnpm audit` từ `7 moderate` xuống còn `4 moderate` (`0` high/critical).
+  2. Bật `clearMocks: true` mặc định, giúp ngăn rò rỉ trạng thái mock giữa các test case trước khi viết hàng loạt unit test Auth/RBAC ở GĐ2b–GĐ5.
+  3. Cả Nhóm (a) và Nhóm (b) đã chạy ổn định, và repo hiện mới chỉ có `5` tệp test nên chi phí chuyển đổi gần như bằng 0.
+- **Kết quả kiểm tra cục bộ sau nâng cấp `Vitest 5.1.0`:**
+  - `pnpm audit --audit-level=high`: Exit `0` (`0` high/critical, `4` moderate).
+  - `pnpm build && pnpm lint && pnpm format:check && pnpm typecheck && pnpm audit:deps && pnpm test:unit`: Exit `0` (`2` files / `4/4` unit tests pass trong `649 ms`).
+  - `pnpm test:integration` (Testcontainers): Exit `0` (`3` files / `13/13` integration tests pass trong `8.65 s`).
+  - Smoke test 4 dịch vụ (`api`, `gateway`, `worker`, `web`): Cả 4 dịch vụ trả `/readyz` HTTP `200` và thoát `SIGTERM` bình thường.

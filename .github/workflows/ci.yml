@@ -17,8 +17,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 12.9.1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -41,11 +39,11 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
+      - name: Build all packages & apps (required before Vitest imports dist/*)
+        run: pnpm build
+
       - name: Unit tests
         run: pnpm test:unit
 
       - name: Integration tests & CI-RLS-CHECK (Testcontainers)
         run: pnpm test:integration
-
-      - name: Build all apps & packages
-        run: pnpm build

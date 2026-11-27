@@ -6,6 +6,39 @@ import { schema, type NexusSchema } from "./schema.js";
 export type TenantDb = NodePgDatabase<NexusSchema>;
 
 /**
+ * Kiểm tra lúc khởi động ứng dụng/worker: từ chối chạy ngay lập tức nếu pool đang kết nối bằng
+ * PostgreSQL role có quyền `SUPERUSER` hoặc `BYPASSRLS` (vì 2 quyền này vẫn bỏ qua `FORCE ROW LEVEL SECURITY`).
+ */
+export async function assertNonBypassRlsConnection(
+  pool: Pool,
+  expectedRole?: string,
+): Promise<{ roleName: string }> {
+  const res = await pool.query<{
+    role_name: string;
+    rolsuper: boolean;
+    rolbypassrls: boolean;
+  }>(`
+    SELECT current_user AS role_name, r.rolsuper, r.rolbypassrls
+    FROM pg_roles r
+    WHERE r.rolname = current_user
+  `);
+
+  const row = res.rows[0];
+  if (!row) {
+    throw new Error("Unable to inspect current PostgreSQL role from pg_roles");
+  }
+  if (row.rolsuper || row.rolbypassrls) {
+    throw new Error(
+      `Refusing to start with privileged PostgreSQL role "${row.role_name}" (rolsuper=${String(row.rolsuper)}, rolbypassrls=${String(row.rolbypassrls)}) — SUPERUSER and BYPASSRLS bypass FORCE ROW LEVEL SECURITY`,
+    );
+  }
+  if (expectedRole && row.role_name !== expectedRole) {
+    throw new Error(`Unexpected PostgreSQL role "${row.role_name}" (expected "${expectedRole}")`);
+  }
+  return { roleName: row.role_name };
+}
+
+/**
  * Thực thi một callback bên trong transaction PostgreSQL đã gắn chặt ngữ cảnh tenant.
  *
  * Vì sao dùng `set_config('app.workspace_id', $1, true)` (tương đương SET LOCAL)

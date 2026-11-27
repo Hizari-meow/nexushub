@@ -41,9 +41,11 @@ export async function processOutboxBatch(
 
     if (rows.length > 0) {
       const ids = rows.map((r) => Number(r.id));
-      await client.query(`UPDATE outbox_events SET status = 'SENT' WHERE id = ANY($1::bigint[])`, [
-        ids,
-      ]);
+      // worker_system_user chỉ có quyền UPDATE trên 4 cột vận hành (status, retry_count, next_retry_at, sent_at)
+      await client.query(
+        `UPDATE outbox_events SET status = 'SENT', sent_at = now() WHERE id = ANY($1::bigint[])`,
+        [ids],
+      );
     }
     await client.query("COMMIT");
   } catch (err) {

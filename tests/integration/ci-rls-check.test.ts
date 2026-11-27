@@ -62,4 +62,36 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
       expect(role.rolbypassrls, `${role.rolname} must not have global BYPASSRLS`).toBe(false);
     }
   });
+
+  it("verifies ensure_messages_partitions is owned by a non-superuser role and revoked from PUBLIC", async () => {
+    const fnRes = await env.ownerPool.query<{
+      owner_name: string;
+      rolsuper: boolean;
+      rolbypassrls: boolean;
+      public_can_exec: boolean;
+      worker_can_exec: boolean;
+      app_can_exec: boolean;
+    }>(`
+      SELECT
+        r.rolname AS owner_name,
+        r.rolsuper,
+        r.rolbypassrls,
+        has_function_privilege('public', p.oid, 'EXECUTE') AS public_can_exec,
+        has_function_privilege('worker_system_user', p.oid, 'EXECUTE') AS worker_can_exec,
+        has_function_privilege('app_rls_user', p.oid, 'EXECUTE') AS app_can_exec
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      JOIN pg_roles r ON r.oid = p.proowner
+      WHERE n.nspname = 'public' AND p.proname = 'ensure_messages_partitions';
+    `);
+
+    expect(fnRes.rows).toHaveLength(1);
+    const fn = fnRes.rows[0]!;
+    expect(fn.owner_name).toBe("nexushub_schema_owner");
+    expect(fn.rolsuper).toBe(false);
+    expect(fn.rolbypassrls).toBe(false);
+    expect(fn.public_can_exec).toBe(false);
+    expect(fn.app_can_exec).toBe(false);
+    expect(fn.worker_can_exec).toBe(true);
+  });
 });

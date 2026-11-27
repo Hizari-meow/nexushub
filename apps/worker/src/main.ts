@@ -1,5 +1,6 @@
 import http from "node:http";
 import { Redis } from "ioredis";
+import { assertNonBypassRlsConnection } from "@nexushub/db";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
 import { createWorkerPoolFromEnv } from "./worker-pool.js";
 import { ensureFuturePartitions } from "./partition-maintenance.js";
@@ -53,6 +54,10 @@ const server = http.createServer(async (req, res) => {
 });
 
 async function bootstrap(): Promise<void> {
+  await assertNonBypassRlsConnection(
+    workerPool,
+    process.env.PG_WORKER_USER ?? "worker_system_user",
+  );
   const created = await ensureFuturePartitions(workerPool, 3);
   logger.info({ partitions: created }, "Verified monthly message partitions");
 

@@ -64,8 +64,8 @@ flowchart LR
 
 1. **Tại sao `withTenantTx` dùng `set_config('app.workspace_id', $1, true)` thay vì `SET app.workspace_id`?**
    - *Trả lời:* Tham số `true` tương đương `SET LOCAL`, chỉ có hiệu lực trong transaction hiện tại. Nếu dùng `SET` mức session trên `pg.Pool`, connection được trả về pool sẽ mang theo `workspace_id` của tenant cũ sang request tiếp theo nếu code quên reset.
-2. **Tại sao phải bật cả `ENABLE ROW LEVEL SECURITY` lẫn `FORCE ROW LEVEL SECURITY`?**
-   - *Trả lời:* Theo mặc định PostgreSQL, chủ sở hữu bảng (table owner) bỏ qua RLS nếu chỉ bật `ENABLE`. Bật thêm `FORCE` ép cả table owner (nếu vô tình dùng sai role) cũng phải qua policy, và chuẩn hoá kiểm tra trong `CI-RLS-CHECK`.
+2. **Tại sao phải bật cả `ENABLE ROW LEVEL SECURITY` lẫn `FORCE ROW LEVEL SECURITY` — nhưng tại sao điều đó vẫn chưa đủ nếu kết nối nhầm role?**
+   - *Trả lời:* Theo mặc định PostgreSQL, chủ sở hữu bảng (table owner) bỏ qua RLS nếu chỉ bật `ENABLE`. Bật thêm `FORCE` ép cả table owner cũng phải đi qua policy. **Tuy nhiên, `SUPERUSER` và role có thuộc tính `BYPASSRLS` vẫn bỏ qua `FORCE ROW LEVEL SECURITY`!** Vì vậy ứng dụng **không bao giờ** kết nối DB bằng các role đó: ngoài `CI-RLS-CHECK` xác nhận `rolsuper = false AND rolbypassrls = false` cho `app_rls_user` / `worker_system_user`, cả `apps/api` (`DatabaseService.onModuleInit`) và `apps/worker` (`bootstrap`) đều chạy `assertNonBypassRlsConnection(...)` lúc khởi động để fail-fast nếu chuỗi kết nối bị cấu hình nhầm sang superuser hoặc `BYPASSRLS`.
 3. **Nếu `worker_system_user` có `NOBYPASSRLS`, làm sao Outbox Relay vẫn đọc được `outbox_events` của nhiều workspace cùng lúc?**
    - *Trả lời:* Nhờ `GRANT SELECT, UPDATE ON outbox_events TO worker_system_user` kết hợp với một RLS policy riêng `CREATE POLICY worker_outbox_access ON outbox_events FOR ALL TO worker_system_user USING (true) WITH CHECK (true)`. Các bảng tenant khác (`messages`, `channels`, ...) hoàn toàn không có GRANT hay policy này.
 4. **Làm sao `worker_system_user` tạo được partition mới cho `messages` khi không phải chủ sở hữu bảng?**

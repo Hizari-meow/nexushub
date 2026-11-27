@@ -5,11 +5,36 @@ import type { Tracer } from "@opentelemetry/api";
 
 export const API_TRACER = Symbol("API_TRACER");
 
+const FORBIDDEN_PAYLOAD_KEYS = new Set([
+  "content",
+  "body",
+  "text",
+  "html",
+  "markdown",
+  "password",
+  "passwordHash",
+  "token",
+  "accessToken",
+  "refreshToken",
+  "secret",
+]);
+
+function assertThinOutboxPayload(payload: Record<string, unknown>): void {
+  for (const key of Object.keys(payload)) {
+    if (FORBIDDEN_PAYLOAD_KEYS.has(key)) {
+      throw new Error(
+        `Outbox payload must contain only IDs and event metadata (forbidden key: ${key})`,
+      );
+    }
+  }
+}
+
 export interface EnqueueOutboxInput {
   workspaceId: string;
   aggregateType: string;
   aggregateId: string;
   eventType: string;
+  /** Chỉ chứa ID (channelId, messageId, seq, ...) và metadata loại sự kiện — KHÔNG chứa nội dung tin nhắn. */
   payload: Record<string, unknown>;
 }
 
@@ -20,11 +45,13 @@ export class OutboxService {
   /**
    * Ghi sự kiện vào bảng `outbox_events` trong cùng transaction nghiệp vụ,
    * đồng thời lưu W3C `traceparent` vào cột `trace_id` để Worker nối tiếp trace (ADR-0009).
+   * Bắt buộc payload chỉ mang ID và metadata sự kiện, không mang nội dung tin nhắn.
    */
   async enqueue(
     db: TenantDb,
     input: EnqueueOutboxInput,
   ): Promise<{ id: number; traceId: string | null }> {
+    assertThinOutboxPayload(input.payload);
     const existingTraceParent = getActiveTraceParent();
     if (existingTraceParent) {
       const [inserted] = await db

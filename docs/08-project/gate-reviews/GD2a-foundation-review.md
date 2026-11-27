@@ -7,7 +7,9 @@
 
 ---
 
-## 1. Bảng Kiểm Tra Chứng Cứ Thực Thi (ĐÃ CHẠY sau lần sửa mã cuối)
+## 1. Bảng Kiểm Tra Chứng Cứ Thực Thi (**CHỈ MỚI CHẠY CỤC BỘ** — chưa xác nhận trên GitHub Actions runner)
+
+> **Lưu ý trung thực:** Toàn bộ các kết quả dưới đây **đã chạy cục bộ** trên máy phát triển macOS (`Darwin 24.6.0 x86_64`). Repo chưa có remote GitHub và chưa kích hoạt CI trên `ubuntu-latest`, nên **CHƯA ĐƯỢC XÁC NHẬN CI XANH TRÊN GITHUB**.
 
 | Hạng mục kiểm tra | Lệnh thực thi | Kết quả quan sát được |
 |---|---|---|

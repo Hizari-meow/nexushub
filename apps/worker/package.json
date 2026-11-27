@@ -11,6 +11,7 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
+    "@nexushub/db": "workspace:*",
     "@nexushub/observability": "workspace:*",
     "@nexushub/shared": "workspace:*",
     "@opentelemetry/api": "^1.9.0",

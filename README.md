@@ -84,7 +84,26 @@ pnpm test:integration   # Chạy Testcontainers + CI-RLS-CHECK + Tenant Isolatio
 
 ## Quy ước Đóng góp (Contributing)
 - **Git workflow:** Trunk-based, nhánh ngắn `feat/<STORY-ID>-...` hoặc `fix/...`, commit theo **Conventional Commits** (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
-- **Pull Request:** Sử dụng mẫu [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md); phải chạy xanh CI (`lint`, `typecheck`, `test:unit`, `test:integration`, `CI-RLS-CHECK`, `build`, `audit:deps`) và điền đủ Reviewer Checklist trước khi merge.
+- **Pull Request:** Sử dụng mẫu [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md); phải chạy xanh CI (`lint`, `typecheck`, `build`, `test:unit`, `test:integration`, `CI-RLS-CHECK`, `audit:deps`) và điền đủ Reviewer Checklist trước khi merge.
+
+### 4. Đẩy Repo lên GitHub & Xác nhận Workflow CI Xanh
+Hiện repo mới khởi tạo Git cục bộ (chưa gắn remote `origin`). Để chạy và xác nhận workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) trên GitHub Actions runner thật:
+
+```bash
+# 1. Tạo repository trống trên GitHub (không tích README/.gitignore để tránh xung đột lịch sử)
+# 2. Gắn remote và đẩy nhánh main lên GitHub:
+git remote add origin git@github.com:<ORG_HOẶC_USERNAME>/nexushub.git
+git push -u origin main
+
+# 3. Kiểm tra tab Actions trên GitHub (workflow "CI" -> job "quality-and-tests"):
+#    hoặc nếu đã cài GitHub CLI (`gh`):
+gh run list --workflow=ci.yml --limit 5
+gh run watch
+```
+
+> **Lưu ý runner GitHub (`ubuntu-latest`):**
+> - Đã sửa 2 lỗi tiềm ẩn trên runner trước khi đẩy: bỏ `with.version` bị trùng trong `pnpm/action-setup@v4` (vì `package.json` đã khai báo `packageManager: "pnpm@12.9.1"`) và đặt `pnpm build` chạy **trước** `pnpm test:unit` / `pnpm test:integration` để các gói `packages/*` có sẵn `dist/` khi Vitest import trên runner sạch.
+> - **Nguyên tắc trung thực:** Khi chưa đẩy lên GitHub và thấy `quality-and-tests` xanh trên `ubuntu-latest`, mọi kết quả kiểm tra trong tài liệu chỉ được ghi nhận là **chạy cục bộ**.
 
 ---
 

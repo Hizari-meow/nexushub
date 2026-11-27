@@ -85,6 +85,7 @@ export const outboxEvents = pgTable("outbox_events", {
   status: text("status").notNull().default("PENDING"),
   retryCount: integer("retry_count").notNull().default(0),
   nextRetryAt: timestamp("next_retry_at", { withTimezone: true }),
+  sentAt: timestamp("sent_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

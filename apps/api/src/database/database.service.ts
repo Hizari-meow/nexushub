@@ -1,6 +1,6 @@
-import { Inject, Injectable, type OnModuleDestroy } from "@nestjs/common";
+import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import { Pool } from "pg";
-import { withTenantTx, type TenantDb } from "@nexushub/db";
+import { assertNonBypassRlsConnection, withTenantTx, type TenantDb } from "@nexushub/db";
 import type { PoolClient } from "pg";
 
 export const DB_APP_POOL = Symbol("DB_APP_POOL");
@@ -18,8 +18,12 @@ export function createAppPoolFromEnv(): Pool {
 }
 
 @Injectable()
-export class DatabaseService implements OnModuleDestroy {
+export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   constructor(@Inject(DB_APP_POOL) private readonly pool: Pool) {}
+
+  async onModuleInit(): Promise<void> {
+    await assertNonBypassRlsConnection(this.pool, process.env.PG_APP_USER ?? "app_rls_user");
+  }
 
   /**
    * Mọi truy cập bảng nghiệp vụ đều bắt buộc đi qua hàm này để gắn `SET LOCAL app.workspace_id`.

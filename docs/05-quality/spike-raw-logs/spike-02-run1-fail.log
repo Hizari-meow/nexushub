@@ -1,0 +1,104 @@
+=== SPIKE-02 START ===
+{
+  "scenario": "A_5_CLIENTS_2_GATEWAYS",
+  "iterations": 20,
+  "passed": 0,
+  "pass": false
+}
+{
+  "scenario": "B_OFFLINE_CLIENT_MERGE",
+  "iterations": 20,
+  "passed": 0,
+  "offlineResyncedCount": 10,
+  "pass": false
+}
+{
+  "scenario": "C_CONTINUOUS_COMPACTION_200MS",
+  "iterations": 20,
+  "passed": 20,
+  "totalCompactionsObserved": 21,
+  "pass": true
+}
+{
+  "scenario": "D_KILL_GATEWAY_MID_400MS_BUFFER",
+  "debounceWindowMs": 400,
+  "elapsedBeforeKillMs": 41,
+  "dbTextRightAfterKill": "SAFE_BEFORE_CRASH|",
+  "lostOnServerIfClientAlsoClosed": 5,
+  "dbTextAfterAliveClientResyncViaGw2": "SAFE_BEFORE_CRASH|BUFFERED_1|BUFFERED_2|BUFFERED_3|BUFFERED_4|BUFFERED_5|",
+  "recoveredByClientSync": true
+}
+{
+  "scenario": "E_REVOKE_EDITOR_TO_VIEWER",
+  "iterations": 20,
+  "rejectedWith4003": 20,
+  "leakedForbiddenToDb": false,
+  "revokePushLatencyMs": {
+    "count": 20,
+    "p50": 1,
+    "p95": 2,
+    "p99": 2,
+    "max": 2
+  },
+  "pass": true
+}
+{
+  "scenario": "F_TIPTAP_MIT_CUSTOM_COMMENT_MARK",
+  "schemaValid": true,
+  "serializedJson": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hello "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "commentThread",
+                "attrs": {
+                  "threadId": "t-42",
+                  "resolved": false
+                }
+              }
+            ],
+            "text": "commented text"
+          }
+        ]
+      }
+    ]
+  },
+  "packageLicenses": [
+    {
+      "name": "@tiptap/core",
+      "version": "2.27.3",
+      "license": "MIT"
+    },
+    {
+      "name": "@tiptap/starter-kit",
+      "version": "2.27.3",
+      "license": "MIT"
+    },
+    {
+      "name": "@tiptap/extension-collaboration",
+      "version": "2.27.3",
+      "license": "MIT"
+    },
+    {
+      "name": "@tiptap/pm",
+      "version": "2.27.3",
+      "license": "MIT"
+    },
+    {
+      "name": "yjs",
+      "version": "13.6.33",
+      "license": "MIT"
+    }
+  ],
+  "pass": true
+}
+=== SPIKE-02 END ===

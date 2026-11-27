@@ -1,0 +1,165 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import {
+  channels,
+  channelMembers,
+  channelSequences,
+  messages,
+  outboxEvents,
+  withTenantTx,
+  workspaces,
+} from "@nexushub/db";
+import { ensureFuturePartitions } from "@nexushub/worker";
+import { startPostgresTestEnv, type PostgresTestEnv } from "./helpers/containers.js";
+
+describe("Tenant Isolation & Least-Privilege Role Security", () => {
+  let env: PostgresTestEnv;
+  const wsA = randomUUID();
+  const wsB = randomUUID();
+  const chA = randomUUID();
+  const chB = randomUUID();
+  const userA = randomUUID();
+
+  beforeAll(async () => {
+    env = await startPostgresTestEnv();
+
+    await env.ownerPool.query(
+      `INSERT INTO workspaces (id, slug, name) VALUES ($1, 'ws-a', 'Workspace A'), ($2, 'ws-b', 'Workspace B')`,
+      [wsA, wsB],
+    );
+
+    await withTenantTx(env.appPool, wsA, async ({ db }) => {
+      await db
+        .insert(channels)
+        .values({ id: chA, workspaceId: wsA, type: "PRIVATE", name: "secret-a" });
+      await db.insert(channelSequences).values({ channelId: chA, workspaceId: wsA, lastSeq: 1 });
+      await db
+        .insert(channelMembers)
+        .values({ workspaceId: wsA, channelId: chA, userId: userA, role: "MEMBER" });
+      await db.insert(messages).values({
+        id: randomUUID(),
+        workspaceId: wsA,
+        channelId: chA,
+        seq: 1,
+        clientMessageId: randomUUID(),
+        senderId: userA,
+        content: "Confidential A",
+      });
+      await db.insert(outboxEvents).values({
+        workspaceId: wsA,
+        aggregateType: "message",
+        aggregateId: chA,
+        eventType: "chat.message",
+        payload: { secret: "A" },
+      });
+    });
+
+    await withTenantTx(env.appPool, wsB, async ({ db }) => {
+      await db
+        .insert(channels)
+        .values({ id: chB, workspaceId: wsB, type: "PRIVATE", name: "secret-b" });
+    });
+  });
+
+  afterAll(async () => {
+    await env?.stop();
+  });
+
+  it("blocks Workspace B from reading, updating, or deleting Workspace A records via repository", async () => {
+    await withTenantTx(env.appPool, wsB, async ({ db }) => {
+      const seenChannels = await db.select().from(channels).where(eq(channels.id, chA));
+      expect(seenChannels).toHaveLength(0);
+
+      const seenMsgs = await db.select().from(messages).where(eq(messages.workspaceId, wsA));
+      expect(seenMsgs).toHaveLength(0);
+
+      const updated = await db
+        .update(channels)
+        .set({ name: "hijacked" })
+        .where(eq(channels.id, chA))
+        .returning();
+      expect(updated).toHaveLength(0);
+
+      const deleted = await db.delete(channels).where(eq(channels.id, chA)).returning();
+      expect(deleted).toHaveLength(0);
+    });
+
+    // Xác minh dữ liệu của Workspace A vẫn còn nguyên vẹn
+    await withTenantTx(env.appPool, wsA, async ({ db }) => {
+      const intact = await db.select().from(channels).where(eq(channels.id, chA));
+      expect(intact).toHaveLength(1);
+      expect(intact[0]?.name).toBe("secret-a");
+    });
+  });
+
+  it("rejects inserting Workspace A data when SET LOCAL is bound to Workspace B (WITH CHECK)", async () => {
+    let caughtError: unknown;
+    try {
+      await withTenantTx(env.appPool, wsB, async ({ db }) => {
+        await db.insert(channels).values({
+          id: randomUUID(),
+          workspaceId: wsA,
+          type: "PUBLIC",
+          name: "spoofed",
+        });
+      });
+    } catch (err) {
+      caughtError = err;
+    }
+
+    expect(caughtError).toBeDefined();
+    const drizzleErr = caughtError as {
+      message?: string;
+      cause?: { code?: string; message?: string };
+    };
+    const combinedMsg = `${drizzleErr.message ?? ""} ${drizzleErr.cause?.message ?? ""}`;
+    expect(combinedMsg).toMatch(/row-level security policy/);
+    expect(drizzleErr.cause?.code).toBe("42501");
+  });
+
+  it("returns empty on direct SELECT and rejects INSERT when SET LOCAL app.workspace_id is missing", async () => {
+    const directRead = await env.appPool.query(`SELECT id FROM channels`);
+    expect(directRead.rows).toHaveLength(0);
+
+    const directMsgRead = await env.appPool.query(`SELECT id FROM messages`);
+    expect(directMsgRead.rows).toHaveLength(0);
+
+    await expect(
+      env.appPool.query(
+        `INSERT INTO channels (id, workspace_id, type, name) VALUES ($1, $2, 'PUBLIC', 'no-ctx')`,
+        [randomUUID(), wsA],
+      ),
+    ).rejects.toThrow(/row-level security policy/);
+  });
+
+  it("denies worker_system_user from reading tenant chat tables (least privilege)", async () => {
+    await expect(env.workerPool.query(`SELECT id FROM messages`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(env.workerPool.query(`SELECT id FROM channels`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(env.workerPool.query(`SELECT channel_id FROM channel_members`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(env.workerPool.query(`SELECT id FROM workspaces`)).rejects.toThrow(
+      /permission denied/,
+    );
+  });
+
+  it("allows worker_system_user to create next 3 monthly partitions via SECURITY DEFINER", async () => {
+    const created = await ensureFuturePartitions(env.workerPool, 3);
+    expect(created).toHaveLength(4); // tháng hiện tại + 3 tháng tới
+    for (const part of created) {
+      expect(part).toMatch(/^messages_\d{4}_\d{2}$/);
+    }
+  });
+
+  it("confirms workspaces catalog remains queryable by app_rls_user", async () => {
+    const r = await env.appPool.query(`SELECT id FROM workspaces ORDER BY slug ASC`);
+    expect(r.rows.length).toBeGreaterThanOrEqual(2);
+    // Không dùng biến Drizzle unused: xác nhận schema workspaces export hợp lệ
+    expect(workspaces.id.name).toBe("id");
+  });
+});

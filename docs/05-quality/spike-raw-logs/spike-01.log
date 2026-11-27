@@ -1,0 +1,105 @@
+=== SPIKE-01 START ===
+{
+  "scenario": "A_AND_LATENCY_COMPARISON_1000_MSGS",
+  "mode1_outbox_relay_only": {
+    "latency": {
+      "count": 2000,
+      "p50": 22,
+      "p95": 40,
+      "p99": 55,
+      "max": 92
+    },
+    "sqlQueriesPerMsg": 7,
+    "relayPublishes": 1000,
+    "fastPublishes": 0,
+    "integrityOk": true
+  },
+  "mode2_api_fast_path_plus_relay_safety_net": {
+    "latency": {
+      "count": 2000,
+      "p50": 0,
+      "p95": 22,
+      "p99": 32,
+      "max": 75
+    },
+    "sqlQueriesPerMsg": 7,
+    "relayPublishes": 1000,
+    "fastPublishes": 1000,
+    "integrityOk": true
+  }
+}
+{
+  "scenario": "B_KILL_GATEWAY_AFTER_COMMIT",
+  "iterations": 20,
+  "dbCount": 20,
+  "dbContiguous": true,
+  "receiverOnGw2": {
+    "received": 20,
+    "contiguous": true,
+    "dupPushSeen": 0
+  },
+  "idleHeartbeatCatchups": 20,
+  "recoveryMs": {
+    "count": 20,
+    "p50": 394,
+    "p95": 399,
+    "p99": 400,
+    "max": 400
+  },
+  "pass": true
+}
+{
+  "scenario": "C_DUPLICATE_RETRY_100",
+  "retries": 100,
+  "dupStatusMatched": 100,
+  "dbCount": 1,
+  "outboxCount": 1,
+  "relayPublishedCount": 1,
+  "receiverCount": 1,
+  "receiverDupPushSeen": 0,
+  "pass": true
+}
+{
+  "scenario": "D_PARALLEL_RELAYS_3X",
+  "iterations": 20,
+  "totalMessages": 500,
+  "relayCounts": [
+    {
+      "relayId": "relay-1",
+      "publishedCount": 164
+    },
+    {
+      "relayId": "relay-2",
+      "publishedCount": 197
+    },
+    {
+      "relayId": "relay-3",
+      "publishedCount": 139
+    }
+  ],
+  "totalRelayPublishes": 500,
+  "outOfOrderRoundsObservedBeforeSettle": 0,
+  "dbCount": 500,
+  "receiverCount": 500,
+  "receiverContiguous": true,
+  "receiverDupPushSeen": 0,
+  "pass": true
+}
+{
+  "scenario": "E_HOT_SINGLE_CHANNEL_5000_MEMBERS",
+  "concurrentSenders": 20,
+  "totalMessages": 2000,
+  "elapsedSec": 9.372,
+  "throughputMsgPerSec": 213.4,
+  "ackLatencyMs": {
+    "count": 2000,
+    "p50": 14,
+    "p95": 383,
+    "p99": 608,
+    "max": 964
+  },
+  "sqlQueriesPerMsg": 7,
+  "dbContiguous": true,
+  "sampleReceiversContiguous": true
+}
+=== SPIKE-01 END ===

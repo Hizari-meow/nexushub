@@ -729,4 +729,58 @@ export class ChatService {
       return map;
     });
   }
+
+  async revalidateSubscriptionsInternal(
+    workspaceId: string,
+    checks: Array<{ userId: string; channelIds: string[] }>,
+  ): Promise<{ activeUserIds: string[]; allowedByUser: Record<string, string[]> }> {
+    const userIds = Array.from(new Set(checks.map((c) => c.userId)));
+    if (userIds.length === 0) {
+      return { activeUserIds: [], allowedByUser: {} };
+    }
+    const allChannelIds = Array.from(new Set(checks.flatMap((c) => c.channelIds)));
+
+    return this.dbService.withTenant(workspaceId, async ({ client }) => {
+      const wmRes = await client.query<{ user_id: string }>(
+        `SELECT user_id
+         FROM workspace_memberships
+         WHERE workspace_id = $1 AND user_id = ANY($2::uuid[]) AND status = 'ACTIVE'`,
+        [workspaceId, userIds],
+      );
+      const activeUserIds = wmRes.rows.map((r) => r.user_id);
+      const allowedByUser: Record<string, string[]> = {};
+      for (const uid of activeUserIds) {
+        allowedByUser[uid] = [];
+      }
+
+      if (allChannelIds.length === 0 || activeUserIds.length === 0) {
+        return { activeUserIds, allowedByUser };
+      }
+
+      const cmRes = await client.query<{ user_id: string; channel_id: string }>(
+        `SELECT cm.user_id, cm.channel_id
+         FROM channel_members cm
+         JOIN workspace_memberships wm
+           ON wm.workspace_id = cm.workspace_id AND wm.user_id = cm.user_id
+         LEFT JOIN guest_resource_grants g
+           ON g.workspace_id = cm.workspace_id
+          AND g.user_id = cm.user_id
+          AND g.resource_type = 'CHANNEL'
+          AND g.resource_id = cm.channel_id
+         WHERE cm.workspace_id = $1
+           AND cm.user_id = ANY($2::uuid[])
+           AND cm.channel_id = ANY($3::uuid[])
+           AND wm.status = 'ACTIVE'
+           AND (wm.role <> 'GUEST' OR g.resource_id IS NOT NULL)`,
+        [workspaceId, activeUserIds, allChannelIds],
+      );
+
+      for (const row of cmRes.rows) {
+        const list = allowedByUser[row.user_id];
+        if (list) list.push(row.channel_id);
+      }
+
+      return { activeUserIds, allowedByUser };
+    });
+  }
 }

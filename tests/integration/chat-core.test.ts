@@ -863,4 +863,133 @@ describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))
       await Promise.allSettled([g.sub.quit(), g.r.quit()]);
     }
   });
+
+  it("revokes removed member durably within revalidate interval and on Redis reconnect even if ctrl:revoke Pub/Sub is lost", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "durable-revoke-ch", type: "PRIVATE" }),
+      })
+    ).json()) as { id: string };
+
+    // Thêm Bob vào kênh PRIVATE và kết nối qua gateway có chu kỳ rà soát 300ms
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/members`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ userId: bobId, channelRole: "MEMBER" }),
+    });
+
+    const dRedis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const dSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const gwDurable = createGatewayServer({
+      redis: dRedis,
+      redisSub: dSub,
+      metrics: createServiceMetrics("gw-durable-revoke"),
+      logger: createLogger("gw-durable-revoke"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+      channelRevalidateIntervalMs: 300,
+    });
+    await new Promise<void>((resolve) => gwDurable.server.listen(0, "127.0.0.1", resolve));
+    const gwDurableUrl = `ws://127.0.0.1:${(gwDurable.server.address() as AddressInfo).port}`;
+
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl: gwDurableUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: ch.id,
+    });
+
+    // Giả lập MẤT hoàn toàn thông điệp Pub/Sub ctrl:revoke khi gọi API gỡ Bob khỏi kênh
+    const origPublish = apiRedis.publish.bind(apiRedis);
+    const pubSpy = vi.spyOn(apiRedis, "publish").mockImplementation(async (channel, message) => {
+      if (String(channel).endsWith(":ctrl")) {
+        return 0;
+      }
+      return origPublish(channel, message);
+    });
+
+    const delRes = await fetch(
+      `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/members/${bobId}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      },
+    );
+    expect(delRes.status).toBe(200);
+    pubSpy.mockRestore();
+
+    // Không có ctrl:revoke tức thì ngay lúc t=0, nhưng <= 650ms (chu kỳ 300ms) gateway phải tự thu hồi
+    const deadline = Date.now() + 1200;
+    while (Date.now() < deadline && bobConn.revokes.length === 0) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(bobConn.revokes.some((r) => r.reason === "CHANNEL_ACCESS_REVOKED")).toBe(true);
+
+    // Owner gửi tin sau khi thu hồi; Bob tuyệt đối không nhận được tin
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({
+        content: "Secret after durable revoke",
+        clientMessageId: crypto.randomUUID(),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    expect(
+      bobConn.messages.filter((m) => m.content === "Secret after durable revoke"),
+    ).toHaveLength(0);
+
+    // Kiểm tra nhánh 2: thu hồi ngay khi Redis Sub reconnect với chu kỳ định kỳ dài (60s)
+    const rRedis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const rSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const gwReconnect = createGatewayServer({
+      redis: rRedis,
+      redisSub: rSub,
+      metrics: createServiceMetrics("gw-reconnect-revoke"),
+      logger: createLogger("gw-reconnect-revoke"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+      channelRevalidateIntervalMs: 60_000,
+    });
+    await new Promise<void>((resolve) => gwReconnect.server.listen(0, "127.0.0.1", resolve));
+    const gwReconnectUrl = `ws://127.0.0.1:${(gwReconnect.server.address() as AddressInfo).port}`;
+
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/members`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ userId: bobId, channelRole: "MEMBER" }),
+    });
+    const bobConnRec = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl: gwReconnectUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: ch.id,
+    });
+
+    // Gỡ trực tiếp trong DB không phát ctrl:revoke, rồi mô phỏng rSub close -> ready
+    await pgEnv.ownerPool.query(
+      `DELETE FROM channel_members WHERE workspace_id = $1 AND channel_id = $2 AND user_id = $3`,
+      [wsId, ch.id, bobId],
+    );
+    rSub.emit("close");
+    rSub.emit("ready");
+
+    const recDeadline = Date.now() + 1200;
+    while (Date.now() < recDeadline && bobConnRec.revokes.length === 0) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(bobConnRec.revokes.some((r) => r.reason === "CHANNEL_ACCESS_REVOKED")).toBe(true);
+
+    bobConn.ws.close();
+    bobConnRec.ws.close();
+    await gwDurable.close();
+    await gwReconnect.close();
+    await Promise.allSettled([dSub.quit(), dRedis.quit(), rSub.quit(), rRedis.quit()]);
+  });
 });

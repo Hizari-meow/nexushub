@@ -165,4 +165,27 @@ export class InternalChatController {
     const channelSeqs = await this.chatService.getChannelSeqSnapshotInternal(wsId, channelIds);
     return { channelSeqs };
   }
+
+  @Post("subscriptions/revalidate")
+  @HttpCode(200)
+  async revalidateSubscriptions(
+    @Headers("x-internal-secret") secret: string | undefined,
+    @Body()
+    body: {
+      workspaceId?: string;
+      checks?: Array<{ userId?: string; channelIds?: string[] }>;
+    },
+  ) {
+    assertInternalSecret(secret);
+    const wsId = UuidSchema.parse(body.workspaceId);
+    const checks = Array.isArray(body.checks)
+      ? body.checks.map((c) => ({
+          userId: UuidSchema.parse(c.userId),
+          channelIds: Array.isArray(c.channelIds)
+            ? c.channelIds.map((ch) => UuidSchema.parse(ch))
+            : [],
+        }))
+      : [];
+    return this.chatService.revalidateSubscriptionsInternal(wsId, checks);
+  }
 }

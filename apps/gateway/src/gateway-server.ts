@@ -78,6 +78,7 @@ export function createGatewayServer(deps: {
   internalApiUrl?: string;
   internalApiSecret?: string;
   heartbeatIntervalMs?: number;
+  channelRevalidateIntervalMs?: number;
 }) {
   const secretKey = resolveJwtSecret();
   const graceSeconds = deps.expiryGraceSeconds ?? 60;
@@ -85,6 +86,9 @@ export function createGatewayServer(deps: {
     deps.internalApiUrl ?? `http://127.0.0.1:${process.env.API_PORT ?? "3100"}`;
   const internalSecret = deps.internalApiSecret ?? resolveInternalApiSecret();
   const heartbeatMs = deps.heartbeatIntervalMs ?? WS_HEARTBEAT_INTERVAL_MS;
+  const revalidateMs =
+    deps.channelRevalidateIntervalMs ??
+    Number(process.env.WS_CHANNEL_REVALIDATE_INTERVAL_MS ?? 30_000);
   const allowedOrigins =
     deps.allowedOrigins ??
     (process.env.ALLOWED_WS_ORIGINS ?? "http://127.0.0.1:3005,http://localhost:3005")
@@ -435,7 +439,8 @@ export function createGatewayServer(deps: {
       if (subscribedTopics.size > 0) {
         await deps.redisSub.subscribe(...Array.from(subscribedTopics)).catch(() => undefined);
       }
-      // Gateway tự động gửi last_seq xuống toàn bộ client ngay khi kết nối lại Redis
+      // Gateway tự động rà lại quyền thành viên và gửi last_seq xuống client ngay khi kết nối lại Redis
+      await revalidateSubscribedChannels();
       await broadcastSeqSnapshot();
     })();
   });
@@ -807,13 +812,91 @@ export function createGatewayServer(deps: {
     void broadcastSeqSnapshot();
   }, heartbeatMs);
 
+  async function revalidateSubscribedChannels(): Promise<void> {
+    const byWs = new Map<string, Map<string, Set<string>>>();
+    for (const conn of connections) {
+      if (!conn.authenticated || conn.ws.readyState !== conn.ws.OPEN) continue;
+      let usersMap = byWs.get(conn.workspaceId);
+      if (!usersMap) {
+        usersMap = new Map<string, Set<string>>();
+        byWs.set(conn.workspaceId, usersMap);
+      }
+      let chSet = usersMap.get(conn.userId);
+      if (!chSet) {
+        chSet = new Set<string>();
+        usersMap.set(conn.userId, chSet);
+      }
+      for (const ch of conn.subscribedChannels) chSet.add(ch);
+    }
+
+    for (const [wsId, usersMap] of byWs.entries()) {
+      try {
+        const checks = Array.from(usersMap.entries()).map(([userId, chSet]) => ({
+          userId,
+          channelIds: Array.from(chSet),
+        }));
+        const res = await fetch(`${internalApiUrl}/internal/v1/chat/subscriptions/revalidate`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-internal-secret": internalSecret,
+          },
+          body: JSON.stringify({ workspaceId: wsId, checks }),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json()) as {
+          activeUserIds: string[];
+          allowedByUser: Record<string, string[]>;
+        };
+        const activeSet = new Set(data.activeUserIds);
+
+        for (const conn of connections) {
+          if (!conn.authenticated || conn.workspaceId !== wsId) continue;
+          if (!activeSet.has(conn.userId)) {
+            if (conn.ws.readyState === conn.ws.OPEN) {
+              sendEnvelope(conn.ws, "ctrl:revoke", {
+                reason: "WORKSPACE_ACCESS_REVOKED",
+                workspaceId: wsId,
+                userId: conn.userId,
+              });
+              conn.ws.close(4001, "WORKSPACE_ACCESS_REVOKED");
+            }
+            continue;
+          }
+          const allowed = new Set(data.allowedByUser[conn.userId] ?? []);
+          for (const chId of Array.from(conn.subscribedChannels)) {
+            if (!allowed.has(chId)) {
+              conn.subscribedChannels.delete(chId);
+              if (conn.ws.readyState === conn.ws.OPEN) {
+                sendEnvelope(conn.ws, "ctrl:revoke", {
+                  reason: "CHANNEL_ACCESS_REVOKED",
+                  workspaceId: wsId,
+                  channelId: chId,
+                  userId: conn.userId,
+                });
+              }
+            }
+          }
+        }
+      } catch (err) {
+        deps.logger.warn({ err, workspaceId: wsId }, "Failed periodic subscription revalidation");
+      }
+    }
+  }
+
+  const revalidateTimer = setInterval(() => {
+    void revalidateSubscribedChannels();
+  }, revalidateMs);
+
   return {
     server,
     wss,
     triggerHeartbeatNow: () => broadcastSeqSnapshot(),
+    triggerRevalidateNow: () => revalidateSubscribedChannels(),
     close: async () => {
       clearInterval(expiryTimer);
       clearInterval(heartbeatTimer);
+      clearInterval(revalidateTimer);
       for (const timer of hydrateTimers.values()) clearTimeout(timer);
       hydrateTimers.clear();
       hydrateQueues.clear();

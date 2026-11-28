@@ -13,7 +13,7 @@ import {
   createWsHeartbeatWatchdog,
   type ChatMessageItem,
 } from "@nexushub/shared";
-import { startOutboxRelayLoop } from "@nexushub/worker";
+import { cleanupExpiredIdempotencyKeys, startOutboxRelayLoop } from "@nexushub/worker";
 import {
   startPostgresTestEnv,
   startRedisTestContainer,
@@ -1234,6 +1234,61 @@ describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))
       expect(bobSend.status).toBe(201);
     } finally {
       process.env.CHAT_RATE_LIMIT_MAX = "200";
+    }
+  });
+
+  it("purges expired (>30d) message_idempotency_keys while keeping valid rows and locking out app_rls_user", async () => {
+    const expiredKey = crypto.randomUUID();
+    const validKey = crypto.randomUUID();
+    const workerTestPool = new Pool({
+      connectionString: `postgres://worker_system_user:worker_sys_dev_pass@${pgEnv.container.getHost()}:${pgEnv.container.getPort()}/${pgEnv.container.getDatabase()}`,
+      max: 2,
+    });
+    const appTestPool = new Pool({
+      connectionString: `postgres://app_rls_user:app_rls_dev_pass@${pgEnv.container.getHost()}:${pgEnv.container.getPort()}/${pgEnv.container.getDatabase()}`,
+      max: 2,
+    });
+
+    try {
+      // Chèn 1 dòng 31 ngày trước (hết hạn) và 1 dòng 5 ngày trước (còn hạn)
+      await pgEnv.ownerPool.query(
+        `INSERT INTO message_idempotency_keys
+           (workspace_id, channel_id, sender_id, client_message_id, message_id, seq, created_at)
+         VALUES
+           ($1, $2, $3, $4, $5, 999901, now() - interval '31 days'),
+           ($1, $2, $3, $6, $7, 999902, now() - interval '5 days')`,
+        [
+          wsId,
+          generalChId,
+          ownerId,
+          expiredKey,
+          crypto.randomUUID(),
+          validKey,
+          crypto.randomUUID(),
+        ],
+      );
+
+      // Xác nhận app_rls_user KHÔNG được gọi hàm dọn TTL
+      await expect(
+        appTestPool.query(`SELECT public.cleanup_expired_idempotency_keys(30, 100)`),
+      ).rejects.toThrow();
+
+      const deleted = await cleanupExpiredIdempotencyKeys(workerTestPool, 30, 100);
+      expect(deleted).toBeGreaterThanOrEqual(1);
+
+      const remaining = await pgEnv.ownerPool.query<{ client_message_id: string }>(
+        `SELECT client_message_id FROM message_idempotency_keys
+         WHERE workspace_id = $1 AND client_message_id = ANY($2::uuid[])`,
+        [wsId, [expiredKey, validKey]],
+      );
+      expect(remaining.rows.map((r) => r.client_message_id)).toEqual([validKey]);
+
+      const idxCheck = await pgEnv.ownerPool.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE tablename = 'message_idempotency_keys' AND indexname = 'idx_msg_idempotency_created_at'`,
+      );
+      expect(idxCheck.rows).toHaveLength(1);
+    } finally {
+      await Promise.allSettled([workerTestPool.end(), appTestPool.end()]);
     }
   });
 });

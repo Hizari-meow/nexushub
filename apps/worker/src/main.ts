@@ -4,6 +4,7 @@ import { assertNonBypassRlsConnection } from "@nexushub/db";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
 import { createWorkerPoolFromEnv } from "./worker-pool.js";
 import { ensureFuturePartitions } from "./partition-maintenance.js";
+import { cleanupExpiredIdempotencyKeys } from "./idempotency-cleanup.js";
 import { startOutboxRelayLoop } from "./outbox-relay.js";
 
 const logger = createLogger("nexushub-worker");
@@ -61,6 +62,9 @@ async function bootstrap(): Promise<void> {
   const created = await ensureFuturePartitions(workerPool, 3);
   logger.info({ partitions: created }, "Verified monthly message partitions");
 
+  const purged = await cleanupExpiredIdempotencyKeys(workerPool, 30, 5000);
+  logger.info({ purged }, "Cleaned up expired message idempotency keys");
+
   await redisPub.connect();
   const relayLoop = await startOutboxRelayLoop({
     workerPool,
@@ -70,12 +74,15 @@ async function bootstrap(): Promise<void> {
     logger,
   });
 
-  // Bảo trì partition hàng ngày
+  // Bảo trì partition & dọn TTL 30 ngày idempotency keys hàng ngày
   const partTimer = setInterval(
     () => {
       if (running) {
         void ensureFuturePartitions(workerPool, 3).catch((err) => {
           logger.error({ err }, "Partition maintenance failed");
+        });
+        void cleanupExpiredIdempotencyKeys(workerPool, 30, 5000).catch((err) => {
+          logger.error({ err }, "Idempotency TTL cleanup failed");
         });
       }
     },

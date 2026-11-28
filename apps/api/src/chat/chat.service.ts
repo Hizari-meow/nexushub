@@ -637,6 +637,50 @@ export class ChatService {
     return item;
   }
 
+  /**
+   * Đọc theo lô theo (workspaceId, channelId, dải seq) phục vụ Gateway gộp hydrate.
+   */
+  async getMessagesByRangeInternal(
+    workspaceId: string,
+    channelId: string,
+    minSeq: number,
+    maxSeq: number,
+  ): Promise<ChatMessageItem[]> {
+    const safeMax = Math.min(maxSeq, minSeq + 200);
+    return this.dbService.withTenant(workspaceId, async ({ client }) => {
+      const res = await client.query<{
+        id: string;
+        workspace_id: string;
+        channel_id: string;
+        seq: string;
+        client_message_id: string;
+        sender_id: string;
+        sender_display_name: string;
+        content: string;
+        created_at: Date;
+      }>(
+        `SELECT m.id, m.workspace_id, m.channel_id, m.seq::text AS seq, m.client_message_id,
+                m.sender_id, u.display_name AS sender_display_name, m.content, m.created_at
+         FROM messages m
+         JOIN users u ON u.id = m.sender_id
+         WHERE m.workspace_id = $1 AND m.channel_id = $2 AND m.seq BETWEEN $3 AND $4
+         ORDER BY m.seq ASC`,
+        [workspaceId, channelId, minSeq, safeMax],
+      );
+      return res.rows.map((r) => ({
+        id: r.id,
+        workspaceId: r.workspace_id,
+        channelId: r.channel_id,
+        seq: Number(r.seq),
+        clientMessageId: r.client_message_id,
+        senderId: r.sender_id,
+        senderDisplayName: r.sender_display_name,
+        content: r.content,
+        createdAt: r.created_at.toISOString(),
+      }));
+    });
+  }
+
   async checkChannelAccessInternal(input: {
     workspaceId: string;
     channelId: string;

@@ -128,7 +128,239 @@ export function createGatewayServer(deps: {
   const connections = new Set<AuthenticatedSocketState>();
   const subscribedTopics = new Set<string>();
   const dedupeCache = new Set<string>();
+  const localMsgCache = new Map<string, { item: ChatMessageItem; expiresAt: number }>();
+  const hydrateQueues = new Map<string, Set<number>>();
+  const hydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const hydrateInFlight = new Map<string, Promise<Map<number, ChatMessageItem>>>();
   let redisSubHadDisconnect = false;
+
+  function cacheKeyFor(wsId: string, chId: string, seq: number): string {
+    return `cache:msg:${wsId}:${chId}:${seq}`;
+  }
+
+  function putLocalCache(wsId: string, chId: string, item: ChatMessageItem): void {
+    const k = cacheKeyFor(wsId, chId, item.seq);
+    localMsgCache.set(k, { item, expiresAt: Date.now() + 5_000 });
+    if (localMsgCache.size > 5_000) {
+      const oldest = localMsgCache.keys().next().value;
+      if (oldest) localMsgCache.delete(oldest);
+    }
+  }
+
+  function getLocalCache(wsId: string, chId: string, seq: number): ChatMessageItem | null {
+    const entry = localMsgCache.get(cacheKeyFor(wsId, chId, seq));
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      localMsgCache.delete(cacheKeyFor(wsId, chId, seq));
+      return null;
+    }
+    return entry.item;
+  }
+
+  async function hydrateRangeCoalesced(
+    wsId: string,
+    channelId: string,
+    seqs: number[],
+  ): Promise<Map<number, ChatMessageItem>> {
+    const resolved = new Map<number, ChatMessageItem>();
+    const missingFromLocal: number[] = [];
+
+    for (const s of seqs) {
+      const cached = getLocalCache(wsId, channelId, s);
+      if (cached) resolved.set(s, cached);
+      else missingFromLocal.push(s);
+    }
+    if (missingFromLocal.length === 0) return resolved;
+
+    const minMissing = Math.min(...missingFromLocal);
+    const maxMissing = Math.max(...missingFromLocal);
+    const flightKey = `${wsId}:${channelId}:${minMissing}:${maxMissing}`;
+    const existingFlight = hydrateInFlight.get(flightKey);
+    if (existingFlight) {
+      const shared = await existingFlight;
+      for (const [k, v] of shared.entries()) resolved.set(k, v);
+      return resolved;
+    }
+
+    const flightPromise = (async () => {
+      const fetched = new Map<number, ChatMessageItem>();
+      const keys = missingFromLocal.map((s) => cacheKeyFor(wsId, channelId, s));
+      const redisVals = await deps.redis.mget(...keys).catch(() => keys.map(() => null));
+      const stillMissing: number[] = [];
+      redisVals.forEach((raw, idx) => {
+        const s = missingFromLocal[idx]!;
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw) as ChatMessageItem;
+            fetched.set(s, parsed);
+            putLocalCache(wsId, channelId, parsed);
+            return;
+          } catch {
+            // fallback
+          }
+        }
+        stillMissing.push(s);
+      });
+
+      if (stillMissing.length > 0) {
+        const lockKey = `lock:hydrate:${wsId}:${channelId}`;
+        // Single-flight liên Gateway theo channel: 1 Gateway gọi batch-range, Gateway khác chờ cache Redis
+        for (let attempt = 0; attempt < 6 && stillMissing.length > 0; attempt++) {
+          const lockAcquired = await deps.redis
+            .set(lockKey, "1", "PX", 250, "NX")
+            .catch(() => "OK");
+          if (lockAcquired === "OK") {
+            try {
+              // Kiểm tra lại Redis một lần sau khi giữ lock (phòng Gateway vừa xong ngay trước đó)
+              const preVals = await deps.redis
+                .mget(...stillMissing.map((s) => cacheKeyFor(wsId, channelId, s)))
+                .catch(() => []);
+              const uncached: number[] = [];
+              stillMissing.forEach((s, idx) => {
+                const raw = preVals[idx];
+                if (raw) {
+                  try {
+                    const parsed = JSON.parse(raw) as ChatMessageItem;
+                    fetched.set(s, parsed);
+                    putLocalCache(wsId, channelId, parsed);
+                    return;
+                  } catch {
+                    // fallback
+                  }
+                }
+                uncached.push(s);
+              });
+
+              if (uncached.length > 0) {
+                const fetchMin = Math.min(...uncached);
+                const fetchMax = Math.max(...uncached);
+                const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    "x-internal-secret": internalSecret,
+                  },
+                  body: JSON.stringify({
+                    workspaceId: wsId,
+                    channelId,
+                    minSeq: fetchMin,
+                    maxSeq: fetchMax,
+                  }),
+                });
+                if (res.ok) {
+                  const data = (await res.json()) as { items: ChatMessageItem[] };
+                  const pipe = deps.redis.pipeline();
+                  for (const item of data.items) {
+                    fetched.set(item.seq, item);
+                    putLocalCache(wsId, channelId, item);
+                    pipe.set(cacheKeyFor(wsId, channelId, item.seq), JSON.stringify(item), "EX", 5);
+                  }
+                  await pipe.exec().catch(() => undefined);
+                }
+              }
+              stillMissing.length = 0;
+            } finally {
+              await deps.redis.del(lockKey).catch(() => undefined);
+            }
+            break;
+          }
+
+          await new Promise((r) => setTimeout(r, 15));
+          const retryVals = await deps.redis
+            .mget(...stillMissing.map((s) => cacheKeyFor(wsId, channelId, s)))
+            .catch(() => []);
+          const finalMissing: number[] = [];
+          stillMissing.forEach((s, idx) => {
+            const raw = retryVals[idx];
+            if (raw) {
+              try {
+                const parsed = JSON.parse(raw) as ChatMessageItem;
+                fetched.set(s, parsed);
+                putLocalCache(wsId, channelId, parsed);
+                return;
+              } catch {
+                // fallback
+              }
+            }
+            finalMissing.push(s);
+          });
+          stillMissing.length = 0;
+          stillMissing.push(...finalMissing);
+        }
+
+        // Fallback cuối cùng nếu giữ lock hết số lần thử mà vẫn còn seq chưa lấy được
+        if (stillMissing.length > 0) {
+          const fetchMin = Math.min(...stillMissing);
+          const fetchMax = Math.max(...stillMissing);
+          const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-internal-secret": internalSecret,
+            },
+            body: JSON.stringify({
+              workspaceId: wsId,
+              channelId,
+              minSeq: fetchMin,
+              maxSeq: fetchMax,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { items: ChatMessageItem[] };
+            const pipe = deps.redis.pipeline();
+            for (const item of data.items) {
+              fetched.set(item.seq, item);
+              putLocalCache(wsId, channelId, item);
+              pipe.set(cacheKeyFor(wsId, channelId, item.seq), JSON.stringify(item), "EX", 5);
+            }
+            await pipe.exec().catch(() => undefined);
+          }
+        }
+      }
+      return fetched;
+    })();
+
+    hydrateInFlight.set(flightKey, flightPromise);
+    try {
+      const resMap = await flightPromise;
+      for (const [k, v] of resMap.entries()) resolved.set(k, v);
+      return resolved;
+    } finally {
+      hydrateInFlight.delete(flightKey);
+    }
+  }
+
+  async function flushHydrateQueue(wsId: string, channelId: string): Promise<void> {
+    const qKey = `${wsId}:${channelId}`;
+    const timer = hydrateTimers.get(qKey);
+    if (timer) {
+      clearTimeout(timer);
+      hydrateTimers.delete(qKey);
+    }
+    const seqSet = hydrateQueues.get(qKey);
+    if (!seqSet || seqSet.size === 0) return;
+    hydrateQueues.delete(qKey);
+
+    const seqs = Array.from(seqSet).sort((a, b) => a - b);
+    const targets = Array.from(connections).filter(
+      (c) =>
+        c.authenticated &&
+        c.workspaceId === wsId &&
+        c.subscribedChannels.has(channelId) &&
+        c.ws.readyState === c.ws.OPEN,
+    );
+    if (targets.length === 0) return;
+
+    const hydrated = await hydrateRangeCoalesced(wsId, channelId, seqs);
+    for (const seq of seqs) {
+      const fullMessage = hydrated.get(seq);
+      if (!fullMessage) continue;
+      for (const target of targets) {
+        if (!target.subscribedChannels.has(channelId)) continue;
+        sendEnvelope(target.ws, "chat.message", fullMessage as unknown as Record<string, unknown>);
+      }
+    }
+  }
 
   function markOrCheckDedupe(workspaceId: string, channelId: string, seq: number): boolean {
     const key = `${workspaceId}:${channelId}:${seq}`;
@@ -265,34 +497,38 @@ export function createGatewayServer(deps: {
             return;
           }
 
-          const { channelId, messageId, seq } = evt.payload;
+          const { channelId, seq } = evt.payload;
           // Khử trùng tại Gateway theo (workspaceId, channelId, seq)
           if (!markOrCheckDedupe(wsId, channelId, seq)) {
             return;
           }
 
-          const targets = Array.from(connections).filter(
+          const targetsExist = Array.from(connections).some(
             (c) =>
               c.authenticated &&
               c.workspaceId === wsId &&
               c.subscribedChannels.has(channelId) &&
               c.ws.readyState === c.ws.OPEN,
           );
-          if (targets.length === 0) return;
+          if (!targetsExist) return;
 
-          const msgRes = await fetch(
-            `${internalApiUrl}/internal/v1/chat/messages/${messageId}?workspaceId=${encodeURIComponent(wsId)}`,
-            { headers: { "x-internal-secret": internalSecret } },
-          );
-          if (!msgRes.ok) return;
-          const fullMessage = (await msgRes.json()) as ChatMessageItem;
-
-          for (const target of targets) {
-            if (!target.subscribedChannels.has(channelId)) continue;
-            sendEnvelope(
-              target.ws,
-              "chat.message",
-              fullMessage as unknown as Record<string, unknown>,
+          const qKey = `${wsId}:${channelId}`;
+          let q = hydrateQueues.get(qKey);
+          if (!q) {
+            q = new Set<number>();
+            hydrateQueues.set(qKey, q);
+          }
+          q.add(seq);
+          if (q.size >= 50) {
+            await flushHydrateQueue(wsId, channelId);
+          } else if (!hydrateTimers.has(qKey)) {
+            hydrateTimers.set(
+              qKey,
+              setTimeout(() => {
+                void flushHydrateQueue(wsId, channelId).catch((err) => {
+                  deps.logger.error({ err }, "Failed flushing hydrate batch");
+                });
+              }, 15),
             );
           }
         }
@@ -578,6 +814,9 @@ export function createGatewayServer(deps: {
     close: async () => {
       clearInterval(expiryTimer);
       clearInterval(heartbeatTimer);
+      for (const timer of hydrateTimers.values()) clearTimeout(timer);
+      hydrateTimers.clear();
+      hydrateQueues.clear();
       for (const client of wss.clients) {
         if (client.readyState === client.OPEN) {
           sendEnvelope(client, "ws.reconnect_hint", { reason: "GATEWAY_SHUTDOWN" });

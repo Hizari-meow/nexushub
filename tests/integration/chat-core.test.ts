@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import type { INestApplication } from "@nestjs/common";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ChatService, createApiApp } from "@nexushub/api";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
@@ -740,5 +740,127 @@ describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))
     }
 
     expect(sqlCounts).toEqual([9, 9, 9]);
+  });
+
+  it("coalesces multi-gateway burst hydration via batch-range and Redis single-flight cache", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "hydrate-batch-test", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    const chatService = apiApp.get(ChatService);
+    const rangeSpy = vi.spyOn(chatService, "getMessagesByRangeInternal");
+    const singleSpy = vi.spyOn(chatService, "getMessageByIdInternal");
+
+    // Tạo thêm 3 gateway phụ (tổng 4 gateway cùng lắng nghe 1 burst 20 tin)
+    const extraGws: Array<{
+      gw: ReturnType<typeof createGatewayServer>;
+      r: Redis;
+      sub: Redis;
+      url: string;
+    }> = [];
+    for (let i = 0; i < 3; i++) {
+      const r = new Redis({ host: redisEnv.host, port: redisEnv.port });
+      const sub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+      const gw = createGatewayServer({
+        redis: r,
+        redisSub: sub,
+        metrics: createServiceMetrics(`test-hyd-gw-${i}`),
+        logger: createLogger(`test-hyd-gw-${i}`),
+        allowedOrigins: [allowedOrigin],
+        internalApiUrl: apiBaseUrl,
+        heartbeatIntervalMs: 60_000,
+      });
+      await new Promise<void>((resolve) => gw.server.listen(0, "127.0.0.1", resolve));
+      const url = `ws://127.0.0.1:${(gw.server.address() as AddressInfo).port}`;
+      extraGws.push({ gw, r, sub, url });
+    }
+
+    const clients: Array<{ ws: WsClient; seqs: Set<number> }> = [];
+    for (const url of [gwUrl, ...extraGws.map((g) => g.url)]) {
+      const tk = (await (
+        await fetch(`${apiBaseUrl}/api/v1/ws-ticket`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${ownerJwt}` },
+        })
+      ).json()) as { ticket: string };
+      const client = new WsClient(`${url}/ws/chat?ticket=${encodeURIComponent(tk.ticket)}`, {
+        headers: { Origin: allowedOrigin },
+      });
+      const seqs = new Set<number>();
+      await new Promise<void>((resolve, reject) => {
+        client.on("error", reject);
+        client.on("message", (raw) => {
+          const env = JSON.parse(raw.toString()) as {
+            type: string;
+            payload: Record<string, unknown>;
+          };
+          if (env.type === "ws.ready") {
+            client.send(
+              JSON.stringify({
+                v: 1,
+                type: "channel.subscribe",
+                id: crypto.randomUUID(),
+                ts: new Date().toISOString(),
+                payload: { channelId: ch.id },
+              }),
+            );
+            return;
+          }
+          if (env.type === "channel.subscribed") {
+            resolve();
+            return;
+          }
+          if (env.type === "chat.message") {
+            seqs.add(Number(env.payload.seq));
+          }
+        });
+      });
+      clients.push({ ws: client, seqs });
+    }
+
+    rangeSpy.mockClear();
+    singleSpy.mockClear();
+    const burstCount = 20;
+    await Promise.all(
+      Array.from({ length: burstCount }, (_, idx) =>
+        fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: `batch-test-${idx + 1}`,
+            clientMessageId: crypto.randomUUID(),
+          }),
+        }),
+      ),
+    );
+
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (clients.every((c) => c.seqs.size >= burstCount)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    for (const c of clients) {
+      expect(c.seqs.size).toBe(burstCount);
+      c.ws.close();
+    }
+    const rangeCalls = rangeSpy.mock.calls.length;
+    const singleCalls = singleSpy.mock.calls.length;
+    rangeSpy.mockRestore();
+    singleSpy.mockRestore();
+
+    // Không dùng đường đơn lẻ N*G (=80); batch-range + Redis single-flight giảm mạnh hẳn (< 2x burst trên 4 GW)
+    expect(singleCalls).toBe(0);
+    expect(rangeCalls).toBeGreaterThanOrEqual(1);
+    expect(rangeCalls).toBeLessThan(burstCount * 2);
+
+    for (const g of extraGws) {
+      await g.gw.close();
+      await Promise.allSettled([g.sub.quit(), g.r.quit()]);
+    }
   });
 });

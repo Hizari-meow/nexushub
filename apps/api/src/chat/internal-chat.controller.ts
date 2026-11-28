@@ -102,6 +102,38 @@ export class InternalChatController {
     );
   }
 
+  @Post("messages/batch-range")
+  @HttpCode(200)
+  async getMessagesBatchRangeInternal(
+    @Headers("x-internal-secret") secret: string | undefined,
+    @Body()
+    body: {
+      workspaceId?: string;
+      channelId?: string;
+      minSeq?: number;
+      maxSeq?: number;
+    },
+  ) {
+    assertInternalSecret(secret);
+    const workspaceId = UuidSchema.parse(body.workspaceId);
+    const channelId = UuidSchema.parse(body.channelId);
+    const minSeq = Number(body.minSeq);
+    const maxSeq = Number(body.maxSeq);
+    if (!Number.isInteger(minSeq) || !Number.isInteger(maxSeq) || minSeq < 1 || maxSeq < minSeq) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: "Dải seq batch-range không hợp lệ",
+      });
+    }
+    const items = await this.chatService.getMessagesByRangeInternal(
+      workspaceId,
+      channelId,
+      minSeq,
+      maxSeq,
+    );
+    return { items };
+  }
+
   @Get("channels/:channelId/access")
   async checkChannelAccess(
     @Headers("x-internal-secret") secret: string | undefined,

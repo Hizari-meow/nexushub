@@ -8,6 +8,7 @@ import {
   channelMembers,
   channelSequences,
   guestResourceGrants,
+  messageIdempotencyKeys,
   messages,
   outboxEvents,
   refreshSessions,
@@ -321,9 +322,17 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
         resourceType: "workspace",
         resourceId: wsA,
       });
+      await db.insert(messageIdempotencyKeys).values({
+        workspaceId: wsA,
+        channelId: chA,
+        senderId: uA,
+        clientMessageId: randomUUID(),
+        messageId: randomUUID(),
+        seq: 1,
+      });
     });
 
-    // Workspace B không đọc hay sửa được bất kỳ bảng GD2b nào của Workspace A
+    // Workspace B không đọc hay sửa được bất kỳ bảng GD2b/GD3a nào của Workspace A
     await withTenantTx(env.appPool, wsB, async ({ db }) => {
       expect(
         await db
@@ -343,6 +352,12 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
       expect(await db.select().from(auditLogs).where(eq(auditLogs.workspaceId, wsA))).toHaveLength(
         0,
       );
+      expect(
+        await db
+          .select()
+          .from(messageIdempotencyKeys)
+          .where(eq(messageIdempotencyKeys.workspaceId, wsA)),
+      ).toHaveLength(0);
     });
 
     // audit_logs bất biến với app_rls_user: cấm UPDATE/DELETE

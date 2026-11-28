@@ -86,6 +86,37 @@ export const CreateChannelSchema = z.object({
 });
 export type CreateChannelInput = z.infer<typeof CreateChannelSchema>;
 
+export const CreateDmSchema = z.object({
+  targetUserId: z.string().uuid(),
+});
+export type CreateDmInput = z.infer<typeof CreateDmSchema>;
+
+export const SendMessageSchema = z.object({
+  content: z.string().trim().min(1).max(4000),
+  clientMessageId: z.string().uuid(),
+});
+export type SendMessageInput = z.infer<typeof SendMessageSchema>;
+
+export const ChannelMemberAddSchema = z.object({
+  userId: z.string().uuid(),
+});
+
+export const WsChatSendPayloadSchema = z.object({
+  channelId: z.string().uuid(),
+  clientMessageId: z.string().uuid(),
+  content: z.string().trim().min(1).max(4000),
+});
+
+export const WsChannelSubscribeSchema = z.object({
+  channelId: z.string().uuid(),
+  lastSeq: z.number().int().min(0).optional(),
+});
+
+export const OUTBOX_WAKEUP_CHANNEL = "outbox:wakeup";
+export const OUTBOX_BACKUP_POLL_MS = 75;
+
+export * from "./chat-buffer.js";
+
 export const UuidSchema = z.string().uuid();
 
 export const WsEnvelopeSchema = z.object({

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
+  ChannelReorderBuffer,
   CreateChannelSchema,
   CreateInviteSchema,
   LARGE_CHANNEL_THRESHOLD,
@@ -12,6 +13,7 @@ import {
   RegisterSchema,
   WorkspaceRoleSchema,
   WsEnvelopeSchema,
+  type ChatMessageItem,
 } from "./index.js";
 
 describe("@nexushub/shared constants and schemas", () => {
@@ -68,5 +70,32 @@ describe("@nexushub/shared constants and schemas", () => {
         displayName: "Alice",
       }).success,
     ).toBe(true);
+  });
+
+  it("deduplicates, reorders out-of-order messages, and detects seq gaps for catch-up", () => {
+    const buf = new ChannelReorderBuffer();
+    const makeMsg = (seq: number): ChatMessageItem => ({
+      id: `msg-${seq}`,
+      workspaceId: "ws-1",
+      channelId: "ch-1",
+      seq,
+      clientMessageId: `cmid-${seq}`,
+      senderId: "u-1",
+      senderDisplayName: "Alice",
+      content: `hello ${seq}`,
+      createdAt: "2026-11-28T00:00:00.000Z",
+    });
+
+    expect(buf.push(makeMsg(1))).toEqual({ inserted: true, gapAfterSeq: null });
+    // Tin 3 đến trước tin 2 -> phát hiện lỗ hổng sau seq=1
+    expect(buf.push(makeMsg(3))).toEqual({ inserted: true, gapAfterSeq: 1 });
+    // Đẩy trùng tin 3 -> bỏ qua không nhân đôi
+    expect(buf.push(makeMsg(3))).toEqual({ inserted: false, gapAfterSeq: 1 });
+    // Tin 2 về bù -> lấp lỗ hổng, mảng sắp theo đúng seq 1, 2, 3
+    expect(buf.push(makeMsg(2))).toEqual({ inserted: true, gapAfterSeq: null });
+    expect(buf.getMessages().map((m) => m.seq)).toEqual([1, 2, 3]);
+
+    // Heartbeat báo serverLastSeq=5 -> yêu cầu bù afterSeq=3
+    expect(buf.observeServerLastSeq(5)).toBe(3);
   });
 });

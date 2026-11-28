@@ -25,6 +25,7 @@ export const channels = pgTable("channels", {
     .references(() => workspaces.id, { onDelete: "cascade" }),
   type: text("type").notNull(),
   name: text("name").notNull(),
+  dmPairKey: text("dm_pair_key"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -195,12 +196,33 @@ export const auditLogs = pgTable("audit_logs", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const messageIdempotencyKeys = pgTable(
+  "message_idempotency_keys",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    channelId: uuid("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    senderId: uuid("sender_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    clientMessageId: uuid("client_message_id").notNull(),
+    messageId: uuid("message_id").notNull(),
+    seq: bigint("seq", { mode: "number" }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.channelId, t.senderId, t.clientMessageId] })],
+);
+
 export const schema = {
   workspaces,
   channels,
   channelSequences,
   channelMembers,
   messages,
+  messageIdempotencyKeys,
   outboxEvents,
   users,
   authIdentities,

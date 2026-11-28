@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   apiRequest,
   clearAccessToken,
-  getAccessToken,
+  ensureAccessToken,
   setAccessToken,
   type WorkspaceSummary,
 } from "../../lib/api-client";
@@ -21,15 +21,10 @@ export default function WorkspacesPage() {
     let active = true;
     async function load() {
       try {
-        let token = getAccessToken();
+        const token = await ensureAccessToken();
         if (!token) {
-          const refreshed = await apiRequest<{ accessToken: string }>("/api/v1/auth/refresh", {
-            method: "POST",
-            includeCsrf: true,
-            token: null,
-          });
-          token = refreshed.accessToken;
-          setAccessToken(token);
+          if (active) router.replace("/login");
+          return;
         }
         const data = await apiRequest<{ workspaces: WorkspaceSummary[] }>(
           "/api/v1/auth/workspaces",

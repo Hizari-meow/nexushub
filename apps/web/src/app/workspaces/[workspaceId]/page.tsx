@@ -3,12 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import {
-  apiRequest,
-  clearAccessToken,
-  getAccessToken,
-  setAccessToken,
-} from "../../../lib/api-client";
+import { apiRequest, clearAccessToken, ensureAccessToken } from "../../../lib/api-client";
 
 interface WorkspaceDetail {
   id: string;
@@ -38,15 +33,10 @@ export default function WorkspaceDetailPage() {
     let active = true;
     async function load() {
       try {
-        let token = getAccessToken();
+        const token = await ensureAccessToken();
         if (!token) {
-          const refreshed = await apiRequest<{ accessToken: string }>("/api/v1/auth/refresh", {
-            method: "POST",
-            includeCsrf: true,
-            token: null,
-          });
-          token = refreshed.accessToken;
-          setAccessToken(token);
+          if (active) router.replace("/login");
+          return;
         }
 
         const [wsRes, chRes] = await Promise.all([

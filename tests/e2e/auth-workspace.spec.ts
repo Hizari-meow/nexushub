@@ -40,4 +40,17 @@ test("register -> create workspace -> logout -> login -> open workspace", async 
   await expect(page).toHaveURL(/\/workspaces\/[0-9a-f-]+$/);
   await expect(page.getByRole("heading", { name: workspaceName })).toBeVisible();
   await expect(page.getByText("#general")).toBeVisible();
+
+  // 6. Tải lại trang vẫn đăng nhập được nhờ silent refresh cookie HttpOnly, và KHÔNG có token trong Web Storage
+  await page.reload();
+  await expect(page).toHaveURL(/\/workspaces\/[0-9a-f-]+$/);
+  await expect(page.getByRole("heading", { name: workspaceName })).toBeVisible();
+  await expect(page.getByText("#general")).toBeVisible();
+
+  const storageAudit = await page.evaluate(() => ({
+    localStorageKeys: Object.keys(window.localStorage),
+    sessionStorageKeys: Object.keys(window.sessionStorage),
+  }));
+  expect(storageAudit.localStorageKeys).toEqual([]);
+  expect(storageAudit.sessionStorageKeys).toEqual([]);
 });

@@ -72,7 +72,7 @@ export default [
     },
   },
   {
-    files: ["apps/web/**/*.ts", "apps/web/**/*.tsx"],
+    files: ["apps/web/**/*.ts", "apps/web/**/*.tsx", "tests/e2e/**/*.ts"],
     languageOptions: {
       globals: {
         window: "readonly",
@@ -81,6 +81,7 @@ export default [
         HTMLElement: "readonly",
         navigator: "readonly",
         localStorage: "readonly",
+        sessionStorage: "readonly",
       },
     },
     plugins: {

@@ -46,3 +46,17 @@ Thiết lập thực tế tại [`apps/api/src/auth/cookie.utils.ts`](../../apps
 |---|---|---|---|---|
 | **Production / Staging HTTPS** (`NODE_ENV=production` hoặc `COOKIE_SECURE=true`) | `true` | `__Host-nexushub_refresh` | `__Host-nexushub_csrf` | `Secure=true`, `SameSite=Lax`, `Path=/`, không đặt `Domain` (tuân thủ RFC 6265bis cho tiền tố `__Host-`); Refresh bật `HttpOnly=true`, CSRF `HttpOnly=false` để double-submit header `X-CSRF-Token`. |
 | **Local Dev / CI E2E HTTP** (`http://127.0.0.1` / `localhost`, `COOKIE_SECURE=false`) | `false` | `nexushub_refresh` | `nexushub_csrf` | Trình duyệt từ chối cookie tiền tố `__Host-` trên kết nối HTTP thuần, nên tắt tiền tố ở local; `HttpOnly=true` cho Refresh (`Path=/api/v1/auth`), `SameSite=Lax`. |
+
+---
+
+## 4. Cách ly Mạng & Bảo vệ Endpoint Nội bộ (`/internal/*`)
+
+Các endpoint `/internal/v1/*` phục vụ giao tiếp nội bộ giữa Gateway và API (`batch-range`, `messages`, `subscriptions/revalidate`, `seq-snapshot`). Lớp phòng vệ được áp dụng theo chiều sâu:
+
+1. **Web Proxy (`apps/web`):** [`apps/web/src/app/api/v1/[...path]/route.ts`](../../apps/web/src/app/api/v1/[...path]/route.ts) chỉ forward `/api/v1/*` và từ chối `404` ngay tại lớp biên nếu path chứa phân đoạn `internal`; không chuyển tiếp header `x-internal-secret`.
+2. **Public Ingress / Reverse Proxy (Bắt buộc ở Staging/Production):**
+   - Cấu hình Ingress / Nginx / ALB **chặn HTTP 403/404 mọi request tới `/internal/*` từ Internet**.
+   - Đặt API, Gateway, Worker, PostgreSQL, Redis trong **Private Subnet / VPC riêng**, chỉ mở cổng HTTP Ingress cho Web (`3005`) và Public API (`/api/v1/*`, `/ws/*`); traffic `/internal/*` chỉ đi qua Service DNS nội bộ hoặc mTLS mesh.
+3. **Bí mật nội bộ `INTERNAL_API_SECRET` & Hướng nâng cấp GĐ6 (`RSK-027`):**
+   - Ngoài `development`/`test`, `INTERNAL_API_SECRET` bắt buộc ≥ 16 ký tự và được kiểm tra bằng `crypto.timingSafeEqual`.
+   - Bí mật tĩnh dài hạn không cung cấp danh tính từng service; ở GĐ6 Production Hardening cần xoay vòng định kỳ và nâng cấp lên **mTLS hoặc short-lived internal JWT** cấp bởi KMS/Workload Identity.

@@ -1,4 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
+import { isDisallowedProxyPath } from "../../../../lib/proxy-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -11,6 +12,12 @@ async function proxyRequest(
   context: { params: Promise<{ path: string[] }> },
 ): Promise<NextResponse> {
   const { path } = await context.params;
+  if (isDisallowedProxyPath(path)) {
+    return NextResponse.json(
+      { code: "NOT_FOUND", message: "Route không tồn tại" },
+      { status: 404 },
+    );
+  }
   const targetUrl = new URL(`/api/v1/${path.join("/")}`, resolveApiOrigin());
   targetUrl.search = req.nextUrl.search;
 

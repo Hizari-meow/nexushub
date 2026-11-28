@@ -1291,4 +1291,43 @@ describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))
       await Promise.allSettled([workerTestPool.end(), appTestPool.end()]);
     }
   });
+
+  it("blocks /internal/v1/chat/* on public API port without valid internal secret and blocks /api/v1/internal/*", async () => {
+    const publicAttempt = await fetch(`${apiBaseUrl}/internal/v1/chat/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${ownerJwt}`,
+      },
+      body: JSON.stringify({
+        workspaceId: wsId,
+        channelId: generalChId,
+        senderId: ownerId,
+        senderRole: "OWNER",
+        content: "bypass attempt",
+        clientMessageId: crypto.randomUUID(),
+      }),
+    });
+    expect(publicAttempt.status).toBe(403);
+
+    const wrongSecret = await fetch(`${apiBaseUrl}/internal/v1/chat/seq-snapshot`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-internal-secret": "wrong_secret_value_123456",
+      },
+      body: JSON.stringify({ workspaceId: wsId, channelIds: [generalChId] }),
+    });
+    expect(wrongSecret.status).toBe(403);
+
+    const prefixedAttempt = await fetch(`${apiBaseUrl}/api/v1/internal/v1/chat/seq-snapshot`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${ownerJwt}`,
+      },
+      body: JSON.stringify({ workspaceId: wsId, channelIds: [generalChId] }),
+    });
+    expect(prefixedAttempt.status).toBe(404);
+  });
 });

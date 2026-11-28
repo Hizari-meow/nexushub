@@ -2,6 +2,8 @@ node_modules
 dist
 .next
 coverage
+test-results
+playwright-report
 .env
 *.tsbuildinfo
 .DS_Store

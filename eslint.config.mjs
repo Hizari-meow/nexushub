@@ -23,6 +23,9 @@ export default [
       globals: {
         process: "readonly",
         console: "readonly",
+        URL: "readonly",
+        fetch: "readonly",
+        setTimeout: "readonly",
       },
     },
   },
@@ -38,12 +41,16 @@ export default [
         process: "readonly",
         console: "readonly",
         Buffer: "readonly",
+        TextEncoder: "readonly",
+        TextDecoder: "readonly",
         setTimeout: "readonly",
         clearTimeout: "readonly",
         setInterval: "readonly",
         clearInterval: "readonly",
         URL: "readonly",
         fetch: "readonly",
+        Response: "readonly",
+        Headers: "readonly",
         performance: "readonly",
       },
     },
@@ -66,6 +73,16 @@ export default [
   },
   {
     files: ["apps/web/**/*.ts", "apps/web/**/*.tsx"],
+    languageOptions: {
+      globals: {
+        window: "readonly",
+        document: "readonly",
+        HTMLFormElement: "readonly",
+        HTMLElement: "readonly",
+        navigator: "readonly",
+        localStorage: "readonly",
+      },
+    },
     plugins: {
       "@next/next": nextPlugin,
     },

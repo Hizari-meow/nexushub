@@ -3,6 +3,7 @@ packages:
   - "packages/*"
 
 allowBuilds:
+  argon2: true
   esbuild: true
   protobufjs: true
   ssh2: true

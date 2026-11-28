@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  ACCESS_TOKEN_TTL_SECONDS,
+  CreateChannelSchema,
+  CreateInviteSchema,
   LARGE_CHANNEL_THRESHOLD,
   MAX_CHANNEL_MEMBERS,
   MAX_WORKSPACE_MEMBERS,
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
+  PasswordSchema,
+  RegisterSchema,
   WorkspaceRoleSchema,
   WsEnvelopeSchema,
 } from "./index.js";
@@ -12,11 +19,25 @@ describe("@nexushub/shared constants and schemas", () => {
     expect(LARGE_CHANNEL_THRESHOLD).toBe(300);
     expect(MAX_WORKSPACE_MEMBERS).toBe(5000);
     expect(MAX_CHANNEL_MEMBERS).toBe(5000);
+    expect(ACCESS_TOKEN_TTL_SECONDS).toBe(900);
   });
 
-  it("validates workspace roles and WS envelope", () => {
+  it("validates workspace roles, invites, channels, and WS envelope", () => {
     expect(WorkspaceRoleSchema.parse("GUEST")).toBe("GUEST");
     expect(() => WorkspaceRoleSchema.parse("SUPERADMIN")).toThrow();
+
+    const invite = CreateInviteSchema.parse({
+      role: "GUEST",
+      scopedResourceGrants: {
+        channelIds: ["01936c8e-7b1a-7000-8000-000000000009"],
+      },
+    });
+    expect(invite.expiresInHours).toBe(48);
+    expect(invite.scopedResourceGrants.channelIds).toHaveLength(1);
+    expect(invite.scopedResourceGrants.docIds).toEqual([]);
+
+    const ch = CreateChannelSchema.parse({ name: "general" });
+    expect(ch.type).toBe("PUBLIC");
 
     const validEnvelope = WsEnvelopeSchema.parse({
       v: 1,
@@ -26,5 +47,26 @@ describe("@nexushub/shared constants and schemas", () => {
       payload: { channelId: "ch-1" },
     });
     expect(validEnvelope.v).toBe(1);
+  });
+
+  it("enforces SRS password length policy without forcing special characters", () => {
+    expect(PASSWORD_MIN_LENGTH).toBe(12);
+    expect(PASSWORD_MAX_LENGTH).toBe(128);
+
+    // Chấp nhận passphrase thuần chữ thường >= 12 ký tự (theo NIST SP 800-63B & SRS)
+    expect(PasswordSchema.safeParse("correct horse battery staple").success).toBe(true);
+    expect(PasswordSchema.safeParse("twelvechars1").success).toBe(true);
+
+    // Từ chối < 12 hoặc > 128 ký tự
+    expect(PasswordSchema.safeParse("shortpass11").success).toBe(false);
+    expect(PasswordSchema.safeParse("a".repeat(129)).success).toBe(false);
+
+    expect(
+      RegisterSchema.safeParse({
+        email: "alice@example.com",
+        password: "validpassphrase12",
+        displayName: "Alice",
+      }).success,
+    ).toBe(true);
   });
 });

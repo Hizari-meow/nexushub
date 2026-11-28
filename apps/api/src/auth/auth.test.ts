@@ -1,6 +1,7 @@
 import "reflect-metadata";
 import type { ExecutionContext } from "@nestjs/common";
 import { Reflector } from "@nestjs/core";
+import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { CsrfGuard, ROLES_KEY, RolesGuard } from "./auth.guards.js";
 import type { OidcAuthAdapter } from "./oidc-auth.adapter.js";
@@ -76,7 +77,7 @@ describe("TokenService (15m JWT minimal claims + opaque tokens)", () => {
     });
   });
 
-  it("rejects tampered JWT tokens and enforces workspace claims on workspace scope", async () => {
+  it("rejects tampered, expired, alg=none, wrong-iss, and wrong-aud JWT tokens", async () => {
     const { token } = await tokenService.signAccessToken({
       userId: "user-1",
       sessionId: "sess-1",
@@ -85,6 +86,53 @@ describe("TokenService (15m JWT minimal claims + opaque tokens)", () => {
     const parts = token.split(".");
     const tampered = `${parts[0]}.${parts[1]}.invalid_signature`;
     expect(await tokenService.verifyAccessToken(tampered)).toBeNull();
+
+    // Token alg: none (không chữ ký) phải bị từ chối nhờ ghim HS256
+    const algNoneHeader = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString(
+      "base64url",
+    );
+    const fakePayload = Buffer.from(
+      JSON.stringify({
+        sub: "user-1",
+        sid: "sess-1",
+        scope: "preauth",
+        iss: "nexushub-api",
+        aud: "nexushub-api",
+        exp: Math.floor(Date.now() / 1000) + 900,
+      }),
+    ).toString("base64url");
+    expect(await tokenService.verifyAccessToken(`${algNoneHeader}.${fakePayload}.`)).toBeNull();
+
+    const secret = new TextEncoder().encode("nexushub_dev_jwt_secret_minimum_32_bytes_key");
+    // Token hết hạn
+    const expiredToken = await new SignJWT({ scope: "preauth", sid: "sess-1" })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setSubject("user-1")
+      .setIssuer("nexushub-api")
+      .setAudience("nexushub-api")
+      .setExpirationTime(Math.floor(Date.now() / 1000) - 60)
+      .sign(secret);
+    expect(await tokenService.verifyAccessToken(expiredToken)).toBeNull();
+
+    // Sai issuer (iss)
+    const wrongIss = await new SignJWT({ scope: "preauth", sid: "sess-1" })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setSubject("user-1")
+      .setIssuer("rogue-issuer")
+      .setAudience("nexushub-api")
+      .setExpirationTime("15m")
+      .sign(secret);
+    expect(await tokenService.verifyAccessToken(wrongIss)).toBeNull();
+
+    // Sai audience (aud)
+    const wrongAud = await new SignJWT({ scope: "preauth", sid: "sess-1" })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setSubject("user-1")
+      .setIssuer("nexushub-api")
+      .setAudience("wrong-audience")
+      .setExpirationTime("15m")
+      .sign(secret);
+    expect(await tokenService.verifyAccessToken(wrongAud)).toBeNull();
 
     await expect(
       tokenService.signAccessToken({
@@ -103,7 +151,7 @@ describe("CsrfGuard and RolesGuard", () => {
   const guard = new CsrfGuard(new PasswordService());
   const rolesGuard = new RolesGuard(new Reflector());
 
-  it("rejects cross-origin Origin/Referer and mismatched X-CSRF-Token", () => {
+  it("rejects cross-origin Origin/Referer and missing or mismatched X-CSRF-Token", () => {
     expect(() =>
       guard.canActivate(
         mockHttpContext({
@@ -112,6 +160,36 @@ describe("CsrfGuard and RolesGuard", () => {
             "x-csrf-token": "tok-1",
           },
           cookies: { nexushub_csrf: "tok-1" },
+        }),
+      ),
+    ).toThrow();
+
+    expect(() =>
+      guard.canActivate(
+        mockHttpContext({
+          headers: {
+            referer: "https://evil.example.com/phish",
+            "x-csrf-token": "tok-1",
+          },
+          cookies: { nexushub_csrf: "tok-1" },
+        }),
+      ),
+    ).toThrow();
+
+    // Thiếu header X-CSRF-Token hoặc thiếu cookie CSRF
+    expect(() =>
+      guard.canActivate(
+        mockHttpContext({
+          headers: { origin: "http://localhost:3005" },
+          cookies: { nexushub_csrf: "tok-1" },
+        }),
+      ),
+    ).toThrow();
+    expect(() =>
+      guard.canActivate(
+        mockHttpContext({
+          headers: { origin: "http://localhost:3005", "x-csrf-token": "tok-1" },
+          cookies: {},
         }),
       ),
     ).toThrow();

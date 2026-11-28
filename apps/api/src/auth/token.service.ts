@@ -55,6 +55,7 @@ export class TokenService {
       .setProtectedHeader({ alg: "HS256", typ: "JWT" })
       .setSubject(input.userId)
       .setIssuer("nexushub-api")
+      .setAudience("nexushub-api")
       .setJti(crypto.randomUUID())
       .setIssuedAt()
       .setExpirationTime(`${ACCESS_TOKEN_TTL_SECONDS}s`)
@@ -67,6 +68,7 @@ export class TokenService {
     try {
       const { payload } = await jwtVerify(token, this.secretKey, {
         issuer: "nexushub-api",
+        audience: "nexushub-api",
         algorithms: ["HS256"],
       });
       if (!payload.sub || typeof payload.sid !== "string" || typeof payload.exp !== "number") {

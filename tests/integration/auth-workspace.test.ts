@@ -6,7 +6,7 @@ import type { INestApplication } from "@nestjs/common";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { AuthService, createApiApp } from "@nexushub/api";
+import { AuthService, TokenService, createApiApp } from "@nexushub/api";
 import { ErrorCode, PASSWORD_MIN_LENGTH } from "@nexushub/shared";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics } from "@nexushub/observability";
@@ -568,5 +568,241 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
       headers: { Authorization: `Bearer ${guestJwt}` },
     });
     expect(afterRevokeHttp.status).toBe(401);
+  });
+
+  it("enforces missing CSRF, expired/email-locked invites, cross-ws route check, expired WS ticket, invalid WS auth.refresh, and revokes live WS <= 2s across 20 runs", async () => {
+    // 1. Missing X-CSRF-Token header -> 403 CSRF_INVALID
+    const regUser = await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "sec-extra-owner@example.com",
+        password: "extra owner passphrase",
+        displayName: "Extra Owner",
+      }),
+    });
+    expect(regUser.status).toBe(201);
+    const ownerCookies = parseCookies(getSetCookieHeaders(regUser));
+    const ownerPreauth = ((await regUser.json()) as { accessToken: string }).accessToken;
+
+    const missingCsrfRes = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: allowedOrigin,
+        Cookie: `nexushub_refresh=${ownerCookies.nexushub_refresh}; nexushub_csrf=${ownerCookies.nexushub_csrf}`,
+      },
+    });
+    expect(missingCsrfRes.status).toBe(403);
+
+    // 2. Tạo 2 workspace để test cross-workspace route check + invite hết hạn/sai email
+    const ws1Res = await fetch(`${apiBaseUrl}/api/v1/workspaces`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerPreauth}` },
+      body: JSON.stringify({ name: "Sec Org One" }),
+    });
+    const ws1Json = (await ws1Res.json()) as { workspace: { id: string }; accessToken: string };
+    const ws1Id = ws1Json.workspace.id;
+    const ws1OwnerJwt = ws1Json.accessToken;
+
+    // Gọi sai workspace ID với token của workspace khác -> 403 FORBIDDEN
+    const otherWsId = crypto.randomUUID();
+    const wrongWsRoute = await fetch(`${apiBaseUrl}/api/v1/workspaces/${otherWsId}`, {
+      headers: { Authorization: `Bearer ${ws1OwnerJwt}` },
+    });
+    expect(wrongWsRoute.status).toBe(403);
+
+    // 3. Invite hết hạn -> 400 INVITE_INVALID
+    const expInvRes = await fetch(`${apiBaseUrl}/api/v1/workspaces/${ws1Id}/invites`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ws1OwnerJwt}` },
+      body: JSON.stringify({ role: "MEMBER" }),
+    });
+    const expInv = (await expInvRes.json()) as { inviteId: string; token: string };
+    await pgEnv.ownerPool.query(
+      `UPDATE workspace_invites SET expires_at = now() - interval '1 hour' WHERE id = $1`,
+      [expInv.inviteId],
+    );
+
+    const memberReg = await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "sec-member@example.com",
+        password: "member secure passphrase",
+        displayName: "Sec Member",
+      }),
+    });
+    const memberRegJson = (await memberReg.json()) as {
+      accessToken: string;
+      user: { id: string };
+    };
+
+    const acceptExpired = await fetch(`${apiBaseUrl}/api/v1/invites/accept`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${memberRegJson.accessToken}`,
+      },
+      body: JSON.stringify({ token: expInv.token }),
+    });
+    expect(acceptExpired.status).toBe(400);
+
+    // 4. Invite khoá cứng email khác -> 403 INVITE_INVALID
+    const emailInvRes = await fetch(`${apiBaseUrl}/api/v1/workspaces/${ws1Id}/invites`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ws1OwnerJwt}` },
+      body: JSON.stringify({ role: "MEMBER", email: "someone-else@example.com" }),
+    });
+    const emailInv = (await emailInvRes.json()) as { token: string };
+    const wrongEmailAccept = await fetch(`${apiBaseUrl}/api/v1/invites/accept`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${memberRegJson.accessToken}`,
+      },
+      body: JSON.stringify({ token: emailInv.token }),
+    });
+    expect(wrongEmailAccept.status).toBe(403);
+
+    // 5. Invite hợp lệ để vào Workspace + test WS ticket quá hạn TTL + invalid auth.refresh
+    const validInvRes = await fetch(`${apiBaseUrl}/api/v1/workspaces/${ws1Id}/invites`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ws1OwnerJwt}` },
+      body: JSON.stringify({ role: "MEMBER", email: "sec-member@example.com" }),
+    });
+    const validInv = (await validInvRes.json()) as { token: string };
+    expect(
+      (
+        await fetch(`${apiBaseUrl}/api/v1/invites/accept`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: `Bearer ${memberRegJson.accessToken}`,
+          },
+          body: JSON.stringify({ token: validInv.token }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const selectRes = await fetch(`${apiBaseUrl}/api/v1/auth/select-workspace`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${memberRegJson.accessToken}`,
+      },
+      body: JSON.stringify({ workspaceId: ws1Id }),
+    });
+    const memberJwt = ((await selectRes.json()) as { accessToken: string }).accessToken;
+
+    // Ép WS ticket hết hạn sau 1s trên Redis -> Gateway đóng 4001 INVALID_OR_USED_TICKET
+    const expTicketRes = await fetch(`${apiBaseUrl}/api/v1/ws-ticket`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${memberJwt}` },
+    });
+    const { ticket: expTicket } = (await expTicketRes.json()) as { ticket: string };
+    await apiRedis.expire(`ws:ticket:${expTicket}`, 1);
+    await new Promise((r) => setTimeout(r, 1150));
+
+    const expiredTicketClose = await new Promise<{ code: number; reason: string }>((resolve) => {
+      const wsExp = new WsClient(`${gwUrl}/ws/chat?ticket=${expTicket}`, {
+        headers: { Origin: allowedOrigin },
+      });
+      wsExp.on("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    expect(expiredTicketClose.code).toBe(4001);
+    expect(expiredTicketClose.reason).toBe("INVALID_OR_USED_TICKET");
+
+    // Gửi auth.refresh chứa JWT giả alg=none -> Gateway đóng 4001 AUTH_REFRESH_FAILED
+    const badRefreshTicketRes = await fetch(`${apiBaseUrl}/api/v1/ws-ticket`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${memberJwt}` },
+    });
+    const { ticket: badRefreshTicket } = (await badRefreshTicketRes.json()) as { ticket: string };
+    const badWs = new WsClient(`${gwUrl}/ws/chat?ticket=${badRefreshTicket}`, {
+      headers: { Origin: allowedOrigin },
+    });
+    await new Promise<void>((resolve) => {
+      badWs.on("message", (raw) => {
+        if ((JSON.parse(raw.toString()) as { type: string }).type === "ws.ready") resolve();
+      });
+    });
+    const badRefreshClose = new Promise<{ code: number; reason: string }>((resolve) => {
+      badWs.on("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    badWs.send(
+      JSON.stringify({
+        v: 1,
+        type: "auth.refresh",
+        id: crypto.randomUUID(),
+        ts: new Date().toISOString(),
+        payload: { accessToken: "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ4In0." },
+      }),
+    );
+    expect(await badRefreshClose).toMatchObject({ code: 4001, reason: "AUTH_REFRESH_FAILED" });
+
+    // 6. Đo 20 lần thu hồi thành viên -> đóng WS đang sống <= 2s (p50/p95/p99/max)
+    const memberUserId = memberRegJson.user.id;
+    const tokenService = apiApp.get(TokenService);
+    const revokeLatenciesMs: number[] = [];
+
+    for (let i = 0; i < 20; i++) {
+      await pgEnv.ownerPool.query(
+        `UPDATE workspace_memberships SET status = 'ACTIVE' WHERE workspace_id = $1 AND user_id = $2`,
+        [ws1Id, memberUserId],
+      );
+      await apiRedis.del(`revoked:user:${ws1Id}:${memberUserId}`);
+      const fresh = await tokenService.signAccessToken({
+        userId: memberUserId,
+        sessionId: crypto.randomUUID(),
+        scope: "workspace",
+        workspaceId: ws1Id,
+        role: "MEMBER",
+      });
+
+      const tkRes = await fetch(`${apiBaseUrl}/api/v1/ws-ticket`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${fresh.token}` },
+      });
+      expect(tkRes.status).toBe(200);
+      const { ticket } = (await tkRes.json()) as { ticket: string };
+
+      const ws = new WsClient(`${gwUrl}/ws/chat?ticket=${ticket}`, {
+        headers: { Origin: allowedOrigin },
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.on("error", reject);
+        ws.on("message", (raw) => {
+          if ((JSON.parse(raw.toString()) as { type: string }).type === "ws.ready") resolve();
+        });
+      });
+
+      const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
+        ws.on("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+      const t0 = performance.now();
+      const revRes = await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${ws1Id}/members/${memberUserId}/revoke`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${ws1OwnerJwt}` },
+        },
+      );
+      expect(revRes.status).toBe(200);
+      const closedInfo = await closePromise;
+      const dtMs = performance.now() - t0;
+      expect(closedInfo.code).toBe(4001);
+      expect(closedInfo.reason).toBe("USER_REVOKED");
+      expect(dtMs).toBeLessThan(2000);
+      revokeLatenciesMs.push(dtMs);
+    }
+
+    const sorted = [...revokeLatenciesMs].sort((a, b) => a - b);
+    const p50 = sorted[Math.floor(0.5 * (sorted.length - 1))]!;
+    const p95 = sorted[Math.floor(0.95 * (sorted.length - 1))]!;
+    const p99 = sorted[sorted.length - 1]!;
+    console.log(
+      `[BENCH-REVOKE-20] p50=${p50.toFixed(2)}ms p95=${p95.toFixed(2)}ms max=${p99.toFixed(2)}ms (all <= 2000ms)`,
+    );
+    expect(p99).toBeLessThan(2000);
   });
 });

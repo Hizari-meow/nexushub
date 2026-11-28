@@ -164,6 +164,7 @@ export function createGatewayServer(deps: {
       try {
         const { payload } = await jwtVerify(accessToken, secretKey, {
           issuer: "nexushub-api",
+          audience: "nexushub-api",
           algorithms: ["HS256"],
         });
         if (

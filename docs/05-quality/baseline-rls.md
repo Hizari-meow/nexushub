@@ -95,3 +95,21 @@ Mỗi lần ghi (`baseline-rls-multiscale`) thực hiện tuần tự **7 câu l
    - Lệnh kiểm tra thành viên dưới `FORCE ROW LEVEL SECURITY` chỉ đọc **`1` dòng** (`Actual Rows = 1`, tra trực tiếp theo khoá chính `(workspace_id, channel_id, user_id)` thay vì quét bảng), nên độ trễ `p50`/`p95`/`p99` không tăng theo số thành viên (`p50 = 5.044 ms` ở `5.000` thành viên vs `5.586 ms` ở `50`).
 2. **Phạm vi chưa kiểm chứng trong GĐ2a (thuộc GĐ3 / GĐ6):**
    - Phép đo này chạy đơn luồng nối tiếp để cô lập chi phí RLS đa cỡ kênh; chưa kiểm thử tranh chấp row-lock nhiều senders đồng thời (`RSK-018`) và chưa đo phần phát WebSocket `>= 500` kết nối đồng thời bằng k6 trên Gateway (`NFR-03` phần WS).
+
+---
+
+## 5. Bổ sung Đo GĐ3b — Bất biến `O(1)` Trên Toàn Bộ Nghiệp vụ Chat Cộng tác (`100` vòng/cỡ)
+
+- **Lệnh thực thi:** `node --experimental-strip-types scripts/run-benchmark-gd3b.ts` (`app_rls_user` + `FORCE RLS` + `SET LOCAL` qua `ChatService` thật trên cùng máy i9-9880H, 16 GiB RAM, Node `v24.16.0`, PostgreSQL `16.15`).
+- **Kết quả SQL Statements per Operation (`50 / 500 / 5.000` thành viên — `o1Invariant = true`):**
+
+| Thao tác | `50` TV (SQL) | `500` TV (SQL) | `5.000` TV (SQL) | Độ trễ `p50 / p95` tại `5.000` TV (ms) |
+|---|---|---|---|---|
+| `sendMessage` (single-CTE) | `6` | `6` | `6` | `7.729 / 15.555` |
+| `sendThreadReply` (single-CTE) | `7` | `7` | `7` | — |
+| `editMessage` | `10` | `10` | `10` | `10.931 / 23.362` |
+| `addReaction` | `7` | `7` | `7` | `8.474 / 15.53` |
+| `removeReaction` | `7` | `7` | `7` | — |
+| `deleteMessage` | `8` | `8` | `8` | — |
+| `markChannelRead` | `6` | `6` | `6` | — |
+| `getUnreadSummary` | `4` | `4` | `4` | — |

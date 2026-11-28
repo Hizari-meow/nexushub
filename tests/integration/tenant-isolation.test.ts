@@ -9,8 +9,11 @@ import {
   channelSequences,
   guestResourceGrants,
   messageIdempotencyKeys,
+  messageMentions,
+  messageReactions,
   messages,
   outboxEvents,
+  readCursors,
   refreshSessions,
   withTenantTx,
   workspaceInvites,
@@ -322,17 +325,53 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
         resourceType: "workspace",
         resourceId: wsA,
       });
+      const msgIdForCollab = randomUUID();
+      const msgCreatedAt = new Date();
+      await db.insert(messages).values({
+        id: msgIdForCollab,
+        workspaceId: wsA,
+        channelId: chA,
+        seq: 7777,
+        clientMessageId: randomUUID(),
+        senderId: uA,
+        content: "Isolation collab message",
+        createdAt: msgCreatedAt,
+      });
+
       await db.insert(messageIdempotencyKeys).values({
         workspaceId: wsA,
         channelId: chA,
         senderId: uA,
         clientMessageId: randomUUID(),
-        messageId: randomUUID(),
-        seq: 1,
+        messageId: msgIdForCollab,
+        seq: 7777,
+      });
+      await db.insert(messageReactions).values({
+        workspaceId: wsA,
+        channelId: chA,
+        messageId: msgIdForCollab,
+        messageCreatedAt: msgCreatedAt,
+        userId: uA,
+        emoji: "👍",
+      });
+      await db.insert(messageMentions).values({
+        workspaceId: wsA,
+        channelId: chA,
+        messageId: msgIdForCollab,
+        messageCreatedAt: msgCreatedAt,
+        mentionedUserId: uA,
+        seq: 7777,
+      });
+      await db.insert(readCursors).values({
+        workspaceId: wsA,
+        channelId: chA,
+        userId: uA,
+        lastReadSeq: 1,
+        isMuted: false,
       });
     });
 
-    // Workspace B không đọc hay sửa được bất kỳ bảng GD2b/GD3a nào của Workspace A
+    // Workspace B không đọc hay sửa được bất kỳ bảng GD2b/GD3a/GD3b nào của Workspace A
     await withTenantTx(env.appPool, wsB, async ({ db }) => {
       expect(
         await db
@@ -357,6 +396,15 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
           .select()
           .from(messageIdempotencyKeys)
           .where(eq(messageIdempotencyKeys.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(messageReactions).where(eq(messageReactions.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(messageMentions).where(eq(messageMentions.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(readCursors).where(eq(readCursors.workspaceId, wsA)),
       ).toHaveLength(0);
     });
 

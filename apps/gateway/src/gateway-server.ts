@@ -490,51 +490,112 @@ export function createGatewayServer(deps: {
           const wsId = redisChannel.split(":")[1];
           if (!wsId) return;
           const evt = JSON.parse(message) as {
+            id?: number;
             eventType?: string;
-            payload?: { channelId?: string; messageId?: string; seq?: number };
+            payload?: {
+              channelId?: string;
+              messageId?: string;
+              seq?: number;
+              editedAt?: string;
+              deletedAt?: string;
+              emoji?: string;
+              userId?: string;
+            };
           };
-          if (
-            evt.eventType !== "chat.message" ||
-            !evt.payload?.channelId ||
-            !evt.payload.messageId ||
-            typeof evt.payload.seq !== "number"
-          ) {
+          if (!evt.eventType || !evt.payload?.channelId || !evt.payload.messageId) {
             return;
           }
 
-          const { channelId, seq } = evt.payload;
-          // Khử trùng tại Gateway theo (workspaceId, channelId, seq)
-          if (!markOrCheckDedupe(wsId, channelId, seq)) {
+          const { channelId, messageId, seq } = evt.payload;
+          if (typeof seq !== "number") return;
+
+          if (evt.eventType === "chat.message" || evt.eventType === "chat.thread_reply") {
+            // Khử trùng tại Gateway theo (workspaceId, channelId, seq)
+            if (!markOrCheckDedupe(wsId, channelId, seq)) {
+              return;
+            }
+
+            const targetsExist = Array.from(connections).some(
+              (c) =>
+                c.authenticated &&
+                c.workspaceId === wsId &&
+                c.subscribedChannels.has(channelId) &&
+                c.ws.readyState === c.ws.OPEN,
+            );
+            if (!targetsExist) return;
+
+            const qKey = `${wsId}:${channelId}`;
+            let q = hydrateQueues.get(qKey);
+            if (!q) {
+              q = new Set<number>();
+              hydrateQueues.set(qKey, q);
+            }
+            q.add(seq);
+            if (q.size >= 50) {
+              await flushHydrateQueue(wsId, channelId);
+            } else if (!hydrateTimers.has(qKey)) {
+              hydrateTimers.set(
+                qKey,
+                setTimeout(() => {
+                  void flushHydrateQueue(wsId, channelId).catch((err) => {
+                    deps.logger.error({ err }, "Failed flushing hydrate batch");
+                  });
+                }, 15),
+              );
+            }
             return;
           }
 
-          const targetsExist = Array.from(connections).some(
+          // Các sự kiện đột biến trên tin đã có (edit/delete/reaction): khử trùng theo outbox id
+          if (typeof evt.id === "number") {
+            const evtDedupeKey = `evt:${evt.id}`;
+            if (dedupeCache.has(evtDedupeKey)) return;
+            dedupeCache.add(evtDedupeKey);
+          }
+
+          // Vô hiệu hoá cache ngắn khi tin nhắn thay đổi
+          localMsgCache.delete(cacheKeyFor(wsId, channelId, seq));
+          await deps.redis.del(cacheKeyFor(wsId, channelId, seq)).catch(() => undefined);
+
+          const targets = Array.from(connections).filter(
             (c) =>
               c.authenticated &&
               c.workspaceId === wsId &&
               c.subscribedChannels.has(channelId) &&
               c.ws.readyState === c.ws.OPEN,
           );
-          if (!targetsExist) return;
+          if (targets.length === 0) return;
 
-          const qKey = `${wsId}:${channelId}`;
-          let q = hydrateQueues.get(qKey);
-          if (!q) {
-            q = new Set<number>();
-            hydrateQueues.set(qKey, q);
-          }
-          q.add(seq);
-          if (q.size >= 50) {
-            await flushHydrateQueue(wsId, channelId);
-          } else if (!hydrateTimers.has(qKey)) {
-            hydrateTimers.set(
-              qKey,
-              setTimeout(() => {
-                void flushHydrateQueue(wsId, channelId).catch((err) => {
-                  deps.logger.error({ err }, "Failed flushing hydrate batch");
-                });
-              }, 15),
+          if (evt.eventType === "chat.message_updated") {
+            const res = await fetch(
+              `${internalApiUrl}/internal/v1/chat/messages/${encodeURIComponent(messageId)}?workspaceId=${encodeURIComponent(wsId)}`,
+              { headers: { "x-internal-secret": internalSecret } },
             );
+            if (!res.ok) return;
+            const updatedItem = (await res.json()) as ChatMessageItem;
+            putLocalCache(wsId, channelId, updatedItem);
+            for (const target of targets) {
+              sendEnvelope(
+                target.ws,
+                "chat.message_updated",
+                updatedItem as unknown as Record<string, unknown>,
+              );
+            }
+            return;
+          }
+
+          if (
+            evt.eventType === "chat.message_deleted" ||
+            evt.eventType === "chat.reaction_added" ||
+            evt.eventType === "chat.reaction_removed"
+          ) {
+            for (const target of targets) {
+              sendEnvelope(
+                target.ws,
+                evt.eventType,
+                evt.payload as unknown as Record<string, unknown>,
+              );
+            }
           }
         }
       } catch (err) {
@@ -656,6 +717,10 @@ export function createGatewayServer(deps: {
             senderRole: conn.role,
             content: sendParsed.data.content,
             clientMessageId: sendParsed.data.clientMessageId,
+            parentMessageId: sendParsed.data.parentMessageId,
+            alsoSendToChannel: sendParsed.data.alsoSendToChannel,
+            mentionedUserIds: sendParsed.data.mentionedUserIds,
+            mentionChannel: sendParsed.data.mentionChannel,
           }),
         });
         if (!apiRes.ok) {

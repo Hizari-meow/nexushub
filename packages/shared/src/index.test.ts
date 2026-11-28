@@ -128,4 +128,35 @@ describe("@nexushub/shared constants and schemas", () => {
     expect(timeouts).toBe(1);
     watchdog.stop();
   });
+
+  it("buffers out-of-order edit, delete, and reaction events that arrive before base chat.message", () => {
+    const buf = new ChannelReorderBuffer();
+    const baseMsg = (seq: number): ChatMessageItem => ({
+      id: `msg-${seq}`,
+      workspaceId: "ws-1",
+      channelId: "ch-1",
+      seq,
+      clientMessageId: `cmid-${seq}`,
+      senderId: "u-1",
+      senderDisplayName: "Alice",
+      content: `original ${seq}`,
+      createdAt: "2026-11-28T00:00:00.000Z",
+    });
+
+    buf.applyEdit(2, "edited before base arrived", "2026-11-28T00:00:05.000Z");
+    buf.applyReaction(2, "👍", "u-2", true);
+    buf.applyReaction(2, "👍", "u-2", true);
+    buf.applyDelete(3, "2026-11-28T00:00:06.000Z");
+
+    buf.push(baseMsg(1));
+    buf.push(baseMsg(2));
+    buf.push(baseMsg(3));
+
+    const msgs = buf.getMessages();
+    expect(msgs[1]?.content).toBe("edited before base arrived");
+    expect(msgs[1]?.editedAt).toBe("2026-11-28T00:00:05.000Z");
+    expect(msgs[1]?.reactions).toEqual([{ emoji: "👍", count: 1, userIds: ["u-2"] }]);
+    expect(msgs[2]?.deletedAt).toBe("2026-11-28T00:00:06.000Z");
+    expect(msgs[2]?.content).toBe("");
+  });
 });

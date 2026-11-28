@@ -13,6 +13,7 @@
     "dev:worker": "pnpm --filter @nexushub/worker dev",
     "dev:web": "pnpm --filter @nexushub/web dev",
     "db:migrate": "pnpm --filter @nexushub/db migrate",
+    "seed:demo": "node --experimental-strip-types scripts/seed-demo.ts",
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
     "lint": "eslint .",

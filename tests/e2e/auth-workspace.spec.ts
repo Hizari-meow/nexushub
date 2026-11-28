@@ -146,3 +146,116 @@ test("two users realtime chat with simulated network drop, retry, and gap catch-
     await bobCtx.close();
   }
 });
+
+test("two users realtime edit, delete, thread, reactions, and unread sidebar badge", async ({
+  browser,
+}) => {
+  const uniqueSuffix = `${Date.now().toString(36)}-collab`;
+  const aliceCtx = await browser.newContext();
+  const bobCtx = await browser.newContext();
+  const alicePage = await aliceCtx.newPage();
+  const bobPage = await bobCtx.newPage();
+
+  try {
+    await alicePage.goto("/register");
+    await alicePage.locator("#displayName").fill("Alice Collab");
+    await alicePage.locator("#email").fill(`alice-${uniqueSuffix}@example.com`);
+    await alicePage.locator("#password").fill("alice collab passphrase");
+    await alicePage.getByRole("button", { name: "Đăng ký" }).click();
+    await expect(alicePage).toHaveURL(/\/workspaces$/);
+
+    await alicePage.locator('input[name="workspaceName"]').fill(`Collab WS ${uniqueSuffix}`);
+    await alicePage.getByRole("button", { name: "Tạo mới" }).click();
+    await expect(alicePage).toHaveURL(/\/workspaces\/[0-9a-f-]+$/);
+    await expect(alicePage.getByText("WS: connected")).toBeVisible({ timeout: 15_000 });
+
+    await alicePage.getByRole("button", { name: "Tạo link mời" }).click();
+    const invitePath = (await alicePage.getByTestId("invite-link-output").textContent())!.trim();
+
+    await bobPage.goto("/register");
+    await bobPage.locator("#displayName").fill("Bob Collab");
+    await bobPage.locator("#email").fill(`bob-${uniqueSuffix}@example.com`);
+    await bobPage.locator("#password").fill("bob collab passphrase");
+    await bobPage.getByRole("button", { name: "Đăng ký" }).click();
+    await expect(bobPage).toHaveURL(/\/workspaces$/);
+
+    await bobPage.goto(invitePath);
+    await bobPage.getByRole("button", { name: "Tham gia Workspace" }).click();
+    await expect(bobPage).toHaveURL(/\/workspaces$/);
+    await bobPage.getByRole("button", { name: "Mở Workspace" }).first().click();
+    await expect(bobPage).toHaveURL(/\/workspaces\/[0-9a-f-]+$/);
+    await expect(bobPage.getByText("WS: connected")).toBeVisible({ timeout: 15_000 });
+
+    // 1. Alice tạo kênh #collab-room; Bob bấm tham gia rồi chuyển quay lại #general trước khi Alice nhắn
+    await alicePage.locator('input[name="channelName"]').fill("collab-room");
+    await alicePage.getByRole("button", { name: "Tạo kênh", exact: true }).click();
+    await expect(alicePage.getByRole("heading", { name: "#collab-room" })).toBeVisible({
+      timeout: 10_000,
+    });
+
+    await expect(bobPage.getByRole("button", { name: "Tham gia" })).toBeVisible({
+      timeout: 10_000,
+    });
+    await bobPage.getByRole("button", { name: "Tham gia" }).click();
+    await expect(bobPage.getByRole("heading", { name: "#collab-room" })).toBeVisible();
+    // Bob quay lại #general để #collab-room ở trạng thái chưa mở
+    await bobPage.getByRole("button", { name: /#general/ }).click();
+    await expect(bobPage.getByRole("heading", { name: "#general" })).toBeVisible();
+
+    // 2. Alice gửi 1 tin trong #collab-room -> Sidebar của Bob tự hiện unread badge (1)
+    await alicePage.locator('input[name="chatMessage"]').fill("Chào cả nhóm collab v1");
+    await alicePage.getByRole("button", { name: "Gửi" }).click();
+    await expect(alicePage.getByTestId("chat-message-list")).toContainText(
+      "Chào cả nhóm collab v1",
+    );
+    await expect(bobPage.getByTestId("unread-badge-collab-room")).toHaveText("1", {
+      timeout: 12_000,
+    });
+
+    // 3. Bob mở #collab-room -> unread badge biến mất, reaction 👍 -> Alice thấy 👍 1
+    await bobPage.getByRole("button", { name: /#collab-room/ }).click();
+    await expect(bobPage.getByTestId("chat-message-list")).toContainText("Chào cả nhóm collab v1");
+    await expect(bobPage.getByTestId("unread-badge-collab-room")).toBeHidden({ timeout: 10_000 });
+
+    await bobPage.getByRole("button", { name: "React 👍 #1" }).click();
+    await expect(alicePage.getByTestId("chat-message-list")).toContainText("👍 1", {
+      timeout: 10_000,
+    });
+
+    // 4. Bob mở Thread và trả lời -> Alice thấy Trả lời (1) & nội dung trong panel thread
+    await bobPage.getByRole("button", { name: /Trả lời \(0\)/ }).click();
+    await expect(bobPage.getByTestId("thread-panel")).toBeVisible();
+    await bobPage.locator('input[name="threadReplyInput"]').fill("Ý kiến trong thread nè");
+    await bobPage.getByRole("button", { name: "Gửi trả lời" }).click();
+    await expect(bobPage.getByTestId("thread-reply-list")).toContainText("Ý kiến trong thread nè");
+
+    await expect(alicePage.getByRole("button", { name: "Trả lời (1)" })).toBeVisible({
+      timeout: 10_000,
+    });
+    await alicePage.getByRole("button", { name: "Trả lời (1)" }).click();
+    await expect(alicePage.getByTestId("thread-reply-list")).toContainText(
+      "Ý kiến trong thread nè",
+      { timeout: 10_000 },
+    );
+
+    // 5. Alice Sửa tin -> Bob thấy nội dung mới + (đã sửa)
+    await alicePage.getByRole("button", { name: "Sửa" }).click();
+    await alicePage.getByLabel("Sửa nội dung tin nhắn").fill("Chào cả nhóm collab v2");
+    await alicePage.getByRole("button", { name: "Lưu" }).click();
+    await expect(bobPage.getByTestId("chat-message-list")).toContainText("Chào cả nhóm collab v2", {
+      timeout: 10_000,
+    });
+    await expect(bobPage.getByTestId("chat-message-list")).toContainText("(đã sửa)", {
+      timeout: 10_000,
+    });
+
+    // 6. Alice Xoá tin -> Bob thấy tombstone "Tin nhắn đã bị xoá"
+    await alicePage.getByRole("button", { name: "Xoá" }).click();
+    await expect(bobPage.getByTestId("chat-message-list")).toContainText("Tin nhắn đã bị xoá", {
+      timeout: 10_000,
+    });
+  } finally {
+    await aliceCtx.close();
+    await bobCtx.close();
+  }
+});

@@ -1,6 +1,6 @@
 # NexusHub
 
-Nền tảng cộng tác nội bộ cho doanh nghiệp quy mô **50–5.000 nhân sự**: Chat thời gian thực, Soạn thảo cộng tác (TipTap MIT + Yjs CRDT), Wiki đáng tin cậy (Owner, Xác minh, Stale, Archive), và Tìm kiếm toàn cục kiểm soát quyền đọc 0ms.
+Nền tảng cộng tác nội bộ đa tenant cho doanh nghiệp quy mô **50–5.000 nhân sự**: Realtime Chat đáng tin cậy (Outbox Relay + Gateway tách tiến trình + `ChannelReorderBuffer`), RBAC chặt chẽ với PostgreSQL **FORCE Row-Level Security**, và kiến trúc mở rộng sang Collaborative Docs (TipTap MIT + Yjs), Wiki & Tìm kiếm ACL.
 
 ---
 
@@ -8,101 +8,86 @@ Nền tảng cộng tác nội bộ cho doanh nghiệp quy mô **50–5.000 nhâ
 
 ```mermaid
 flowchart LR
-  Web["apps/web (Next.js App Router)"] -->|HTTP REST| API["apps/api (NestJS Modular Monolith)"]
-  Web -->|WSS /ws/chat & /ws/docs| GW["apps/gateway (WebSocket Process)"]
-  API -->|app_rls_user: SET LOCAL + FORCE RLS| PG[("PostgreSQL 16 (Partitioned)")]
-  API -->|Cache / Tickets / Rate limit| Redis[("Redis 7.2")]
-  Worker["apps/worker (Outbox & Partition)"] -->|worker_system_user: Least Privilege| PG
-  Worker -->|Pub/Sub & Streams| Redis
-  Worker -->|Index| Meili[("Meilisearch 1.12")]
+  Web["apps/web (Next.js App Router)"] -->|HTTPS REST / Cookie Auth| API["apps/api (NestJS Modular Monolith)"]
+  Web -->|WSS /ws/chat & Heartbeat Watchdog| GW["apps/gateway (WebSocket Process)"]
+  API -->|app_rls_user: SET LOCAL + FORCE RLS| PG[("PostgreSQL 16 (Partitioned + FORCE RLS)")]
+  API -->|One-time Ticket / Rate Limit / Cache| Redis[("Redis 7")]
+  Worker["apps/worker (Outbox Relay & TTL/Partitions)"] -->|worker_system_user: Least Privilege| PG
+  Worker -->|outbox:wakeup + Pub/Sub Events| Redis
+  GW -->|batch-range Hydrate + Ctrl Revalidate| API
+  GW -->|Subscribed Redis Pub/Sub & Cache| Redis
 ```
 
-- **Monorepo (`pnpm workspaces`):**
-  - `apps/web`: Next.js App Router + Tailwind CSS
-  - `apps/api`: NestJS Modular Monolith (`app_rls_user` với `FORCE ROW LEVEL SECURITY`)
-  - `apps/gateway`: Realtime WebSocket Gateway (`/ws/chat` & `/ws/docs/:docId`)
-  - `apps/worker`: Outbox Relay (lan truyền OpenTelemetry `trace_id`), Partition Maintenance (`ensure_messages_partitions`)
-  - `packages/shared`: Kiểu dữ liệu, Zod schema, hằng số (`LARGE_CHANNEL_THRESHOLD = 300`, giới hạn `5000`)
-  - `packages/db`: Drizzle ORM, SQL migrations, `withTenantTx` (`set_config` transaction-local)
-  - `packages/observability`: Pino logger (che token/mật khẩu), Prometheus `/metrics`, OpenTelemetry W3C TraceContext
-- Tài liệu thiết kế chi tiết xem tại [docs/](docs/).
+### Điểm nhấn Kỹ thuật
+- **Cô lập Multi-Tenant ở tầng Database (`FORCE RLS` + 4 DB Roles):** Mọi bảng nghiệp vụ có `workspace_id` đều bật `ENABLE + FORCE ROW LEVEL SECURITY` kiểm tra tự động trong CI (`CI-RLS-CHECK`); `app_rls_user` chỉ truy cập qua `withTenantTx` (`SET LOCAL`), `worker_system_user` chỉ sửa 4 cột vận hành trên `outbox_events` và gọi hàm `SECURITY DEFINER`, `auth_lookup_user` chỉ có `GRANT SELECT` đúng các cột xác thực, và migration chạy dưới role `nexushub_schema_owner` (`NOSUPERUSER NOBYPASSRLS`).
+- **Độ tin cậy Chat Store-First + Outbox Relay (`ADR-0006` / `ADR-0011`):**
+  - Ghi đơn nguyên tử bằng **single-CTE `WITH`** (`channel_sequences` -> `message_idempotency_keys` -> `messages` -> `outbox_events`) thu hẹp tối đa thời gian giữ row-lock.
+  - Gateway gộp hydrate theo lô (`batch-range` + Redis single-flight lock + cache 5s), vô hiệu hoá cache ngay khi có `edit`/`delete`/`reaction`, và rà lại quyền thành viên định kỳ + khi reconnect Redis (thu hồi bền vững ngay cả khi mất Pub/Sub `ctrl:revoke`).
+  - Client giữ `accessToken` trong bộ nhớ JS (+ silent refresh `HttpOnly`), tự bù lỗ hổng `seq` qua `ChannelReorderBuffer` (đệm cả `edit`/`delete`/`reaction` đến sớm trước tin gốc) và watchdog phát hiện rớt TCP âm thầm sau 2 chu kỳ heartbeat.
 
 ---
 
-## Cấu hình Máy Tối thiểu
+## Khởi chạy Nhanh (1 Lệnh Hạ tầng + Seed Demo)
 
-| Mục | Tối thiểu để chạy `core` + dev | Khuyến nghị cho chạy đủ `extra` + k6 test tải |
-|---|---|---|
-| **CPU** | 4 cores / 8 threads | 8 cores / 16 threads |
-| **RAM** | **8 GB** (chỉ chạy profile `core`) | **16–32 GB** (khi chạy kèm Meilisearch, MinIO, OTel/Prom/Grafana, Testcontainers) |
-| **Ổ đĩa trống** | 10 GB | 20 GB+ |
-| **Phần mềm** | Node.js `>= 22`, pnpm `>= 9`, Docker Desktop / Docker Engine + Compose v2 | — |
+### Yêu cầu Máy Tối thiểu
+- **Chạy Dev (`core`: PostgreSQL + Redis):** 4 cores / 8 threads, **8 GB RAM**, Node.js `>= 22`, pnpm `>= 9`, Docker Compose v2.
+- **Chạy Full Test Suite (Testcontainers + Playwright):** Khuyến nghị **16 GB RAM** trở lên.
 
----
-
-## Hướng dẫn Chạy Môi trường Dev
-
-### 1. Chuẩn bị biến môi trường & cài phụ thuộc
+### Cài đặt & Chạy Demo Cục bộ
 ```bash
+# 1. Cấu hình môi trường & cài phụ thuộc
 cp .env.example .env
 pnpm install
-```
 
-### 2. Khởi động Hạ tầng Docker theo Profile
-`docker-compose.yml` tách rõ các profile để tránh ngốn RAM không cần thiết trên máy cá nhân:
-- **`core` (mặc định trong `.env`):** PostgreSQL 16 (`5436`) + Redis 7.2 (`6382`)
-- **`search`:** Meilisearch 1.12 (`7702`)
-- **`storage`:** MinIO S3 (`9004` / Console `9005`)
-- **`observability`:** OpenTelemetry Collector (`4317`/`4318`), Prometheus (`9092`), Grafana (`3006`)
-- **`extra`:** Bật toàn bộ `search` + `storage` + `observability`
-- **`loadtest`:** Container `k6`
-
-```bash
-# Một lệnh chạy môi trường lõi (core: Postgres + Redis)
+# 2. Khởi động PostgreSQL 16 (5436) & Redis 7 (6382)
 docker compose up -d --wait
 
-# Hoặc bật thêm tìm kiếm / lưu trữ / observability khi cần:
-docker compose --profile observability up -d
-docker compose --profile extra up -d
-```
-
-### 3. Build, Migrate & Chạy Kiểm thử
-```bash
+# 3. Build, chạy migration và seed dữ liệu demo (2 tài khoản + kênh + thread/reaction)
 pnpm build
 pnpm db:migrate
+pnpm seed:demo
 
-# Kiểm tra chất lượng
-pnpm lint
-pnpm format:check
-pnpm typecheck
-pnpm audit:deps
-pnpm test:unit
-pnpm test:integration   # Chạy Testcontainers + CI-RLS-CHECK + Tenant Isolation + OTel Trace
+# 4. Chạy các tiến trình ứng dụng ở chế độ dev (4 terminal hoặc tmux)
+pnpm dev:api
+pnpm dev:gateway
+pnpm dev:worker
+pnpm dev:web
 ```
 
-#### Quy ước Migration (`nexushub_schema_owner` — không dùng Superuser)
-- Các file `0001`–`0005` trong `packages/db/migrations/` là **bước bootstrap ban đầu** để tạo roles (`app_rls_user`, `worker_system_user`, `nexushub_schema_owner`) và chuyển quyền sở hữu bảng/hàm/sequence sang `nexushub_schema_owner`.
-- **Từ `0006+` trở đi, mọi migration nghiệp vụ BẮT BUỘC phải chạy dưới role `nexushub_schema_owner`** (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`, biến `PG_SCHEMA_OWNER_USER` / `PG_SCHEMA_OWNER_PASS` / `DATABASE_MIGRATE_URL`), tuyệt đối không dùng tài khoản `SUPERUSER` (`postgres` / `nexushub_owner`) để chạy migration thường ngày.
-- **Bảo mật mật khẩu khi triển khai:** Mật khẩu của `nexushub_schema_owner` chỉ lấy từ biến môi trường (`NODE_ENV` ngoài `development`/`test` không có giá trị mặc định và sẽ fail-fast). Xem chi tiết tại [docs/04-operations/deployment-guide.md](docs/04-operations/deployment-guide.md).
-- Công cụ `pnpm db:migrate` ([packages/db/src/migrate-cli.ts](packages/db/src/migrate-cli.ts)) tự động nhận diện: chỉ dùng `PG_OWNER_USER` khi DB trống chưa chạy `0005`, và tự động kết nối bằng `nexushub_schema_owner` (kèm kiểm tra `rolsuper = false AND rolbypassrls = false`) cho mọi migration `0006+`.
-- **Checklist bắt buộc khi thêm bảng mới có `workspace_id`:**
-  1. Bật cả `ENABLE ROW LEVEL SECURITY` và `FORCE ROW LEVEL SECURITY` + policy `tenant_isolation_app`.
-  2. Cấp `GRANT` tối thiểu cho `app_rls_user`; nếu là bảng partitioned thì `REVOKE ALL` trên mọi bảng con.
-  3. Chạy `pnpm test:integration` để `CI-RLS-CHECK` xác nhận.
+- Truy cập Web UI tại `http://127.0.0.1:3005/login`.
+- **Tài khoản Demo tạo sẵn bởi `pnpm seed:demo` (`workspace: nexushub-demo`):**
+  - **Owner:** `alice.demo@nexushub.local` / `nexushub demo passphrase`
+  - **Member:** `bob.demo@nexushub.local` / `nexushub demo passphrase`
 
 ---
 
-## Quy ước Đóng góp (Contributing)
-- **Git workflow:** Trunk-based, nhánh ngắn `feat/<STORY-ID>-...` hoặc `fix/...`, commit theo **Conventional Commits** (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
-- **Pull Request:** Sử dụng mẫu [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md); phải chạy xanh CI (`lint`, `typecheck`, `build`, `test:unit`, `test:integration`, `CI-RLS-CHECK`, `audit:deps`) và điền đủ Reviewer Checklist trước khi merge.
+## Kết quả Thực nghiệm Đã Đo Thật (Cục bộ)
 
-### 4. Repo GitHub & Xác nhận Workflow CI
-- Repository: `https://github.com/Hizari-meow/nexushub.git` (`git@github.com:Hizari-meow/nexushub.git`).
-- Workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) đã được đẩy lên nhánh `main` và chạy xanh (Run #1 trên `6311e54`, `1m 58s`). Sau mỗi lần merge mới lên `main`, tiếp tục kiểm tra tab Actions để đảm bảo CI xanh trước khi ghi nhận hoàn tất.
+Toàn bộ số đo dưới đây được chạy trên **Intel Core i9-9880H (16 logical CPUs), 16 GiB RAM, macOS Darwin 24.6.0, Node.js `v24.16.0`, PostgreSQL `16.15` Docker, Redis `7` Docker** với `app_rls_user` + `FORCE RLS` bật đầy đủ:
+
+| Hạng mục Kiểm chứng | Điều kiện Đo | Kết quả Đo Thực tế | Kịch bản / Báo cáo |
+|---|---|---|---|
+| **Bất biến `O(1)` SQL (GĐ3b)** | `100` vòng/cỡ tại `50`, `500`, `5.000` thành viên kênh | `sendMessage` **`6` SQL**, `sendThreadReply` **`7` SQL**, `editMessage` **`10` SQL**, `add/removeReaction` **`7` SQL**, `deleteMessage` **`8` SQL**, `getUnreadSummary` **`4` SQL** (giữ nguyên qua cả 3 cỡ; `sendMessage` tại 5.000 TV: `p50=7.729ms`, `p95=15.555ms`) | [baseline-rls.md](docs/05-quality/baseline-rls.md) |
+| **Kênh nóng 20 Senders × 100 Tin (`2.000` tin)** | Full-stack (`API + FORCE RLS + Relay + Gateway`), trước vs sau gộp single-CTE | Trước CTE: `157.17 msg/s`, ACK `p50=82.57ms`, `p95=328.74ms`. **Sau single-CTE:** **`205.09 msg/s` (+30.5%)**, ACK **`p50=69.78ms`, `p95=253.61ms`, `p99=374.29ms`** (`2000/2000` tới WS) | [ADR-0011](docs/03-architecture/adr/ADR-0011-channel-sequence-and-unread-accounting.md) |
+| **Gộp Hydrate Đa Gateway (`50` tin burst)** | Đo số lần gọi `/internal/v1/chat/messages*` | `2` Gateways: `100 -> 36` lần (`0.72/tin`, **-64%**). `4` Gateways: `200 -> 60` lần (`1.20/tin`, **-70%**) | [run-benchmark-gateway-hydrate.ts](scripts/run-benchmark-gateway-hydrate.ts) |
+| **Kiểm thử Tự động Toàn cục** | Unit + Integration Testcontainers + Playwright 2-User E2E | `test:unit` (4 files / 18 tests), `ci-rls-check` (`>= 14` bảng `workspace_id`), `tenant-isolation`, `chat-core` (10 tests), `chat-collab` (3 tests), Playwright E2E (3 specs) | [CHANGELOG.md](docs/08-project/CHANGELOG.md) |
 
 ---
 
-## Phần Còn Mock / Giả định ở Giai đoạn Hiện tại (GĐ2a)
-- **GĐ2a chỉ mới dựng nền tảng kỹ thuật** (`Monorepo`, `Drizzle + 2 DB Roles + FORCE RLS`, `withTenantTx`, `Observability`, `CI`, `Testcontainers`): chưa có Auth/Workspace UI/WS Ticket (thuộc **GĐ2b**), chưa có nghiệp vụ Chat/Docs/Wiki/Search (thuộc **GĐ3–GĐ5**).
-- Các cổng tích hợp ngoài như **OIDC SSO** (`FR-AUTH-02`) và **Virus Scan adapter** (`Đợt 2`) được thiết kế dưới dạng interface/mock adapter cho môi trường local.
-- Thư mục `spikes/` chứa mã thử nghiệm độc lập ở giai đoạn kiểm chứng giả định; **không** dùng lại trong `apps/` hay `packages/`.
+## Showcase Giao diện (Chỗ đặt Ảnh / GIF Demo)
+
+> *Ghi chú: Chạy `pnpm dev:*` + `pnpm seed:demo` rồi chụp/quay màn hình trực tiếp các luồng dưới đây để đính kèm khi nộp CV/Portfolio.*
+
+- `[Screenshot / GIF Placeholder]`: **Realtime Chat & Thread Sidebar (`docs/02-design/assets/demo-chat-thread.png`)** — Hai trình duyệt Alice & Bob nhắn tin, thả reaction, mở Thread Drawer và cập nhật unread badge tức thì.
+- `[Screenshot / GIF Placeholder]`: **Silent Network Drop & Recovery (`docs/02-design/assets/demo-reconnect-catchup.gif`)** — Ngắt kết nối mạng, hiển thị nút *Gửi lại* và tự động bù tin theo `seq` khi mạng phục hồi.
+
+---
+
+## Giới hạn Hiện tại & Lộ trình Tiếp theo
+
+- **Phạm vi chưa cài đặt ở GĐ3b (theo đúng lộ trình):**
+  - **GĐ3c:** Presence (Online/Typing debounce), tối ưu kênh rất lớn (`> 300` thành viên), đính kèm tệp qua MinIO Pre-signed POST + Virus Scan adapter (`ADR-0008`).
+  - **GĐ4 & GĐ5:** Trình soạn thảo cộng tác TipTap + Yjs CRDT (`Room Compaction`), Wiki verified/stale/archive, và Tìm kiếm toàn cục Meilisearch kèm ACL filter (`0ms` leak).
+  - **GĐ6:** Kiểm thử tải k6 đa người dùng, mTLS / short-lived token thay `INTERNAL_API_SECRET` tĩnh (`RSK-027`), step-up auth chống distributed brute-force (`RSK-028`).
+- **Trần vật lý kênh nóng đơn lẻ (`RSK-018`):** Một kênh đơn vẫn tuần tự hoá trên row `channel_sequences` (~`205 msg/s` trên phần cứng dev), được bảo vệ bằng rate limit `10 tin/5s` theo `(channel, user)`.
+- **Phân biệt môi trường CI:** Kết quả benchmark số hiệu năng đo trên phần cứng cục bộ; Workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) kiểm định tự động lint, typecheck, build, unit, integration (Testcontainers) và Playwright E2E.

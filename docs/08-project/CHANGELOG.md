@@ -2,6 +2,20 @@
 
 Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.0] — Giai đoạn 3b: Chat Cộng tác & Hoàn thiện Độ tin cậy GĐ3a (2026-11-29)
+### Added & Changed (Bước 0: 7/7 Commit Hoàn thiện GĐ3a)
+- `[Gateway/Hydrate]` Gộp hydrate theo lô `(workspaceId, channelId, dải seq)` qua `POST /internal/v1/chat/messages/batch-range` kèm Redis single-flight lock + cache 5s (giảm từ `100 -> 36` lần gọi trên 2 GW và `200 -> 60` lần trên 4 GW cho burst 50 tin).
+- `[Gateway/Security]` Thêm rà soát định kỳ `WS_CHANNEL_REVALIDATE_INTERVAL_MS` (`30s`) + ngay khi Redis reconnect (`subscriptions/revalidate`) để thu hồi thành viên bền vững kể cả khi mất `ctrl:revoke`.
+- `[Client/WS]` Thêm `createWsHeartbeatWatchdog` phát hiện rớt TCP âm thầm quá 2 chu kỳ heartbeat (kèm test proxy TCP blackhole không gửi `FIN`/`RST`).
+- `[API/Perf]` Tối ưu `ChatService.sendMessage` bằng **single-CTE `WITH`** cuối transaction (từ `157.17 -> 205.09 msg/s` và ACK `p95` `328.74 -> 253.61 ms` ở benchmark 20 senders × 100 tin), thêm rate limit Redis per-`(channel, user)` (`10 tin/5s`), cập nhật [ADR-0011](../03-architecture/adr/ADR-0011-channel-sequence-and-unread-accounting.md) & `RSK-018`.
+- `[DB/Worker]` Migration `0010_idempotency_ttl_cleanup.sql`: thêm index `created_at`, hàm `SECURITY DEFINER cleanup_expired_idempotency_keys(30, 5000)`, job Worker hằng ngày và tính dung lượng tại [capacity-assumptions.md](../03-architecture/capacity-assumptions.md).
+- `[Security/Docs]` Khoá chặt `/api/v1/internal/*` (`404`) qua [proxy-guard.ts](../../apps/web/src/lib/proxy-guard.ts), bổ sung [deployment-guide.md](../04-operations/deployment-guide.md) §4, thêm `RSK-027` & `RSK-028` vào [risk-register.md](./risk-register.md) (`0.4.0`).
+
+### Added (GĐ3b: Chat Cộng tác)
+- `[DB/Security]` Migration `0011_chat_collab_gd3b.sql`: mở rộng partitioned `messages` (`parent_message_id`, `also_send_to_channel`, `edited_at`, `deleted_at`, `reply_count`, `mention_channel`), tạo `message_reactions`, `message_mentions` (FK kép `(message_id, message_created_at)`), và `read_cursors` với `ENABLE + FORCE ROW LEVEL SECURITY`; nâng `CI-RLS-CHECK` lên `>= 14` bảng và cập nhật tenant isolation tests.
+- `[API/Gateway/Shared]` Hỗ trợ đầy đủ chỉnh sửa tin (chỉ tác giả), xoá mềm giữ tombstone `seq` (tác giả/admin kênh/workspace admin), thread `parent_message_id` + `also_send_to_channel`, reactions chống trùng lặp (`ON CONFLICT DO NOTHING`), mention `@user` đúng thành viên kênh & `@channel` giới hạn Admin, `read_cursors` + `unread-summary` + `mute`; mở rộng `ChannelReorderBuffer` đệm mutation đến trước tin gốc theo `seq` và Gateway vô hiệu hoá cache 5s khi có cập nhật.
+- `[Web/E2E/Docs]` Nâng cấp Chat UI với action bar Sửa/Xoá/Reaction, Thread Drawer, `@mention` picker, nút Tắt tiếng & Unread/Mention Sidebar badges; Playwright E2E 2 người dùng pass; thêm `pnpm seed:demo`, làm mới CV-ready [README.md](../../README.md), [code-tour-GD3b.md](../09-learning/code-tour-GD3b.md), và [GD3b-chat-collab-review.md](./gate-reviews/GD3b-chat-collab-review.md).
+
 ## [0.8.0] — Giai đoạn 3a: Chat Lõi Realtime, Idempotency, Outbox Relay & Bù tin (2026-11-28)
 ### Added
 - `[DB/Security]` Migration `0009_chat_core.sql`: thêm `channels.dm_pair_key` + unique index DM, tạo bảng `message_idempotency_keys` tách khỏi bảng partitioned `messages` với `ENABLE + FORCE ROW LEVEL SECURITY` và `GRANT SELECT, INSERT` cho `app_rls_user`; cập nhật `CI-RLS-CHECK` (`>= 11` bảng `workspace_id`) và isolation tests.

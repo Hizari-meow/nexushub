@@ -36,9 +36,12 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
       ORDER BY c.relname;
     `);
 
-    expect(res.rows.length).toBeGreaterThanOrEqual(11);
+    expect(res.rows.length).toBeGreaterThanOrEqual(14);
     const tableNames = res.rows.map((r) => r.table_name);
     expect(tableNames).toContain("message_idempotency_keys");
+    expect(tableNames).toContain("message_reactions");
+    expect(tableNames).toContain("message_mentions");
+    expect(tableNames).toContain("read_cursors");
     for (const row of res.rows) {
       expect(row.relrowsecurity, `Table ${row.table_name} missing ENABLE ROW LEVEL SECURITY`).toBe(
         true,

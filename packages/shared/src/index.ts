@@ -94,8 +94,32 @@ export type CreateDmInput = z.infer<typeof CreateDmSchema>;
 export const SendMessageSchema = z.object({
   content: z.string().trim().min(1).max(4000),
   clientMessageId: z.string().uuid(),
+  parentMessageId: z.string().uuid().optional(),
+  alsoSendToChannel: z.boolean().optional(),
+  mentionedUserIds: z.array(z.string().uuid()).max(50).optional(),
+  mentionChannel: z.boolean().optional(),
 });
 export type SendMessageInput = z.infer<typeof SendMessageSchema>;
+
+export const EditMessageSchema = z.object({
+  content: z.string().trim().min(1).max(4000),
+});
+export type EditMessageInput = z.infer<typeof EditMessageSchema>;
+
+export const ToggleReactionSchema = z.object({
+  emoji: z.string().trim().min(1).max(32),
+});
+export type ToggleReactionInput = z.infer<typeof ToggleReactionSchema>;
+
+export const UpdateReadCursorSchema = z.object({
+  lastReadSeq: z.number().int().min(0),
+});
+export type UpdateReadCursorInput = z.infer<typeof UpdateReadCursorSchema>;
+
+export const MuteChannelSchema = z.object({
+  isMuted: z.boolean(),
+});
+export type MuteChannelInput = z.infer<typeof MuteChannelSchema>;
 
 export const ChannelMemberAddSchema = z.object({
   userId: z.string().uuid(),
@@ -105,6 +129,10 @@ export const WsChatSendPayloadSchema = z.object({
   channelId: z.string().uuid(),
   clientMessageId: z.string().uuid(),
   content: z.string().trim().min(1).max(4000),
+  parentMessageId: z.string().uuid().optional(),
+  alsoSendToChannel: z.boolean().optional(),
+  mentionedUserIds: z.array(z.string().uuid()).max(50).optional(),
+  mentionChannel: z.boolean().optional(),
 });
 
 export const WsChannelSubscribeSchema = z.object({

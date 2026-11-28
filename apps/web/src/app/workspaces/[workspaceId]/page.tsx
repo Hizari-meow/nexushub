@@ -8,6 +8,7 @@ import {
   createWsHeartbeatWatchdog,
   WS_HEARTBEAT_INTERVAL_MS,
   type ChatMessageItem,
+  type UnreadChannelSummaryItem,
   type WorkspaceRole,
 } from "@nexushub/shared";
 import { apiRequest, clearAccessToken, ensureAccessToken } from "../../../lib/api-client";
@@ -36,6 +37,12 @@ interface MemberItem {
   status: string;
 }
 
+interface ChannelMemberItem {
+  id: string;
+  displayName: string;
+  role: string;
+}
+
 interface PendingOutgoing {
   clientMessageId: string;
   channelId: string;
@@ -44,15 +51,20 @@ interface PendingOutgoing {
   seq?: number;
 }
 
+const QUICK_EMOJIS = ["👍", "❤️", "🎉"];
+
 export default function WorkspaceDetailPage() {
   const params = useParams<{ workspaceId: string }>();
   const router = useRouter();
   const workspaceId = params.workspaceId;
 
   const [workspace, setWorkspace] = useState<WorkspaceDetail | null>(null);
+  const [myUserId, setMyUserId] = useState<string | null>(null);
   const [joinedChannels, setJoinedChannels] = useState<ChannelItem[]>([]);
   const [browseChannels, setBrowseChannels] = useState<ChannelItem[]>([]);
+  const [unreadMap, setUnreadMap] = useState<Record<string, UnreadChannelSummaryItem>>({});
   const [members, setMembers] = useState<MemberItem[]>([]);
+  const [channelMembers, setChannelMembers] = useState<ChannelMemberItem[]>([]);
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
 
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
@@ -61,6 +73,17 @@ export default function WorkspaceDetailPage() {
   const [pendingOutgoing, setPendingOutgoing] = useState<PendingOutgoing[]>([]);
 
   const [messageInput, setMessageInput] = useState("");
+  const [selectedMentionIds, setSelectedMentionIds] = useState<string[]>([]);
+  const [mentionChannelFlag, setMentionChannelFlag] = useState(false);
+
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editingContent, setEditingContent] = useState("");
+
+  const [threadParent, setThreadParent] = useState<ChatMessageItem | null>(null);
+  const [threadReplies, setThreadReplies] = useState<ChatMessageItem[]>([]);
+  const [threadInput, setThreadInput] = useState("");
+  const [threadAlsoChannel, setThreadAlsoChannel] = useState(false);
+
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelType, setNewChannelType] = useState<"PUBLIC" | "PRIVATE">("PUBLIC");
   const [inviteToken, setInviteToken] = useState<string | null>(null);
@@ -73,6 +96,7 @@ export default function WorkspaceDetailPage() {
   const wsRef = useRef<WebSocket | null>(null);
   const bufferRef = useRef<ChannelReorderBuffer>(new ChannelReorderBuffer());
   const activeChannelRef = useRef<string | null>(null);
+  const threadParentIdRef = useRef<string | null>(null);
   const ackTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   const syncMessagesFromBuffer = useCallback(() => {
@@ -80,7 +104,55 @@ export default function WorkspaceDetailPage() {
     setMessages(ordered);
     const confirmedClientIds = new Set(ordered.map((m) => m.clientMessageId));
     setPendingOutgoing((prev) => prev.filter((p) => !confirmedClientIds.has(p.clientMessageId)));
+    const pId = threadParentIdRef.current;
+    if (pId) {
+      const updatedParent = ordered.find((m) => m.id === pId);
+      if (updatedParent) setThreadParent(updatedParent);
+    }
   }, []);
+
+  const loadUnreadSummary = useCallback(async () => {
+    try {
+      const res = await apiRequest<{ items: UnreadChannelSummaryItem[] }>(
+        `/api/v1/workspaces/${workspaceId}/unread-summary`,
+      );
+      const next: Record<string, UnreadChannelSummaryItem> = {};
+      for (const item of res.items) {
+        next[item.channelId] = item;
+      }
+      setUnreadMap(next);
+    } catch {
+      // Bỏ qua lỗi mạng tạm thời khi polling unread
+    }
+  }, [workspaceId]);
+
+  const markChannelAsRead = useCallback(
+    async (channelId: string, lastReadSeq: number) => {
+      if (lastReadSeq <= 0) return;
+      try {
+        await apiRequest(`/api/v1/workspaces/${workspaceId}/channels/${channelId}/read`, {
+          method: "POST",
+          body: { lastReadSeq },
+        });
+        setUnreadMap((prev) => {
+          const cur = prev[channelId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [channelId]: {
+              ...cur,
+              lastReadSeq: Math.max(cur.lastReadSeq, lastReadSeq),
+              unreadCount: 0,
+              mentionCount: 0,
+            },
+          };
+        });
+      } catch {
+        // Thử lại ở lần kế
+      }
+    },
+    [workspaceId],
+  );
 
   const catchUpAfterSeq = useCallback(
     async (channelId: string, afterSeq: number) => {
@@ -91,11 +163,13 @@ export default function WorkspaceDetailPage() {
         if (activeChannelRef.current !== channelId) return;
         bufferRef.current.seed(res.items);
         syncMessagesFromBuffer();
+        const latest = bufferRef.current.getLatestSeq();
+        if (latest > 0) void markChannelAsRead(channelId, latest);
       } catch {
         // Sẽ bù lại ở chu kỳ kế tiếp nếu đang offline
       }
     },
-    [syncMessagesFromBuffer, workspaceId],
+    [markChannelAsRead, syncMessagesFromBuffer, workspaceId],
   );
 
   const loadChannels = useCallback(async () => {
@@ -110,7 +184,8 @@ export default function WorkspaceDetailPage() {
       activeChannelRef.current = chRes.joined[0].id;
       setActiveChannelId(chRes.joined[0].id);
     }
-  }, [workspaceId]);
+    await loadUnreadSummary();
+  }, [loadUnreadSummary, workspaceId]);
 
   useEffect(() => {
     let active = true;
@@ -143,13 +218,28 @@ export default function WorkspaceDetailPage() {
     };
   }, [loadChannels, router, workspaceId]);
 
-  // Nạp lịch sử ban đầu khi chọn kênh
+  // Polling unread summary (kênh chưa mở trên màn hình vẫn hiện badge đúng ADR-0011)
+  useEffect(() => {
+    if (!workspace) return;
+    const timer = setInterval(() => {
+      void loadChannels();
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [loadChannels, workspace]);
+
+  // Nạp lịch sử ban đầu & thành viên kênh khi chọn kênh
   useEffect(() => {
     if (!activeChannelId) return;
     activeChannelRef.current = activeChannelId;
+    threadParentIdRef.current = null;
     bufferRef.current = new ChannelReorderBuffer();
     setMessages([]);
     setPendingOutgoing([]);
+    setThreadParent(null);
+    setThreadReplies([]);
+    setEditingMessageId(null);
+    setSelectedMentionIds([]);
+    setMentionChannelFlag(false);
 
     let active = true;
     async function loadHistory() {
@@ -158,12 +248,23 @@ export default function WorkspaceDetailPage() {
           items: ChatMessageItem[];
           hasMore: boolean;
           nextBeforeSeq: number | null;
+          channelLastSeq: number;
         }>(`/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages?limit=30`);
         if (!active || activeChannelRef.current !== activeChannelId) return;
         bufferRef.current.seed(hist.items);
         syncMessagesFromBuffer();
         setHasMoreHistory(hist.hasMore);
         setNextBeforeSeq(hist.nextBeforeSeq);
+        if (hist.channelLastSeq > 0) {
+          void markChannelAsRead(activeChannelId!, hist.channelLastSeq);
+        }
+
+        if (workspace && workspace.myRole !== "GUEST") {
+          const chMem = await apiRequest<{ items: ChannelMemberItem[] }>(
+            `/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/members`,
+          ).catch(() => ({ items: [] }));
+          if (active) setChannelMembers(chMem.items);
+        }
 
         const ws = wsRef.current;
         if (ws && ws.readyState === WebSocket.OPEN) {
@@ -188,9 +289,9 @@ export default function WorkspaceDetailPage() {
     return () => {
       active = false;
     };
-  }, [activeChannelId, syncMessagesFromBuffer, workspaceId]);
+  }, [activeChannelId, markChannelAsRead, syncMessagesFromBuffer, workspace, workspaceId]);
 
-  // Kết nối WebSocket qua One-time WS Ticket & tự nối lại kèm bù tin khi mất mạng
+  // Kết nối WebSocket qua One-time WS Ticket & tự nối lại kèm watchdog 2 chu kỳ heartbeat
   useEffect(() => {
     if (!workspace) return;
     let cancelled = false;
@@ -261,20 +362,25 @@ export default function WorkspaceDetailPage() {
               type: string;
               payload: Record<string, unknown>;
             };
-            if (env.type === "ws.ready" && activeChannelRef.current) {
+            if (env.type === "ws.ready") {
+              if (typeof env.payload.userId === "string") {
+                setMyUserId(env.payload.userId);
+              }
               setWsStatus("connected");
-              ws.send(
-                JSON.stringify({
-                  v: 1,
-                  type: "channel.subscribe",
-                  id: crypto.randomUUID(),
-                  ts: new Date().toISOString(),
-                  payload: {
-                    channelId: activeChannelRef.current,
-                    lastSeq: bufferRef.current.getHighestContiguousSeq(),
-                  },
-                }),
-              );
+              if (activeChannelRef.current) {
+                ws.send(
+                  JSON.stringify({
+                    v: 1,
+                    type: "channel.subscribe",
+                    id: crypto.randomUUID(),
+                    ts: new Date().toISOString(),
+                    payload: {
+                      channelId: activeChannelRef.current,
+                      lastSeq: bufferRef.current.getHighestContiguousSeq(),
+                    },
+                  }),
+                );
+              }
               return;
             }
             if (env.type === "channel.subscribed") {
@@ -307,10 +413,67 @@ export default function WorkspaceDetailPage() {
               const msg = env.payload as unknown as ChatMessageItem;
               if (msg.channelId === activeChannelRef.current) {
                 const { gapAfterSeq } = bufferRef.current.push(msg);
+                if (msg.parentMessageId) {
+                  bufferRef.current.incrementReplyCount(msg.parentMessageId);
+                  if (threadParentIdRef.current === msg.parentMessageId) {
+                    setThreadReplies((prev) =>
+                      prev.some((r) => r.id === msg.id) ? prev : [...prev, msg],
+                    );
+                  }
+                }
                 syncMessagesFromBuffer();
+                void markChannelAsRead(msg.channelId, msg.seq);
                 if (gapAfterSeq !== null) {
                   void catchUpAfterSeq(msg.channelId, gapAfterSeq);
                 }
+              } else {
+                void loadUnreadSummary();
+              }
+              return;
+            }
+            if (env.type === "chat.message_updated") {
+              const msg = env.payload as unknown as ChatMessageItem;
+              if (msg.channelId === activeChannelRef.current) {
+                bufferRef.current.applyEdit(msg.seq, msg.content, msg.editedAt ?? "");
+                syncMessagesFromBuffer();
+                setThreadReplies((prev) => prev.map((r) => (r.id === msg.id ? msg : r)));
+              }
+              return;
+            }
+            if (env.type === "chat.message_deleted") {
+              const chId = String(env.payload.channelId ?? "");
+              const msgId = String(env.payload.messageId ?? "");
+              const seq = Number(env.payload.seq ?? 0);
+              const deletedAt = String(env.payload.deletedAt ?? new Date().toISOString());
+              if (chId === activeChannelRef.current) {
+                bufferRef.current.applyDelete(seq, deletedAt);
+                syncMessagesFromBuffer();
+                setThreadReplies((prev) =>
+                  prev.map((r) => (r.id === msgId ? { ...r, content: "", deletedAt } : r)),
+                );
+              }
+              void loadUnreadSummary();
+              return;
+            }
+            if (env.type === "chat.reaction_added" || env.type === "chat.reaction_removed") {
+              const chId = String(env.payload.channelId ?? "");
+              const msgId = String(env.payload.messageId ?? "");
+              const seq = Number(env.payload.seq ?? 0);
+              const emoji = String(env.payload.emoji ?? "");
+              const userId = String(env.payload.userId ?? "");
+              const added = env.type === "chat.reaction_added";
+              if (chId === activeChannelRef.current) {
+                bufferRef.current.applyReaction(seq, emoji, userId, added);
+                syncMessagesFromBuffer();
+                setThreadReplies((prev) =>
+                  prev.map((r) => {
+                    if (r.id !== msgId) return r;
+                    const tempBuf = new ChannelReorderBuffer();
+                    tempBuf.seed([r]);
+                    tempBuf.applyReaction(r.seq, emoji, userId, added);
+                    return tempBuf.getMessages()[0]!;
+                  }),
+                );
               }
               return;
             }
@@ -378,9 +541,17 @@ export default function WorkspaceDetailPage() {
       currentWatchdog?.stop();
       currentWs?.close();
     };
-  }, [catchUpAfterSeq, syncMessagesFromBuffer, workspace]);
+  }, [catchUpAfterSeq, loadUnreadSummary, markChannelAsRead, syncMessagesFromBuffer, workspace]);
 
-  function dispatchChatMessage(channelId: string, content: string, clientMessageId: string) {
+  function dispatchChatMessage(
+    channelId: string,
+    content: string,
+    clientMessageId: string,
+    extra?: {
+      mentionedUserIds?: string[];
+      mentionChannel?: boolean;
+    },
+  ) {
     setPendingOutgoing((prev) => {
       const exists = prev.some((p) => p.clientMessageId === clientMessageId);
       if (exists) {
@@ -416,7 +587,15 @@ export default function WorkspaceDetailPage() {
         type: "chat.send",
         id: crypto.randomUUID(),
         ts: new Date().toISOString(),
-        payload: { channelId, clientMessageId, content },
+        payload: {
+          channelId,
+          clientMessageId,
+          content,
+          ...(extra?.mentionedUserIds && extra.mentionedUserIds.length > 0
+            ? { mentionedUserIds: extra.mentionedUserIds }
+            : {}),
+          ...(extra?.mentionChannel ? { mentionChannel: true } : {}),
+        },
       }),
     );
   }
@@ -425,8 +604,100 @@ export default function WorkspaceDetailPage() {
     e.preventDefault();
     const content = messageInput.trim();
     if (!content || !activeChannelId) return;
+    const mentionIds = [...selectedMentionIds];
+    const mChannel = mentionChannelFlag;
     setMessageInput("");
-    dispatchChatMessage(activeChannelId, content, crypto.randomUUID());
+    setSelectedMentionIds([]);
+    setMentionChannelFlag(false);
+    dispatchChatMessage(activeChannelId, content, crypto.randomUUID(), {
+      mentionedUserIds: mentionIds,
+      mentionChannel: mChannel,
+    });
+  }
+
+  async function handleSaveEdit(messageId: string) {
+    if (!activeChannelId || !editingContent.trim()) return;
+    try {
+      await apiRequest(
+        `/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages/${messageId}`,
+        { method: "PATCH", body: { content: editingContent.trim() } },
+      );
+      setEditingMessageId(null);
+      setEditingContent("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Không thể sửa tin nhắn");
+    }
+  }
+
+  async function handleDeleteMessage(messageId: string) {
+    if (!activeChannelId) return;
+    try {
+      await apiRequest(
+        `/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages/${messageId}`,
+        { method: "DELETE" },
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Không thể xoá tin nhắn");
+    }
+  }
+
+  async function handleToggleReaction(msg: ChatMessageItem, emoji: string) {
+    if (!activeChannelId) return;
+    const existing = msg.reactions?.find((r) => r.emoji === emoji);
+    const alreadyReacted = Boolean(myUserId && existing?.userIds.includes(myUserId));
+    if (alreadyReacted) {
+      await apiRequest(
+        `/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages/${msg.id}/reactions/${encodeURIComponent(emoji)}`,
+        { method: "DELETE" },
+      );
+    } else {
+      await apiRequest(
+        `/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages/${msg.id}/reactions`,
+        { method: "POST", body: { emoji } },
+      );
+    }
+  }
+
+  async function handleOpenThread(msg: ChatMessageItem) {
+    if (!activeChannelId) return;
+    threadParentIdRef.current = msg.id;
+    setThreadParent(msg);
+    const data = await apiRequest<{ parent: ChatMessageItem; items: ChatMessageItem[] }>(
+      `/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages/${msg.id}/replies`,
+    );
+    setThreadParent(data.parent);
+    setThreadReplies(data.items);
+  }
+
+  async function handleSendThreadReply(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!activeChannelId || !threadParent || !threadInput.trim()) return;
+    const text = threadInput.trim();
+    const alsoChannel = threadAlsoChannel;
+    setThreadInput("");
+    setThreadAlsoChannel(false);
+    await apiRequest(`/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages`, {
+      method: "POST",
+      body: {
+        content: text,
+        clientMessageId: crypto.randomUUID(),
+        parentMessageId: threadParent.id,
+        alsoSendToChannel: alsoChannel,
+      },
+    });
+  }
+
+  async function handleToggleMute(channelId: string) {
+    const currentlyMuted = Boolean(unreadMap[channelId]?.isMuted);
+    const res = await apiRequest<{ isMuted: boolean }>(
+      `/api/v1/workspaces/${workspaceId}/channels/${channelId}/mute`,
+      { method: "PATCH", body: { isMuted: !currentlyMuted } },
+    );
+    setUnreadMap((prev) => {
+      const cur = prev[channelId];
+      if (!cur) return prev;
+      return { ...prev, [channelId]: { ...cur, isMuted: res.isMuted } };
+    });
   }
 
   async function handleLoadOlder() {
@@ -532,9 +803,12 @@ export default function WorkspaceDetailPage() {
   const activeChannel =
     joinedChannels.find((c) => c.id === activeChannelId) ??
     browseChannels.find((c) => c.id === activeChannelId);
+  const activeUnread = activeChannelId ? unreadMap[activeChannelId] : undefined;
+  const visibleMessages = messages.filter((m) => !m.parentMessageId || m.alsoSendToChannel);
+  const canDeleteAny = workspace.myRole === "OWNER" || workspace.myRole === "ADMIN";
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-5xl flex-col gap-4 px-6 py-6">
+    <main className="mx-auto flex min-h-screen max-w-6xl flex-col gap-4 px-6 py-6">
       <header className="flex items-center justify-between border-b border-slate-200 pb-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wide text-blue-600">
@@ -559,29 +833,60 @@ export default function WorkspaceDetailPage() {
         </div>
       </header>
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
         <aside className="space-y-4 rounded-lg border border-slate-200 bg-slate-50 p-4">
           <section>
             <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
               Kênh đã tham gia ({joinedChannels.length})
             </h2>
             <ul className="mt-2 space-y-1">
-              {joinedChannels.map((ch) => (
-                <li key={ch.id}>
-                  <button
-                    type="button"
-                    onClick={() => setActiveChannelId(ch.id)}
-                    className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-sm ${
-                      activeChannelId === ch.id
-                        ? "bg-blue-600 font-medium text-white"
-                        : "text-slate-800 hover:bg-slate-200"
-                    }`}
-                  >
-                    <span>#{ch.name}</span>
-                    <span className="text-[11px] opacity-80">{ch.type}</span>
-                  </button>
-                </li>
-              ))}
+              {joinedChannels.map((ch) => {
+                const summary = unreadMap[ch.id];
+                const unread = summary?.unreadCount ?? 0;
+                const mentions = summary?.mentionCount ?? 0;
+                const isMuted = Boolean(summary?.isMuted);
+                return (
+                  <li key={ch.id}>
+                    <button
+                      type="button"
+                      onClick={() => setActiveChannelId(ch.id)}
+                      className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-sm ${
+                        activeChannelId === ch.id
+                          ? "bg-blue-600 font-medium text-white"
+                          : "text-slate-800 hover:bg-slate-200"
+                      }`}
+                    >
+                      <span className="truncate">#{ch.name}</span>
+                      <span className="flex items-center gap-1">
+                        {mentions > 0 ? (
+                          <span
+                            data-testid={`mention-badge-${ch.name}`}
+                            className="rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-bold text-white"
+                          >
+                            @{mentions}
+                          </span>
+                        ) : null}
+                        {unread > 0 && !isMuted ? (
+                          <span
+                            data-testid={`unread-badge-${ch.name}`}
+                            className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white"
+                          >
+                            {unread}
+                          </span>
+                        ) : null}
+                        {unread > 0 && isMuted ? (
+                          <span
+                            data-testid={`muted-dot-${ch.name}`}
+                            title="Kênh đã tắt thông báo có tin mới"
+                            className="inline-block h-2.5 w-2.5 rounded-full bg-slate-400"
+                          />
+                        ) : null}
+                        <span className="text-[11px] opacity-80">{ch.type}</span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           </section>
 
@@ -704,36 +1009,152 @@ export default function WorkspaceDetailPage() {
           ) : null}
         </aside>
 
-        <section className="flex h-[540px] flex-col rounded-lg border border-slate-200 bg-white p-4 md:col-span-2">
+        <section
+          className={`flex h-[580px] flex-col rounded-lg border border-slate-200 bg-white p-4 ${
+            threadParent ? "md:col-span-2" : "md:col-span-3"
+          }`}
+        >
           <div className="flex items-center justify-between border-b border-slate-200 pb-2">
             <h2 className="text-base font-semibold text-slate-900">
               {activeChannel ? `#${activeChannel.name}` : "Chọn kênh để chat"}
             </h2>
-            {hasMoreHistory ? (
-              <button
-                type="button"
-                onClick={() => void handleLoadOlder()}
-                className="rounded border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50"
-              >
-                Tải thêm tin nhắn cũ
-              </button>
-            ) : null}
+            <div className="flex items-center gap-2">
+              {activeChannelId ? (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleMute(activeChannelId)}
+                  className="rounded border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50"
+                >
+                  {activeUnread?.isMuted ? "Bật thông báo" : "Tắt tiếng"}
+                </button>
+              ) : null}
+              {hasMoreHistory ? (
+                <button
+                  type="button"
+                  onClick={() => void handleLoadOlder()}
+                  className="rounded border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50"
+                >
+                  Tải thêm tin nhắn cũ
+                </button>
+              ) : null}
+            </div>
           </div>
 
           <div data-testid="chat-message-list" className="my-3 flex-1 space-y-2 overflow-y-auto">
-            {messages.map((msg) => (
-              <div
-                key={msg.id}
-                data-seq={msg.seq}
-                className="rounded-md bg-slate-50 px-3 py-2 text-sm"
-              >
-                <div className="flex items-center justify-between text-xs text-slate-500">
-                  <span className="font-semibold text-slate-800">{msg.senderDisplayName}</span>
-                  <span>#{msg.seq}</span>
+            {visibleMessages.map((msg) => {
+              const isMine = myUserId !== null && msg.senderId === myUserId;
+              const isDeleted = Boolean(msg.deletedAt);
+              return (
+                <div
+                  key={msg.id}
+                  data-seq={msg.seq}
+                  data-testid={`message-item-${msg.seq}`}
+                  className="rounded-md bg-slate-50 px-3 py-2 text-sm"
+                >
+                  <div className="flex items-center justify-between text-xs text-slate-500">
+                    <span className="font-semibold text-slate-800">{msg.senderDisplayName}</span>
+                    <span className="flex items-center gap-2">
+                      {msg.editedAt && !isDeleted ? (
+                        <span className="italic text-slate-400">(đã sửa)</span>
+                      ) : null}
+                      <span>#{msg.seq}</span>
+                    </span>
+                  </div>
+
+                  {isDeleted ? (
+                    <p className="mt-1 italic text-slate-400">Tin nhắn đã bị xoá</p>
+                  ) : editingMessageId === msg.id ? (
+                    <div className="mt-1 flex gap-2">
+                      <input
+                        aria-label="Sửa nội dung tin nhắn"
+                        type="text"
+                        value={editingContent}
+                        onChange={(e) => setEditingContent(e.target.value)}
+                        className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveEdit(msg.id)}
+                        className="rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white"
+                      >
+                        Lưu
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingMessageId(null)}
+                        className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-700"
+                      >
+                        Huỷ
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="mt-1 text-slate-900">{msg.content}</p>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+                        {msg.reactions?.map((r) => {
+                          const reacted = Boolean(myUserId && r.userIds.includes(myUserId));
+                          return (
+                            <button
+                              key={r.emoji}
+                              type="button"
+                              onClick={() => void handleToggleReaction(msg, r.emoji)}
+                              className={`rounded-full border px-2 py-0.5 ${
+                                reacted
+                                  ? "border-blue-400 bg-blue-50 text-blue-700"
+                                  : "border-slate-300 bg-white text-slate-700"
+                              }`}
+                            >
+                              {r.emoji} {r.count}
+                            </button>
+                          );
+                        })}
+                        {QUICK_EMOJIS.map((emoji) => (
+                          <button
+                            key={emoji}
+                            type="button"
+                            aria-label={`React ${emoji} #${msg.seq}`}
+                            onClick={() => void handleToggleReaction(msg, emoji)}
+                            className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] hover:bg-slate-100"
+                          >
+                            {emoji}
+                          </button>
+                        ))}
+                        {!msg.parentMessageId ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenThread(msg)}
+                            className="rounded border border-slate-200 bg-white px-2 py-0.5 text-slate-700 hover:bg-slate-100"
+                          >
+                            Trả lời ({msg.replyCount ?? 0})
+                          </button>
+                        ) : null}
+                        {isMine ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingMessageId(msg.id);
+                              setEditingContent(msg.content);
+                            }}
+                            className="rounded border border-slate-200 bg-white px-2 py-0.5 text-slate-700 hover:bg-slate-100"
+                          >
+                            Sửa
+                          </button>
+                        ) : null}
+                        {isMine || canDeleteAny ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteMessage(msg.id)}
+                            className="rounded border border-red-200 bg-white px-2 py-0.5 text-red-700 hover:bg-red-50"
+                          >
+                            Xoá
+                          </button>
+                        ) : null}
+                      </div>
+                    </>
+                  )}
                 </div>
-                <p className="mt-1 text-slate-900">{msg.content}</p>
-              </div>
-            ))}
+              );
+            })}
 
             {pendingOutgoing
               .filter((p) => p.channelId === activeChannelId)
@@ -769,6 +1190,44 @@ export default function WorkspaceDetailPage() {
               ))}
           </div>
 
+          {channelMembers.length > 0 || canDeleteAny ? (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5 text-xs">
+              {channelMembers
+                .filter((m) => m.id !== myUserId)
+                .map((m) => {
+                  const selected = selectedMentionIds.includes(m.id);
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() =>
+                        setSelectedMentionIds((prev) =>
+                          selected ? prev.filter((x) => x !== m.id) : [...prev, m.id],
+                        )
+                      }
+                      className={`rounded-full border px-2 py-0.5 ${
+                        selected
+                          ? "border-blue-500 bg-blue-50 text-blue-700"
+                          : "border-slate-300 bg-white text-slate-600"
+                      }`}
+                    >
+                      @{m.displayName}
+                    </button>
+                  );
+                })}
+              {canDeleteAny ? (
+                <label className="ml-2 flex items-center gap-1 text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={mentionChannelFlag}
+                    onChange={(e) => setMentionChannelFlag(e.target.checked)}
+                  />
+                  @channel
+                </label>
+              ) : null}
+            </div>
+          ) : null}
+
           <form onSubmit={handleSendMessage} className="flex gap-2 border-t border-slate-200 pt-3">
             <input
               name="chatMessage"
@@ -788,6 +1247,74 @@ export default function WorkspaceDetailPage() {
             </button>
           </form>
         </section>
+
+        {threadParent ? (
+          <aside
+            data-testid="thread-panel"
+            className="flex h-[580px] flex-col rounded-lg border border-slate-200 bg-slate-50 p-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <h3 className="text-sm font-semibold text-slate-900">Thread (#{threadParent.seq})</h3>
+              <button
+                type="button"
+                onClick={() => {
+                  threadParentIdRef.current = null;
+                  setThreadParent(null);
+                  setThreadReplies([]);
+                }}
+                className="text-xs text-slate-500 hover:text-slate-800"
+              >
+                Đóng
+              </button>
+            </div>
+            <div className="mt-2 rounded bg-white p-2 text-xs text-slate-800">
+              <span className="font-semibold">{threadParent.senderDisplayName}: </span>
+              <span>{threadParent.deletedAt ? "Tin nhắn đã bị xoá" : threadParent.content}</span>
+            </div>
+            <div data-testid="thread-reply-list" className="my-2 flex-1 space-y-2 overflow-y-auto">
+              {threadReplies.map((r) => (
+                <div key={r.id} className="rounded bg-white p-2 text-xs">
+                  <div className="font-semibold text-slate-700">{r.senderDisplayName}</div>
+                  <div className="mt-0.5 text-slate-900">
+                    {r.deletedAt ? (
+                      <span className="italic text-slate-400">Tin nhắn đã bị xoá</span>
+                    ) : (
+                      r.content
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <form
+              onSubmit={(e) => void handleSendThreadReply(e)}
+              className="space-y-2 border-t pt-2"
+            >
+              <input
+                name="threadReplyInput"
+                type="text"
+                value={threadInput}
+                onChange={(e) => setThreadInput(e.target.value)}
+                placeholder="Trả lời trong thread..."
+                className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              />
+              <label className="flex items-center gap-1 text-[11px] text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={threadAlsoChannel}
+                  onChange={(e) => setThreadAlsoChannel(e.target.checked)}
+                />
+                Cũng gửi lên kênh
+              </label>
+              <button
+                type="submit"
+                disabled={threadInput.trim().length === 0}
+                className="w-full rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+              >
+                Gửi trả lời
+              </button>
+            </form>
+          </aside>
+        ) : null}
       </div>
     </main>
   );

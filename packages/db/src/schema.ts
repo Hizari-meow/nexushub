@@ -1,6 +1,7 @@
 import {
   bigint,
   bigserial,
+  boolean,
   integer,
   jsonb,
   pgTable,
@@ -68,6 +69,12 @@ export const messages = pgTable(
     clientMessageId: uuid("client_message_id").notNull(),
     senderId: uuid("sender_id").notNull(),
     content: text("content").notNull(),
+    parentMessageId: uuid("parent_message_id"),
+    alsoSendToChannel: boolean("also_send_to_channel").notNull().default(false),
+    editedAt: timestamp("edited_at", { withTimezone: true }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    replyCount: integer("reply_count").notNull().default(0),
+    mentionChannel: boolean("mention_channel").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.id, t.createdAt] })],
@@ -216,6 +223,65 @@ export const messageIdempotencyKeys = pgTable(
   (t) => [primaryKey({ columns: [t.workspaceId, t.channelId, t.senderId, t.clientMessageId] })],
 );
 
+export const messageReactions = pgTable(
+  "message_reactions",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    channelId: uuid("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    messageId: uuid("message_id").notNull(),
+    messageCreatedAt: timestamp("message_created_at", { withTimezone: true }).notNull(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    emoji: text("emoji").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.messageId, t.userId, t.emoji] })],
+);
+
+export const messageMentions = pgTable(
+  "message_mentions",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    channelId: uuid("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    messageId: uuid("message_id").notNull(),
+    messageCreatedAt: timestamp("message_created_at", { withTimezone: true }).notNull(),
+    mentionedUserId: uuid("mentioned_user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    seq: bigint("seq", { mode: "number" }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.messageId, t.mentionedUserId] })],
+);
+
+export const readCursors = pgTable(
+  "read_cursors",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    channelId: uuid("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    lastReadSeq: bigint("last_read_seq", { mode: "number" }).notNull().default(0),
+    isMuted: boolean("is_muted").notNull().default(false),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.channelId, t.userId] })],
+);
+
 export const schema = {
   workspaces,
   channels,
@@ -223,6 +289,9 @@ export const schema = {
   channelMembers,
   messages,
   messageIdempotencyKeys,
+  messageReactions,
+  messageMentions,
+  readCursors,
   outboxEvents,
   users,
   authIdentities,

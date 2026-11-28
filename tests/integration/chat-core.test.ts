@@ -483,6 +483,10 @@ describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))
     }
 
     await bobConn.waitForSeq(21);
+    const burstDeadline = Date.now() + 6000;
+    while (Date.now() < burstDeadline && new Set(bobConn.messages.map((m) => m.seq)).size < 21) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     for (const m of bobConn.messages) buffer.push(m);
     expect(buffer.getMessages().map((m) => m.seq)).toEqual(
       Array.from({ length: 21 }, (_, idx) => idx + 1),

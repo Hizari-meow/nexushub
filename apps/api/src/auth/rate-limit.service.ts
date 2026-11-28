@@ -16,7 +16,7 @@ export interface RateLimitCheckResult {
 /**
  * Bộ giới hạn tốc độ & khoá tăng dần theo cặp `(emailHash, ip)` (không khoá cứng toàn tài khoản):
  * - Giới hạn tổng theo IP (`25` lần / 15 phút) chống password-spraying.
- * - Với cùng cặp `(emailHash, ip)`: từ lần sai thứ 5 áp dụng cooldown tăng dần (`30s -> 120s -> 480s -> 900s`).
+ * - Với cùng cặp `(emailHash, ip)`: từ lần sai thứ 5 áp dụng cooldown tăng dần (`30s -> 120s -> 300s -> 900s`).
  * - Vì tách theo IP, kẻ tấn công không thể dùng IP lạ để khoá DoS tài khoản của người dùng hợp lệ.
  */
 @Injectable()

@@ -62,6 +62,10 @@ export class InternalChatController {
       senderRole?: WorkspaceRole;
       content?: string;
       clientMessageId?: string;
+      parentMessageId?: string;
+      alsoSendToChannel?: boolean;
+      mentionedUserIds?: string[];
+      mentionChannel?: boolean;
     },
   ) {
     assertInternalSecret(secret);
@@ -72,6 +76,10 @@ export class InternalChatController {
     const parsed = SendMessageSchema.safeParse({
       content: body.content,
       clientMessageId: body.clientMessageId,
+      parentMessageId: body.parentMessageId,
+      alsoSendToChannel: body.alsoSendToChannel,
+      mentionedUserIds: body.mentionedUserIds,
+      mentionChannel: body.mentionChannel,
     });
     if (!parsed.success) {
       throw new BadRequestException({
@@ -86,6 +94,10 @@ export class InternalChatController {
       senderRole,
       content: parsed.data.content,
       clientMessageId: parsed.data.clientMessageId,
+      parentMessageId: parsed.data.parentMessageId,
+      alsoSendToChannel: parsed.data.alsoSendToChannel,
+      mentionedUserIds: parsed.data.mentionedUserIds,
+      mentionChannel: parsed.data.mentionChannel,
     });
   }
 

@@ -7,6 +7,7 @@ import {
   HttpCode,
   Inject,
   Param,
+  Patch,
   Post,
   Query,
   Req,
@@ -15,8 +16,12 @@ import {
 import {
   ChannelMemberAddSchema,
   CreateDmSchema,
+  EditMessageSchema,
   ErrorCode,
+  MuteChannelSchema,
   SendMessageSchema,
+  ToggleReactionSchema,
+  UpdateReadCursorSchema,
   UuidSchema,
 } from "@nexushub/shared";
 import { AuthGuard, Roles, RolesGuard, type AuthenticatedRequest } from "../auth/auth.guards.js";
@@ -166,6 +171,201 @@ export class ChatController {
       senderRole: req.auth!.role!,
       content: parsed.data.content,
       clientMessageId: parsed.data.clientMessageId,
+      parentMessageId: parsed.data.parentMessageId,
+      alsoSendToChannel: parsed.data.alsoSendToChannel,
+      mentionedUserIds: parsed.data.mentionedUserIds,
+      mentionChannel: parsed.data.mentionChannel,
     });
+  }
+
+  @Patch("workspaces/:wsId/channels/:channelId/messages/:messageId")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async editMessage(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Param("messageId") messageId: string,
+    @Body() body: unknown,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const parsed = EditMessageSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: "Nội dung chỉnh sửa không hợp lệ",
+      });
+    }
+    return this.chatService.editMessage({
+      workspaceId: UuidSchema.parse(wsId),
+      channelId: UuidSchema.parse(channelId),
+      messageId: UuidSchema.parse(messageId),
+      actorUserId: req.auth!.sub,
+      actorRole: req.auth!.role!,
+      content: parsed.data.content,
+    });
+  }
+
+  @Delete("workspaces/:wsId/channels/:channelId/messages/:messageId")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async deleteMessage(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Param("messageId") messageId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.chatService.deleteMessage({
+      workspaceId: UuidSchema.parse(wsId),
+      channelId: UuidSchema.parse(channelId),
+      messageId: UuidSchema.parse(messageId),
+      actorUserId: req.auth!.sub,
+      actorRole: req.auth!.role!,
+    });
+  }
+
+  @Post("workspaces/:wsId/channels/:channelId/messages/:messageId/reactions")
+  @HttpCode(200)
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async addReaction(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Param("messageId") messageId: string,
+    @Body() body: unknown,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const parsed = ToggleReactionSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: "Emoji không hợp lệ",
+      });
+    }
+    return this.chatService.addReaction({
+      workspaceId: UuidSchema.parse(wsId),
+      channelId: UuidSchema.parse(channelId),
+      messageId: UuidSchema.parse(messageId),
+      userId: req.auth!.sub,
+      role: req.auth!.role!,
+      emoji: parsed.data.emoji,
+    });
+  }
+
+  @Delete("workspaces/:wsId/channels/:channelId/messages/:messageId/reactions/:emoji")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async removeReaction(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Param("messageId") messageId: string,
+    @Param("emoji") emoji: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const parsed = ToggleReactionSchema.safeParse({ emoji: decodeURIComponent(emoji) });
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: "Emoji không hợp lệ",
+      });
+    }
+    return this.chatService.removeReaction({
+      workspaceId: UuidSchema.parse(wsId),
+      channelId: UuidSchema.parse(channelId),
+      messageId: UuidSchema.parse(messageId),
+      userId: req.auth!.sub,
+      role: req.auth!.role!,
+      emoji: parsed.data.emoji,
+    });
+  }
+
+  @Get("workspaces/:wsId/channels/:channelId/messages/:messageId/replies")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async getThreadReplies(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Param("messageId") messageId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.chatService.getThreadReplies({
+      workspaceId: UuidSchema.parse(wsId),
+      channelId: UuidSchema.parse(channelId),
+      parentMessageId: UuidSchema.parse(messageId),
+      userId: req.auth!.sub,
+      role: req.auth!.role!,
+    });
+  }
+
+  @Get("workspaces/:wsId/channels/:channelId/members")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async listChannelMembers(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return {
+      items: await this.chatService.listChannelMembers({
+        workspaceId: UuidSchema.parse(wsId),
+        channelId: UuidSchema.parse(channelId),
+        userId: req.auth!.sub,
+        role: req.auth!.role!,
+      }),
+    };
+  }
+
+  @Post("workspaces/:wsId/channels/:channelId/read")
+  @HttpCode(200)
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async markChannelRead(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Body() body: unknown,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const parsed = UpdateReadCursorSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: "lastReadSeq không hợp lệ",
+      });
+    }
+    return this.chatService.markChannelRead({
+      workspaceId: UuidSchema.parse(wsId),
+      channelId: UuidSchema.parse(channelId),
+      userId: req.auth!.sub,
+      role: req.auth!.role!,
+      lastReadSeq: parsed.data.lastReadSeq,
+    });
+  }
+
+  @Patch("workspaces/:wsId/channels/:channelId/mute")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async setChannelMute(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Body() body: unknown,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const parsed = MuteChannelSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: "isMuted không hợp lệ",
+      });
+    }
+    return this.chatService.setChannelMute({
+      workspaceId: UuidSchema.parse(wsId),
+      channelId: UuidSchema.parse(channelId),
+      userId: req.auth!.sub,
+      role: req.auth!.role!,
+      isMuted: parsed.data.isMuted,
+    });
+  }
+
+  @Get("workspaces/:wsId/unread-summary")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async getUnreadSummary(@Param("wsId") wsId: string, @Req() req: AuthenticatedRequest) {
+    return {
+      items: await this.chatService.getUnreadSummary({
+        workspaceId: UuidSchema.parse(wsId),
+        userId: req.auth!.sub,
+        role: req.auth!.role!,
+      }),
+    };
   }
 }

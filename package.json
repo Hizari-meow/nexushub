@@ -22,7 +22,8 @@
     "test:integration": "vitest run --project integration",
     "test:e2e": "node scripts/run-e2e.mjs",
     "test": "vitest run",
-    "audit:deps": "node scripts/check-deps.mjs"
+    "audit:deps": "node scripts/check-deps.mjs",
+    "audit:docs": "node scripts/check-docs-links.mjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

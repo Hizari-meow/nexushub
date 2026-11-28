@@ -27,8 +27,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check forbidden dependencies (RSK-013)
-        run: pnpm audit:deps
+      - name: Check forbidden dependencies & docs links (RSK-013)
+        run: pnpm audit:deps && pnpm audit:docs
 
       - name: Security dependency audit
         run: pnpm audit --audit-level=high

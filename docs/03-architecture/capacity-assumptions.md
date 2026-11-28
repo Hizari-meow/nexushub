@@ -51,7 +51,7 @@
 
 | Giả định | Trạng thái |
 |---|---|
-| Bất biến O(1) query/message & p95 Store-First + Outbox Relay | **CHƯA CHẠY** (`SPIKE-01`, `LOAD-02`) |
+| Bất biến O(1) query/message & p95 Store-First + Outbox Relay | **ĐÃ CHẠY** (`SPIKE-01` & Full-stack GĐ3a/GĐ3b: `O(1)` ở 50/500/5.000; kênh nóng `205,09 msg/s`, ACK `p95 = 253,61 ms`) |
 | Debounce 400ms Yjs + Compaction an toàn qua 2 Gateway | **CHƯA CHẠY** (`SPIKE-02`) |
 | Meilisearch `đ→d` & 500 `acl_tokens` p95 < 100ms | **CHƯA CHẠY** (`SPIKE-03`) |
 | Tổng RAM thực tế Docker Compose full profile trên máy dev | **CHƯA CHẠY** (GĐ2 & GĐ6) |

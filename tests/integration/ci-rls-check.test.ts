@@ -36,7 +36,7 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
       ORDER BY c.relname;
     `);
 
-    expect(res.rows.length).toBeGreaterThanOrEqual(5);
+    expect(res.rows.length).toBeGreaterThanOrEqual(10);
     for (const row of res.rows) {
       expect(row.relrowsecurity, `Table ${row.table_name} missing ENABLE ROW LEVEL SECURITY`).toBe(
         true,
@@ -98,7 +98,7 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
     }
   });
 
-  it("verifies neither app_rls_user nor worker_system_user has BYPASSRLS or SUPERUSER", async () => {
+  it("verifies neither app_rls_user, worker_system_user, nor auth_lookup_user has BYPASSRLS or SUPERUSER", async () => {
     const res = await env.ownerPool.query<{
       rolname: string;
       rolsuper: boolean;
@@ -106,11 +106,11 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
     }>(`
       SELECT rolname, rolsuper, rolbypassrls
       FROM pg_roles
-      WHERE rolname IN ('app_rls_user', 'worker_system_user')
+      WHERE rolname IN ('app_rls_user', 'worker_system_user', 'auth_lookup_user')
       ORDER BY rolname;
     `);
 
-    expect(res.rows).toHaveLength(2);
+    expect(res.rows).toHaveLength(3);
     for (const role of res.rows) {
       expect(role.rolsuper, `${role.rolname} must not be SUPERUSER`).toBe(false);
       expect(role.rolbypassrls, `${role.rolname} must not have global BYPASSRLS`).toBe(false);

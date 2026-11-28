@@ -3,12 +3,17 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   assertNonBypassRlsConnection,
+  auditLogs,
   channels,
   channelMembers,
   channelSequences,
+  guestResourceGrants,
   messages,
   outboxEvents,
+  refreshSessions,
   withTenantTx,
+  workspaceInvites,
+  workspaceMemberships,
   workspaces,
 } from "@nexushub/db";
 import { ensureFuturePartitions } from "@nexushub/worker";
@@ -250,7 +255,7 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
     expect(historicalRead.rows).toHaveLength(0);
   });
 
-  it("refuses startup connection when role is SUPERUSER or BYPASSRLS and accepts app/worker roles", async () => {
+  it("refuses startup connection when role is SUPERUSER or BYPASSRLS and accepts app/worker/auth roles", async () => {
     await expect(assertNonBypassRlsConnection(env.appPool, "app_rls_user")).resolves.toEqual({
       roleName: "app_rls_user",
     });
@@ -259,8 +264,113 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
     ).resolves.toEqual({
       roleName: "worker_system_user",
     });
+    await expect(assertNonBypassRlsConnection(env.authPool, "auth_lookup_user")).resolves.toEqual({
+      roleName: "auth_lookup_user",
+    });
     await expect(assertNonBypassRlsConnection(env.ownerPool)).rejects.toThrow(
       /SUPERUSER and BYPASSRLS bypass FORCE ROW LEVEL SECURITY/,
     );
+  });
+
+  it("isolates GD2b identity/workspace tables across tenants and enforces append-only audit_logs & auth_lookup least privilege", async () => {
+    const uA = randomUUID();
+    const uB = randomUUID();
+    await env.authPool.query(
+      `INSERT INTO users (id, email, password_hash, display_name)
+       VALUES ($1, 'iso-a@example.com', '$argon2id$stub', 'User A'),
+              ($2, 'iso-b@example.com', '$argon2id$stub', 'User B')`,
+      [uA, uB],
+    );
+
+    const invAId = randomUUID();
+    const sessAId = randomUUID();
+    await withTenantTx(env.appPool, wsA, async ({ db }) => {
+      await db.insert(workspaceMemberships).values({
+        id: randomUUID(),
+        workspaceId: wsA,
+        userId: uA,
+        role: "OWNER",
+      });
+      await db.insert(workspaceInvites).values({
+        id: invAId,
+        workspaceId: wsA,
+        role: "GUEST",
+        tokenHash: `hash-${invAId}`,
+        createdBy: uA,
+        expiresAt: new Date(Date.now() + 3600_000),
+      });
+      await db.insert(refreshSessions).values({
+        id: sessAId,
+        workspaceId: wsA,
+        userId: uA,
+        tokenFamilyId: randomUUID(),
+        tokenHash: `sess-${sessAId}`,
+        expiresAt: new Date(Date.now() + 3600_000),
+      });
+      await db.insert(guestResourceGrants).values({
+        workspaceId: wsA,
+        userId: uB,
+        resourceType: "CHANNEL",
+        resourceId: chA,
+        grantedBy: uA,
+      });
+      await db.insert(auditLogs).values({
+        workspaceId: wsA,
+        actorUserId: uA,
+        action: "ISOLATION_TEST",
+        resourceType: "workspace",
+        resourceId: wsA,
+      });
+    });
+
+    // Workspace B không đọc hay sửa được bất kỳ bảng GD2b nào của Workspace A
+    await withTenantTx(env.appPool, wsB, async ({ db }) => {
+      expect(
+        await db
+          .select()
+          .from(workspaceMemberships)
+          .where(eq(workspaceMemberships.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(workspaceInvites).where(eq(workspaceInvites.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(refreshSessions).where(eq(refreshSessions.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(guestResourceGrants).where(eq(guestResourceGrants.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(await db.select().from(auditLogs).where(eq(auditLogs.workspaceId, wsA))).toHaveLength(
+        0,
+      );
+    });
+
+    // audit_logs bất biến với app_rls_user: cấm UPDATE/DELETE
+    await expect(
+      withTenantTx(env.appPool, wsA, async ({ client }) => {
+        await client.query(`UPDATE audit_logs SET action = 'TAMPERED' WHERE workspace_id = $1`, [
+          wsA,
+        ]);
+      }),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      withTenantTx(env.appPool, wsA, async ({ client }) => {
+        await client.query(`DELETE FROM audit_logs WHERE workspace_id = $1`, [wsA]);
+      }),
+    ).rejects.toThrow(/permission denied/);
+
+    // auth_lookup_user không được đọc bảng nghiệp vụ hoặc sửa password_hash
+    await expect(env.authPool.query(`SELECT id FROM messages`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(env.authPool.query(`SELECT id FROM channels`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(
+      env.authPool.query(`SELECT resource_id FROM guest_resource_grants`),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      env.authPool.query(`UPDATE users SET password_hash = 'tampered' WHERE id = $1`, [uA]),
+    ).rejects.toThrow(/permission denied/);
   });
 });

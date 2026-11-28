@@ -1,18 +1,39 @@
 import { Pool } from "pg";
 import { runMigrations } from "./migrate.js";
 
+const nodeEnv = process.env.NODE_ENV ?? "development";
+const isLocalDevOrTest = nodeEnv === "development" || nodeEnv === "test";
+
+function resolveCredential(envKey: string, devFallback: string, hasFullUrl: boolean): string {
+  const val = process.env[envKey];
+  if (val && val.length > 0) return val;
+  if (hasFullUrl) return "";
+  if (isLocalDevOrTest) return devFallback;
+  throw new Error(
+    `Missing required environment variable ${envKey} when NODE_ENV=${nodeEnv} (no hardcoded fallback allowed outside dev/test)`,
+  );
+}
+
 const host = process.env.PG_HOST ?? "127.0.0.1";
 const port = Number(process.env.PG_PORT ?? 5436);
 const db = process.env.PG_DB ?? "nexushub";
 
 const ownerUser = process.env.PG_OWNER_USER ?? "nexushub_owner";
-const ownerPass = process.env.PG_OWNER_PASS ?? "nexushub_owner_dev_pass";
+const ownerPass = resolveCredential(
+  "PG_OWNER_PASS",
+  "nexushub_owner_dev_pass",
+  Boolean(process.env.DATABASE_OWNER_URL),
+);
 const ownerUrl =
   process.env.DATABASE_OWNER_URL ??
   `postgres://${encodeURIComponent(ownerUser)}:${encodeURIComponent(ownerPass)}@${host}:${port}/${db}`;
 
 const schemaOwnerUser = process.env.PG_SCHEMA_OWNER_USER ?? "nexushub_schema_owner";
-const schemaOwnerPass = process.env.PG_SCHEMA_OWNER_PASS ?? "nexushub_schema_dev_pass";
+const schemaOwnerPass = resolveCredential(
+  "PG_SCHEMA_OWNER_PASS",
+  "nexushub_schema_dev_pass",
+  Boolean(process.env.DATABASE_MIGRATE_URL),
+);
 const schemaOwnerUrl =
   process.env.DATABASE_MIGRATE_URL ??
   `postgres://${encodeURIComponent(schemaOwnerUser)}:${encodeURIComponent(schemaOwnerPass)}@${host}:${port}/${db}`;
@@ -23,6 +44,7 @@ const BOOTSTRAP_FILES = new Set([
   "0003_partition_fn_least_privilege.sql",
   "0004_partition_direct_access_lockdown.sql",
   "0005_schema_owner_migrations.sql",
+  "0006_auth_role_bootstrap.sql",
 ]);
 
 async function canUseSchemaOwner(pool: Pool): Promise<boolean> {
@@ -36,7 +58,7 @@ async function canUseSchemaOwner(pool: Pool): Promise<boolean> {
       throw new Error("Migration role nexushub_schema_owner must not have SUPERUSER or BYPASSRLS");
     }
     const appliedRes = await pool.query<{ filename: string }>(
-      `SELECT filename FROM schema_migrations WHERE filename = '0005_schema_owner_migrations.sql'`,
+      `SELECT filename FROM schema_migrations WHERE filename = '0006_auth_role_bootstrap.sql'`,
     );
     return appliedRes.rows.length > 0;
   } catch {

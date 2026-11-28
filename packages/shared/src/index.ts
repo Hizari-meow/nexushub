@@ -9,15 +9,82 @@ export const MAX_CHANNEL_MEMBERS = 5000;
 
 /** Thời gian sống phiên & giao thức Realtime */
 export const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
+export const REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
 export const WS_TICKET_TTL_SECONDS = 30;
 export const WS_HEARTBEAT_INTERVAL_MS = 25_000;
 export const YJS_BATCH_DEBOUNCE_MS = 400;
+
+/** Chính sách mật khẩu theo SRS & NIST SP 800-63B: kiểm tra độ dài, KHÔNG bắt ký tự đặc biệt */
+export const PASSWORD_MIN_LENGTH = 12;
+export const PASSWORD_MAX_LENGTH = 128;
+
+export const PasswordSchema = z
+  .string()
+  .min(PASSWORD_MIN_LENGTH, `Mật khẩu phải có ít nhất ${PASSWORD_MIN_LENGTH} ký tự`)
+  .max(PASSWORD_MAX_LENGTH, `Mật khẩu tối đa ${PASSWORD_MAX_LENGTH} ký tự`);
+
+export const RegisterSchema = z.object({
+  email: z.string().trim().email().max(254),
+  password: PasswordSchema,
+  displayName: z.string().trim().min(1).max(80),
+});
+export type RegisterInput = z.infer<typeof RegisterSchema>;
+
+export const LoginSchema = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(1).max(PASSWORD_MAX_LENGTH),
+});
+export type LoginInput = z.infer<typeof LoginSchema>;
+
+export const CreateWorkspaceSchema = z.object({
+  name: z.string().trim().min(2).max(80),
+  slug: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z0-9-]{3,48}$/)
+    .optional(),
+});
+export type CreateWorkspaceInput = z.infer<typeof CreateWorkspaceSchema>;
+
+export const SelectWorkspaceSchema = z.object({
+  workspaceId: z.string().uuid(),
+});
+export type SelectWorkspaceInput = z.infer<typeof SelectWorkspaceSchema>;
+
+export const InviteRoleSchema = z.enum(["ADMIN", "MEMBER", "GUEST"]);
+export type InviteRole = z.infer<typeof InviteRoleSchema>;
+
+export const CreateInviteSchema = z.object({
+  email: z.string().trim().email().max(254).optional(),
+  role: InviteRoleSchema,
+  expiresInHours: z.number().int().min(1).max(168).default(48),
+  scopedResourceGrants: z
+    .object({
+      channelIds: z.array(z.string().uuid()).default([]),
+      docIds: z.array(z.string().uuid()).default([]),
+      wikiSpaceIds: z.array(z.string().uuid()).default([]),
+    })
+    .default({ channelIds: [], docIds: [], wikiSpaceIds: [] }),
+});
+export type CreateInviteInput = z.infer<typeof CreateInviteSchema>;
+
+export const AcceptInviteSchema = z.object({
+  token: z.string().min(16).max(256),
+});
+export type AcceptInviteInput = z.infer<typeof AcceptInviteSchema>;
 
 export const WorkspaceRoleSchema = z.enum(["OWNER", "ADMIN", "MEMBER", "GUEST"]);
 export type WorkspaceRole = z.infer<typeof WorkspaceRoleSchema>;
 
 export const ChannelTypeSchema = z.enum(["PUBLIC", "PRIVATE", "DM"]);
 export type ChannelType = z.infer<typeof ChannelTypeSchema>;
+
+export const CreateChannelSchema = z.object({
+  name: z.string().trim().min(1).max(60),
+  type: z.enum(["PUBLIC", "PRIVATE"]).default("PUBLIC"),
+});
+export type CreateChannelInput = z.infer<typeof CreateChannelSchema>;
 
 export const UuidSchema = z.string().uuid();
 
@@ -33,10 +100,15 @@ export type WsEnvelope = z.infer<typeof WsEnvelopeSchema>;
 
 export const ErrorCode = {
   UNAUTHORIZED: "UNAUTHORIZED",
+  INVALID_CREDENTIALS: "INVALID_CREDENTIALS",
+  ACCOUNT_LOCKED: "ACCOUNT_LOCKED",
+  CSRF_INVALID: "CSRF_INVALID",
+  INVITE_INVALID: "INVITE_INVALID",
   FORBIDDEN: "FORBIDDEN",
   NOT_FOUND: "NOT_FOUND",
   VALIDATION_ERROR: "VALIDATION_ERROR",
   TENANT_CONTEXT_MISSING: "TENANT_CONTEXT_MISSING",
+  WORKSPACE_MEMBER_LIMIT_EXCEEDED: "WORKSPACE_MEMBER_LIMIT_EXCEEDED",
   CHANNEL_MEMBER_LIMIT_EXCEEDED: "CHANNEL_MEMBER_LIMIT_EXCEEDED",
   RATE_LIMITED: "RATE_LIMITED",
 } as const;

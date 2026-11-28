@@ -2,6 +2,21 @@
 
 Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0] — Giai đoạn 2b: Identity, Workspace, RBAC, Guest Isolation & WS Ticket (2026-11-28)
+### Added
+- `[DB/Security]` Migration `0006_auth_role_bootstrap.sql` (tạo role hẹp `auth_lookup_user` `NOSUPERUSER NOBYPASSRLS`) và `0007_identity_and_workspace.sql` (tạo `users`, `auth_identities`, `workspace_memberships`, `workspace_invites`, `refresh_sessions`, `guest_resource_grants`, `audit_logs` với `ENABLE + FORCE ROW LEVEL SECURITY`, `audit_logs` append-only cho `app_rls_user`, và `GRANT UPDATE` theo cột cho `auth_lookup_user`).
+- `[API/Auth]` Cài đặt đầy đủ luồng Auth hai bước (`preauth` → `select-workspace`), `argon2id` (`memoryCost: 19_456`, `timeCost: 2`, `parallelism: 1`) + `DUMMY_ARGON2_HASH` anti-enumeration timing, rate limit 2 lớp Redis (IP + cặp `(emailHash, ip)` ngưỡng 5 tránh khoá DoS ở lần 5, DB soft-lock ở lần 10), xoay vòng cookie `HttpOnly` Refresh Token + phát hiện tái sử dụng thu hồi cả `token_family_id`, `CsrfGuard` (`Origin`/`Referer` + double-submit `X-CSRF-Token`), và hợp đồng `OidcAuthAdapter`.
+- `[API/RBAC]` Cài đặt Workspace Picker, tạo workspace kèm `#general`, link mời dùng 1 lần lưu SHA-256 (`accepted_at IS NULL`), `AuthGuard` truy vấn membership live qua `withTenant`, `RolesGuard`, cô lập `GUEST` theo `guest_resource_grants` (kèm placeholder `/search` & `/wiki/pages/:pageId/backlinks` trả `404` khi không có quyền), và thu hồi thành viên phát sự kiện `ctrl:revoke` qua Redis Pub/Sub.
+- `[Gateway/WS]` Cài đặt xác thực WebSocket tại `apps/gateway`: chặn CSWSH qua `ALLOWED_WS_ORIGINS` (`403`), tiêu thụ one-time WS ticket bằng Redis `GETDEL` (`4001 INVALID_OR_USED_TICKET`), đệm `earlyQueue` trước `await`, gia hạn `auth.refresh`, timeout theo `tokenExp + 60s`, và đóng socket ngay (`<= 2s`) khi nhận `ctrl:revoke` (`USER_REVOKED`).
+- `[Web/E2E]` Xây dựng các màn hình Auth & Workspace (`/register`, `/login`, `/workspaces`, `/workspaces/[workspaceId]`, `/invite/[token]`), Dynamic API Proxy [route.ts](../../apps/web/src/app/api/v1/[...path]/route.ts), unit tests (`12/12`), integration tests Testcontainers (`21/21`), và Playwright E2E test (`tests/e2e/auth-workspace.spec.ts` chạy bởi `scripts/run-e2e.mjs` và gắn vào `.github/workflows/ci.yml`).
+- `[Docs/Governance]` Bổ sung [code-tour-GD2b.md](../09-learning/code-tour-GD2b.md), [GD2b-identity-workspace-review.md](./gate-reviews/GD2b-identity-workspace-review.md), [deployment-guide.md](../04-operations/deployment-guide.md), checklist PR bắt buộc cho bảng mới có `workspace_id`, và `RSK-023`..`RSK-025` trong [risk-register.md](./risk-register.md).
+
+### Security & Fixes
+- `[Security]` Sửa `WorkspaceService.backlinksPlaceholder` yêu cầu kiểm tra grant của `GUEST` trên chính tài nguyên đích (`404 NOT_FOUND`) và lọc kênh `PRIVATE` cho non-member.
+- `[Ops]` Bắt buộc mật khẩu `nexushub_schema_owner` / `nexushub_owner` / DB pools / `JWT_SECRET` chỉ đọc từ biến môi trường khi `NODE_ENV` khác `development`/`test` (kèm integration test kiểm chứng).
+
+---
+
 ## [0.6.2] — Xác nhận CI GitHub Xanh, Nâng cấp Major (a)/(b)/Vitest 5 & Khoá Partition/Migration (2026-11-27)
 ### Verified
 - `[CI]` Xác nhận GitHub Actions workflow `.github/workflows/ci.yml` (Run #1 trên `6311e54`, `1m 58s`) chạy xanh toàn phần trên `ubuntu-latest`.

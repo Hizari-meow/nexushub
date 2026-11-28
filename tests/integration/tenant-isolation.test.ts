@@ -372,5 +372,68 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
     await expect(
       env.authPool.query(`UPDATE users SET password_hash = 'tampered' WHERE id = $1`, [uA]),
     ).rejects.toThrow(/permission denied/);
+    await expect(env.authPool.query(`SELECT password_hash FROM users`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(env.authPool.query(`SELECT * FROM users`)).rejects.toThrow(/permission denied/);
+
+    // Kiểm chứng GRANT theo cột trực tiếp qua pg_catalog (chỉ đúng tập cột được phép cho auth_lookup_user)
+    const colPrivs = await env.ownerPool.query<{ relname: string; attname: string }>(
+      `SELECT c.relname, a.attname
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+       WHERE n.nspname = 'public'
+         AND c.relname IN ('users', 'workspace_invites', 'workspace_memberships', 'refresh_sessions')
+         AND a.attnum > 0
+         AND NOT a.attisdropped
+         AND pg_catalog.has_column_privilege('auth_lookup_user', c.oid, a.attnum, 'SELECT')
+       ORDER BY c.relname, a.attname`,
+    );
+    const byTable = new Map<string, string[]>();
+    for (const row of colPrivs.rows) {
+      const list = byTable.get(row.relname) ?? [];
+      list.push(row.attname);
+      byTable.set(row.relname, list);
+    }
+    expect(byTable.get("users")).toEqual([
+      "display_name",
+      "email",
+      "failed_login_attempts",
+      "id",
+      "status",
+    ]);
+    expect(byTable.get("workspace_invites")).toEqual([
+      "accepted_at",
+      "expires_at",
+      "id",
+      "token_hash",
+      "workspace_id",
+    ]);
+    expect(byTable.get("workspace_memberships")).toEqual([
+      "id",
+      "role",
+      "status",
+      "user_id",
+      "workspace_id",
+    ]);
+    expect(byTable.get("refresh_sessions")).toEqual([
+      "expires_at",
+      "id",
+      "revoked_at",
+      "token_family_id",
+      "token_hash",
+      "user_id",
+      "workspace_id",
+    ]);
+
+    // Kiểm tra owner của hàm auth_verify_user_lookup không phải superuser
+    const fnRes = await env.ownerPool.query<{ rolname: string; rolsuper: boolean }>(
+      `SELECT r.rolname, r.rolsuper
+       FROM pg_catalog.pg_proc p
+       JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
+       WHERE p.proname = 'auth_verify_user_lookup'`,
+    );
+    expect(fnRes.rows[0]).toEqual({ rolname: "nexushub_schema_owner", rolsuper: false });
   });
 });

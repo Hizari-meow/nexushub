@@ -156,10 +156,9 @@ export class AuthService {
         display_name: string;
         status: string;
         failed_login_attempts: number;
-        locked_until: Date | null;
       }>(
-        `SELECT id, email, password_hash, display_name, status, failed_login_attempts, locked_until
-         FROM users WHERE lower(email) = $1 LIMIT 1`,
+        `SELECT id, email, password_hash, display_name, status, failed_login_attempts
+         FROM public.auth_verify_user_lookup($1)`,
         [normalizedEmail],
       );
       return res.rows[0] ?? null;
@@ -227,10 +226,7 @@ export class AuthService {
     const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000);
 
     const workspaces = await this.dbService.withAuthTx(async ({ client }) => {
-      await client.query(
-        `UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1`,
-        [userRow.id],
-      );
+      await client.query(`UPDATE users SET failed_login_attempts = 0 WHERE id = $1`, [userRow.id]);
       await client.query(
         `INSERT INTO refresh_sessions (id, workspace_id, user_id, token_family_id, token_hash, expires_at)
          VALUES ($1, NULL, $2, $3, $4, $5)`,

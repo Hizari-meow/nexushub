@@ -165,47 +165,48 @@ export class AuthService {
       return res.rows[0] ?? null;
     });
 
-    const isAccountDbLocked = Boolean(userRow?.locked_until && userRow.locked_until > new Date());
-    // Luôn chạy Argon2id verify kể cả khi email không tồn tại hoặc đang bị khoá mềm để giữ timing đồng nhất
+    // Luôn chạy Argon2id verify kể cả khi email không tồn tại để giữ timing đồng nhất
     const passwordValid = await this.passwordService.verifyPassword(
       userRow?.password_hash,
       input.password,
     );
 
-    if (!userRow || userRow.status !== "ACTIVE" || isAccountDbLocked || !passwordValid) {
-      const pairFailures = await this.rateLimitService.recordPairFailure(ipAddress, emailHash);
+    if (!userRow || userRow.status !== "ACTIVE" || !passwordValid) {
+      const { pairFailures, cooldownSeconds } = await this.rateLimitService.recordPairFailure(
+        ipAddress,
+        emailHash,
+      );
 
       if (userRow) {
         await this.dbService.withAuthTx(async ({ client }) => {
           const nextFailures = userRow.failed_login_attempts + 1;
-          // Khoá tạm tài khoản mức DB chỉ khi vượt ngưỡng 10 lần sai liên tiếp (tránh attacker dùng 1 IP khoá tài khoản người khác ở lần 5)
-          const shouldSoftLock = nextFailures >= 10;
+          const stuffingAlert = nextFailures >= 10;
           await client.query(
             `UPDATE users
-             SET failed_login_attempts = $1,
-                 locked_until = CASE WHEN $2 THEN now() + interval '15 minutes' ELSE locked_until END
-             WHERE id = $3`,
-            [nextFailures, shouldSoftLock, userRow.id],
+             SET failed_login_attempts = $1
+             WHERE id = $2`,
+            [nextFailures, userRow.id],
           );
           await client.query(
             `INSERT INTO audit_logs (workspace_id, actor_user_id, action, resource_type, resource_id, metadata, ip_address)
              VALUES (NULL, $1, $2, 'user', $3, $4::jsonb, $5)`,
             [
               userRow.id,
-              shouldSoftLock ? "AUTH_LOGIN_SOFT_LOCKED" : "AUTH_LOGIN_FAILED",
+              stuffingAlert ? "AUTH_CREDENTIAL_STUFFING_ALERT" : "AUTH_LOGIN_FAILED",
               userRow.id,
-              JSON.stringify({ pairFailures, dbFailures: nextFailures }),
+              JSON.stringify({ pairFailures, cooldownSeconds, dbFailures: nextFailures }),
               ipAddress,
             ],
           );
         });
       }
 
-      if (pairFailures >= 5) {
+      if (cooldownSeconds > 0) {
         throw new HttpException(
           {
             code: ErrorCode.RATE_LIMITED,
             message: "Quá nhiều lần thử đăng nhập. Vui lòng thử lại sau.",
+            retryAfterSeconds: cooldownSeconds,
           },
           HttpStatus.TOO_MANY_REQUESTS,
         );

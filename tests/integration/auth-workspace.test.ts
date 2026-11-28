@@ -187,26 +187,42 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
     expect(unknownJson.message).toBe(wrongPassJson.message);
     expect(unknownJson.code).toBe(wrongPassJson.code);
 
-    // Attacker IP1 thử sai 5 lần cho alice@example.com -> IP1 bị 429,
-    // nhưng IP2 của Alice thật vẫn đăng nhập thành công (chống khoá tài khoản từ 1 IP)
+    // Attacker IP1 thử sai 5 lần cho alice@example.com -> IP1 bị cooldown 30s (429),
+    // và dù attacker IP3 thử sai tiếp đẩy tổng failed_login_attempts >= 10 (kích hoạt alert),
+    // IP2 của Alice thật vẫn đăng nhập thành công (không bị khoá DoS tài khoản)
     const authService = apiApp.get(AuthService);
-    const attackerIp = "198.51.100.77";
+    const attackerIp1 = "198.51.100.77";
     for (let i = 0; i < 4; i++) {
       await expect(
-        authService.login({ email: "alice@example.com", password: "wrong-password" }, attackerIp),
+        authService.login({ email: "alice@example.com", password: "wrong-password" }, attackerIp1),
       ).rejects.toThrow();
     }
-    // Lần thứ 5 vượt ngưỡng cặp (email, ip) -> HttpException 429 RATE_LIMITED
     await expect(
-      authService.login({ email: "alice@example.com", password: "wrong-password" }, attackerIp),
-    ).rejects.toMatchObject({ status: 429 });
+      authService.login({ email: "alice@example.com", password: "wrong-password" }, attackerIp1),
+    ).rejects.toMatchObject({
+      status: 429,
+      response: { code: ErrorCode.RATE_LIMITED, retryAfterSeconds: 30 },
+    });
 
-    // Alice đăng nhập từ IP sạch khác vẫn thành công
+    // IP tấn công thứ 2 thử sai 6 lần (nâng tổng failed_login_attempts >= 10)
+    const attackerIp3 = "198.51.100.88";
+    for (let i = 0; i < 6; i++) {
+      await expect(
+        authService.login({ email: "alice@example.com", password: "wrong-password" }, attackerIp3),
+      ).rejects.toThrow();
+    }
+
+    // Alice đăng nhập từ IP sạch vẫn thành công dù đã kích hoạt AUTH_CREDENTIAL_STUFFING_ALERT
     const okFromCleanIp = await authService.login(
       { email: "alice@example.com", password: "correct horse battery staple" },
       "203.0.113.55",
     );
     expect(okFromCleanIp.user.id).toBe(regBody.user.id);
+
+    const stuffingLogs = await pgEnv.ownerPool.query<{ action: string }>(
+      `SELECT action FROM audit_logs WHERE action = 'AUTH_CREDENTIAL_STUFFING_ALERT'`,
+    );
+    expect(stuffingLogs.rows.length).toBeGreaterThanOrEqual(1);
   });
 
   it("rotates refresh cookies with CSRF protection and revokes entire family on reuse", async () => {

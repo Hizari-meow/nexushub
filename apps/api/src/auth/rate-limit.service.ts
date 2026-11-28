@@ -4,33 +4,39 @@ import { API_REDIS } from "../health/health.constants.js";
 
 const WINDOW_SECONDS = 15 * 60;
 const MAX_IP_ATTEMPTS = 25;
-const MAX_ACCOUNT_IP_FAILURES = 5;
+const PAIR_BACKOFF_THRESHOLD = 5;
+const MAX_PAIR_COOLDOWN_SECONDS = 15 * 60;
 
 export interface RateLimitCheckResult {
   allowed: boolean;
   retryAfterSeconds: number;
-  reason?: "IP_RATE_LIMIT" | "ACCOUNT_IP_LOCK";
+  reason?: "IP_RATE_LIMIT" | "ACCOUNT_IP_COOLDOWN";
 }
 
 /**
- * Bộ giới hạn tốc độ & khoá tạm có kiểm soát cho đăng nhập:
- * - Tách giới hạn theo IP (`25` lần / 15 phút) và theo cặp `(emailHash, ip)` (`5` lần sai / 15 phút).
- * - Khi bị chặn từ một IP tấn công, người dùng hợp lệ đăng nhập từ IP khác vẫn không bị khoá DoS,
- *   trừ khi nhiều IP tấn công cùng lúc vượt ngưỡng bảo vệ ở DB (`locked_until`).
+ * Bộ giới hạn tốc độ & khoá tăng dần theo cặp `(emailHash, ip)` (không khoá cứng toàn tài khoản):
+ * - Giới hạn tổng theo IP (`25` lần / 15 phút) chống password-spraying.
+ * - Với cùng cặp `(emailHash, ip)`: từ lần sai thứ 5 áp dụng cooldown tăng dần (`30s -> 120s -> 480s -> 900s`).
+ * - Vì tách theo IP, kẻ tấn công không thể dùng IP lạ để khoá DoS tài khoản của người dùng hợp lệ.
  */
 @Injectable()
 export class RateLimitService {
   constructor(@Inject(API_REDIS) private readonly redis: Redis) {}
 
+  static computePairCooldownSeconds(pairFailures: number): number {
+    if (pairFailures < PAIR_BACKOFF_THRESHOLD) return 0;
+    const exponent = pairFailures - PAIR_BACKOFF_THRESHOLD;
+    return Math.min(MAX_PAIR_COOLDOWN_SECONDS, 30 * Math.pow(4, exponent));
+  }
+
   async checkLoginAllowed(ip: string, emailHash: string): Promise<RateLimitCheckResult> {
     const ipKey = `rl:login:ip:${ip}`;
-    const pairKey = `rl:login:pair:${emailHash}:${ip}`;
+    const pairBlockKey = `rl:login:pair_block:${emailHash}:${ip}`;
 
-    const [ipCountRaw, pairCountRaw, ipTtl, pairTtl] = await Promise.all([
+    const [ipCountRaw, ipTtl, blockTtl] = await Promise.all([
       this.redis.get(ipKey),
-      this.redis.get(pairKey),
       this.redis.ttl(ipKey),
-      this.redis.ttl(pairKey),
+      this.redis.ttl(pairBlockKey),
     ]);
 
     const ipCount = Number(ipCountRaw ?? 0);
@@ -42,12 +48,11 @@ export class RateLimitService {
       };
     }
 
-    const pairCount = Number(pairCountRaw ?? 0);
-    if (pairCount >= MAX_ACCOUNT_IP_FAILURES) {
+    if (blockTtl > 0) {
       return {
         allowed: false,
-        retryAfterSeconds: Math.max(1, pairTtl),
-        reason: "ACCOUNT_IP_LOCK",
+        retryAfterSeconds: blockTtl,
+        reason: "ACCOUNT_IP_COOLDOWN",
       };
     }
 
@@ -63,16 +68,28 @@ export class RateLimitService {
     return count;
   }
 
-  async recordPairFailure(ip: string, emailHash: string): Promise<number> {
+  async recordPairFailure(
+    ip: string,
+    emailHash: string,
+  ): Promise<{ pairFailures: number; cooldownSeconds: number }> {
     const pairKey = `rl:login:pair:${emailHash}:${ip}`;
-    const count = await this.redis.incr(pairKey);
-    if (count === 1) {
+    const pairBlockKey = `rl:login:pair_block:${emailHash}:${ip}`;
+    const pairFailures = await this.redis.incr(pairKey);
+    if (pairFailures === 1) {
       await this.redis.expire(pairKey, WINDOW_SECONDS);
     }
-    return count;
+
+    const cooldownSeconds = RateLimitService.computePairCooldownSeconds(pairFailures);
+    if (cooldownSeconds > 0) {
+      await this.redis.set(pairBlockKey, "1", "EX", cooldownSeconds);
+    }
+    return { pairFailures, cooldownSeconds };
   }
 
   async resetPairFailures(ip: string, emailHash: string): Promise<void> {
-    await this.redis.del(`rl:login:pair:${emailHash}:${ip}`);
+    await this.redis.del(
+      `rl:login:pair:${emailHash}:${ip}`,
+      `rl:login:pair_block:${emailHash}:${ip}`,
+    );
   }
 }

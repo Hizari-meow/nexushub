@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { CsrfGuard, ROLES_KEY, RolesGuard } from "./auth.guards.js";
 import type { OidcAuthAdapter } from "./oidc-auth.adapter.js";
 import { PasswordService } from "./password.service.js";
+import { RateLimitService } from "./rate-limit.service.js";
 import { TokenService } from "./token.service.js";
 
 function mockHttpContext(req: Record<string, unknown>, metadataRoles?: string[]): ExecutionContext {
@@ -177,5 +178,14 @@ describe("CsrfGuard and RolesGuard", () => {
       redirectUri: "http://localhost:3005/cb",
     });
     expect(url).toContain("state=st");
+  });
+
+  it("computes progressive per-(email,ip) cooldown without hard account lock", () => {
+    expect(RateLimitService.computePairCooldownSeconds(4)).toBe(0);
+    expect(RateLimitService.computePairCooldownSeconds(5)).toBe(30);
+    expect(RateLimitService.computePairCooldownSeconds(6)).toBe(120);
+    expect(RateLimitService.computePairCooldownSeconds(7)).toBe(480);
+    expect(RateLimitService.computePairCooldownSeconds(8)).toBe(900);
+    expect(RateLimitService.computePairCooldownSeconds(20)).toBe(900);
   });
 });

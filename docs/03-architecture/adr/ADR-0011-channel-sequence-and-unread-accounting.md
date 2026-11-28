@@ -1,7 +1,7 @@
 # ADR-0011: Chuỗi `seq` Theo Kênh, Trần Kênh Nóng & Tính toán Đọc/Chưa đọc
 
-- **Trạng thái:** Accepted (Cập nhật v1.2 sau thực nghiệm `SPIKE-01`)
-- **Ngày:** 2026-11-27
+- **Trạng thái:** Accepted (Cập nhật v1.3 sau đo full-stack GĐ3a & tối ưu single-CTE GĐ3b Bước 0)
+- **Ngày:** 2026-11-28
 - **Người đề xuất:** `[VAI: Solution Architect]`
 - **Người duyệt:** `[VAI: Tech Lead / Scrum Master]`
 
@@ -12,11 +12,14 @@ Mỗi kênh Chat cần `seq` tăng dần (`1, 2, 3...`) và đếm tin chưa đ�
 
 ### 2.1 Cấp `seq` theo kênh & Trần thông lượng Kênh nóng
 - Giữ nguyên phương án **`channel_sequences` tách bảng + Atomic `UPDATE ... RETURNING`** trong transaction lưu tin nhắn (không sinh gap khi rollback, các kênh khác nhau không khoá chéo nhau).
-- **Trần thông lượng đo được (`SPIKE-01` Kịch bản E — không phải lỗi thiết kế):** Trên máy test (Intel i9-9880H, 16 GB RAM, PostgreSQL 16 Docker), khi **20 senders đồng thời gửi vào 1 kênh duy nhất**, kênh đạt thông lượng **~213,4 msg/s** với độ trễ ACK **`p50 = 14 ms`, `p95 = 383 ms`, `p99 = 608 ms`**. Đây là **trần thông lượng vật lý của một kênh đơn lẻ** trên phần cứng đó do tuần tự hoá trên 1 dòng đếm (cũng lớn hơn rất nhiều tốc độ đọc/gõ của con người trong một kênh chat).
-- **Kiểm soát vận hành:** Dựa vào **rate limit theo kênh** (và per-user trong `realtime-protocol.md` §5) để bảo vệ kênh đơn lẻ không bị spam bão hoà làm tăng độ trễ cho người dùng khác.
-- **Tối ưu thứ tự Transaction (Việc làm khi cần nếu sau này tải kênh nóng tăng):**
-  1. Kiểm tra quyền thành viên và kiểm tra idempotency (`message_idempotency_keys`) **trước** khi chạm tới `channel_sequences`.
-  2. Đặt lệnh `UPDATE channel_sequences SET last_seq = last_seq + 1 ... RETURNING last_seq` **muộn nhất có thể** trong transaction (hoặc gộp `UPDATE channel_sequences` + `INSERT messages` + `INSERT outbox_events` bằng CTE `WITH` trong một round-trip SQL duy nhất) để thu hẹp tối đa thời gian giữ row-lock.
+- **Trần thông lượng đo được:**
+  - `SPIKE-01` (nền thô chưa RLS/JWT HTTP): 20 senders đồng thời vào 1 kênh -> **~213,4 msg/s**, ACK `p50 = 14 ms`, `p95 = 383 ms`, `p99 = 608 ms`.
+  - **Full-stack thật trước tối ưu CTE** (`app_rls_user` + `FORCE RLS` + `SET LOCAL` + HTTP JWT + Outbox Relay + Gateway, 2.000 tin từ 20 senders): **`157,17 msg/s`**, ACK **`p50 = 82,57 ms`, `p95 = 328,74 ms`, `p99 = 498,46 ms`**, WS E2E **`p50 = 114,36 ms`, `p95 = 356,08 ms`, `p99 = 524,9 ms`**.
+  - **Full-stack thật sau tối ưu single-CTE (`WITH seq_update, idem_insert, msg_insert, outbox_insert` — GĐ3b Bước 0):** gộp 4 câu lệnh ghi thành 1 round-trip SQL đặt ở cuối transaction -> **`205,09 msg/s` (+30,5%)**, ACK **`p50 = 69,78 ms`, `p95 = 253,61 ms` (`< 300 ms`), `p99 = 374,29 ms`**, WS E2E **`p50 = 158,16 ms`, `p95 = 358,16 ms`, `p99 = 475,58 ms`**.
+- **Kiểm soát vận hành:** Rate limit trên Redis theo cặp `(workspaceId, channelId, userId)` (mặc định `10 tin / 5s`, cấu hình qua `CHAT_RATE_LIMIT_MAX` và `CHAT_RATE_LIMIT_WINDOW_SEC`) bảo vệ kênh đơn lẻ khỏi spam mà không khóa chéo kênh/người dùng khác.
+- **Tối ưu thứ tự Transaction đã áp dụng:**
+  1. Kiểm tra thành viên và idempotency (`message_idempotency_keys`) **trước** khi chạm tới `channel_sequences`.
+  2. Gộp `UPDATE channel_sequences` + `INSERT message_idempotency_keys` + `INSERT messages` + `INSERT outbox_events` thành **một CTE `WITH` duy nhất** ở cuối transaction để thu hẹp thời gian giữ row-lock.
 
 ### 2.2 Mô hình Joined Channels vs Browse Public Channels & Unread
 1. **Tách rõ 2 khái niệm:**

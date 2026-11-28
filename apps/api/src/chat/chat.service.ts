@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   NotFoundException,
@@ -62,9 +64,10 @@ export class ChatService {
 
   /**
    * Lưu-trước-phát-sau với độ phức tạp câu lệnh SQL hằng số O(1) theo cỡ kênh (NFR-03):
+   * 0. Rate limit theo cặp (channel, user) trên Redis trước khi chạm transaction DB
    * 1. Kiểm tra thành viên kênh (+ guest_resource_grants nếu GUEST)
    * 2. Kiểm tra idempotency theo client_message_id (DUPLICATE trả ack cũ, không ghi outbox/wakeup)
-   * 3. Tăng channel_sequences nguyên tử -> INSERT message_idempotency_keys -> INSERT messages -> INSERT outbox_events (payload mỏng)
+   * 3. Gộp CTE nguyên tử: UPDATE channel_sequences -> INSERT message_idempotency_keys -> INSERT messages -> INSERT outbox_events (payload mỏng) trong 1 round-trip SQL nhằm thu hẹp tối đa row-lock
    * 4. Sau COMMIT phát tín hiệu nhẹ outbox:wakeup qua Redis Pub/Sub (Mode 1, ADR-0006)
    */
   async sendMessage(input: {
@@ -75,6 +78,23 @@ export class ChatService {
     content: string;
     clientMessageId: string;
   }): Promise<SendMessageResult> {
+    const rateMax = Number(process.env.CHAT_RATE_LIMIT_MAX ?? 10);
+    const rateWindowSec = Number(process.env.CHAT_RATE_LIMIT_WINDOW_SEC ?? 5);
+    const rateKey = `ratelimit:chat:send:${input.workspaceId}:${input.channelId}:${input.senderId}`;
+    const currentCount = await this.redis.incr(rateKey);
+    if (currentCount === 1) {
+      await this.redis.expire(rateKey, rateWindowSec);
+    }
+    if (currentCount > rateMax) {
+      throw new HttpException(
+        {
+          code: ErrorCode.RATE_LIMITED,
+          message: `Bạn gửi tin nhắn quá nhanh (tối đa ${rateMax} tin/${rateWindowSec}s trong kênh này)`,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
     const newMessageId = crypto.randomUUID();
     const traceParent = getActiveTraceParent();
 
@@ -122,70 +142,62 @@ export class ChatService {
           };
         }
 
-        const seqRes = await client.query<{ last_seq: string }>(
-          `UPDATE channel_sequences
-           SET last_seq = last_seq + 1, last_message_at = now()
-           WHERE workspace_id = $1 AND channel_id = $2
-           RETURNING last_seq::text AS last_seq`,
-          [input.workspaceId, input.channelId],
+        // Gộp CTE nguyên tử: lock channel_sequences được giữ trong duy nhất 1 round-trip SQL cuối transaction
+        const writeRes = await client.query<{ last_seq: string; created_at: Date }>(
+          `WITH seq_update AS (
+             UPDATE channel_sequences
+             SET last_seq = last_seq + 1, last_message_at = now()
+             WHERE workspace_id = $1 AND channel_id = $2
+             RETURNING last_seq
+           ),
+           idem_insert AS (
+             INSERT INTO message_idempotency_keys (workspace_id, channel_id, sender_id, client_message_id, message_id, seq)
+             SELECT $1, $2, $3, $4, $5, seq_update.last_seq
+             FROM seq_update
+             RETURNING seq
+           ),
+           msg_insert AS (
+             INSERT INTO messages (id, workspace_id, channel_id, seq, client_message_id, sender_id, content)
+             SELECT $5, $1, $2, seq_update.last_seq, $4, $3, $6
+             FROM seq_update
+             RETURNING created_at
+           ),
+           outbox_insert AS (
+             INSERT INTO outbox_events (workspace_id, aggregate_type, aggregate_id, event_type, payload, trace_id)
+             SELECT $1, 'channel', $2, 'chat.message',
+                    jsonb_build_object('channelId', $2::text, 'messageId', $5::text, 'seq', seq_update.last_seq),
+                    $7
+             FROM seq_update
+             RETURNING id
+           )
+           SELECT su.last_seq::text AS last_seq, mi.created_at
+           FROM seq_update su
+           CROSS JOIN msg_insert mi
+           CROSS JOIN idem_insert ii
+           CROSS JOIN outbox_insert oi`,
+          [
+            input.workspaceId,
+            input.channelId,
+            input.senderId,
+            input.clientMessageId,
+            newMessageId,
+            input.content,
+            traceParent,
+          ],
         );
-        if (!seqRes.rows[0]) {
+        const written = writeRes.rows[0];
+        if (!written) {
           throw new NotFoundException({
             code: ErrorCode.NOT_FOUND,
             message: "Không tìm thấy kênh chat",
           });
         }
-        const seq = Number(seqRes.rows[0].last_seq);
-
-        await client.query(
-          `INSERT INTO message_idempotency_keys (workspace_id, channel_id, sender_id, client_message_id, message_id, seq)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [
-            input.workspaceId,
-            input.channelId,
-            input.senderId,
-            input.clientMessageId,
-            newMessageId,
-            seq,
-          ],
-        );
-
-        const msgRes = await client.query<{ created_at: Date }>(
-          `INSERT INTO messages (id, workspace_id, channel_id, seq, client_message_id, sender_id, content)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           RETURNING created_at`,
-          [
-            newMessageId,
-            input.workspaceId,
-            input.channelId,
-            seq,
-            input.clientMessageId,
-            input.senderId,
-            input.content,
-          ],
-        );
-
-        // Outbox payload chỉ chứa id & seq (không chứa nội dung tin nhắn — nguyên tắc least privilege GĐ2a)
-        await client.query(
-          `INSERT INTO outbox_events (workspace_id, aggregate_type, aggregate_id, event_type, payload, trace_id)
-           VALUES ($1, 'channel', $2, 'chat.message', $3::jsonb, $4)`,
-          [
-            input.workspaceId,
-            input.channelId,
-            JSON.stringify({
-              channelId: input.channelId,
-              messageId: newMessageId,
-              seq,
-            }),
-            traceParent,
-          ],
-        );
 
         return {
           status: "CREATED" as const,
           messageId: newMessageId,
-          seq,
-          createdAt: msgRes.rows[0]!.created_at.toISOString(),
+          seq: Number(written.last_seq),
+          createdAt: written.created_at.toISOString(),
         };
       });
 

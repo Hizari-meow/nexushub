@@ -168,6 +168,8 @@ describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))
   let generalChId: string;
 
   beforeAll(async () => {
+    process.env.CHAT_RATE_LIMIT_MAX = "200";
+    process.env.CHAT_RATE_LIMIT_WINDOW_SEC = "5";
     [pgEnv, redisEnv] = await Promise.all([startPostgresTestEnv(), startRedisTestContainer()]);
     const pgHost = pgEnv.container.getHost();
     const pgPort = pgEnv.container.getPort();
@@ -1156,5 +1158,82 @@ describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))
     conn2.ws.close();
     for (const s of activeSockets) s.destroy();
     await new Promise<void>((resolve) => proxy.close(() => resolve()));
+  });
+
+  it("enforces per-(channel, user) rate limit without blocking other channels or users", async () => {
+    const chA = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "rate-limit-a", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+    const chB = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "rate-limit-b", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    // Tham gia Bob vào chA để xác nhận giới hạn không khóa người khác
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chA.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    });
+
+    process.env.CHAT_RATE_LIMIT_MAX = "5";
+    process.env.CHAT_RATE_LIMIT_WINDOW_SEC = "5";
+    try {
+      for (let i = 1; i <= 5; i++) {
+        const res = await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chA.id}/messages`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+            body: JSON.stringify({ content: `rl-${i}`, clientMessageId: crypto.randomUUID() }),
+          },
+        );
+        expect(res.status).toBe(201);
+      }
+
+      const limited = await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chA.id}/messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({ content: "rl-6-blocked", clientMessageId: crypto.randomUUID() }),
+        },
+      );
+      expect(limited.status).toBe(429);
+      const limitedBody = (await limited.json()) as { code?: string };
+      expect(limitedBody.code).toBe("RATE_LIMITED");
+
+      // Owner vẫn gửi bình thường ở chB; Bob vẫn gửi bình thường ở chA
+      const otherCh = await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chB.id}/messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "other-channel-ok",
+            clientMessageId: crypto.randomUUID(),
+          }),
+        },
+      );
+      expect(otherCh.status).toBe(201);
+
+      const bobSend = await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chA.id}/messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${bobJwt}` },
+          body: JSON.stringify({ content: "other-user-ok", clientMessageId: crypto.randomUUID() }),
+        },
+      );
+      expect(bobSend.status).toBe(201);
+    } finally {
+      process.env.CHAT_RATE_LIMIT_MAX = "200";
+    }
   });
 });

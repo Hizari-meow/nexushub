@@ -1,0 +1,120 @@
+# Code Tour GĐ2b — Identity, Session Rotation, RBAC & WebSocket Ticket
+
+**Đối tượng đọc:** Tác giả / người vận hành hệ thống một thành viên (ôn tập cách luồng Auth hai bước, bảo vệ cookie, phân quyền DB và thu hồi phiên realtime hoạt động cùng nhau).  
+**Phạm vi:** `packages/db` (`0006`–`0007`), `packages/shared`, `apps/api` (`auth/`, `workspace/`, `database/`), `apps/gateway`, `apps/web`, `tests/integration/auth-workspace.test.ts`, `tests/e2e/auth-workspace.spec.ts`.
+
+---
+
+## 1. Sơ đồ Luồng Đăng nhập, Xoay vòng Token & Kết nối WebSocket (Auth + Token Rotation Flow)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor U as Browser (apps/web)
+  participant PX as Next.js Proxy (/api/v1/[...path])
+  participant API as NestJS API (apps/api)
+  participant AUTH as PostgreSQL (auth_lookup_user)
+  participant APP as PostgreSQL (app_rls_user + FORCE RLS)
+  participant RED as Redis 7
+  participant GW as WS Gateway (apps/gateway)
+
+  U->>PX: POST /api/v1/auth/login (email, password)
+  PX->>API: Forward request + IP
+  API->>RED: Check IP limit (25/15m) & pair (emailHash,ip) limit (5/15m)
+  API->>AUTH: SELECT user (hoặc dùng DUMMY_ARGON2_HASH nếu không tồn tại)
+  API->>API: Argon2id verify (timing đồng nhất, anti-enumeration 401)
+  API->>AUTH: INSERT refresh_sessions (SHA-256 token_hash, token_family_id)
+  API-->>U: 200 preauth JWT (15m, no PII) + Cookie nexushub_refresh (HttpOnly) + nexushub_csrf
+
+  U->>PX: POST /api/v1/auth/select-workspace { workspaceId } (Bearer preauth JWT)
+  PX->>API: Forward Authorization
+  API->>AUTH: Verify ACTIVE membership + insert new refresh_session
+  API-->>U: 200 workspace JWT (sub, sid, scope="workspace", workspaceId, role) + rotated cookies
+
+  Note over U,API: Xoay vòng Refresh & Phát hiện Reuse (CSRF Guard bắt buộc)
+  U->>API: POST /api/v1/auth/refresh (Cookie nexushub_refresh + Header X-CSRF-Token + Origin)
+  API->>AUTH: UPDATE refresh_sessions SET revoked_at=now() WHERE token_hash=$1 AND revoked_at IS NULL
+  alt Token đã bị dùng lại (revoked_at IS NOT NULL)
+    API->>AUTH: REVOKE cả token_family_id + ghi audit_logs (AUTH_TOKEN_REUSE_DETECTED)
+    API->>RED: SET revoked:session:{id} TTL 15m
+    API-->>U: 401 UNAUTHORIZED (clear cookies)
+  else Token hợp lệ
+    API->>AUTH: INSERT refresh_sessions kế tiếp (cùng token_family_id)
+    API-->>U: 200 Access Token mới + Cookie xoay vòng mới
+  end
+
+  Note over U,GW: Kết nối WebSocket an toàn (CSWSH + One-time Ticket + Live Revoke)
+  U->>API: POST /api/v1/ws-ticket (Bearer workspace JWT)
+  API->>RED: SET ws:ticket:{32B} EX 30
+  API-->>U: { ticket }
+  U->>GW: WS Upgrade /ws/chat?ticket=... (Origin header)
+  GW->>GW: Check ALLOWED_WS_ORIGINS (sai -> 403) + gắn earlyQueue handler
+  GW->>RED: GETDEL ws:ticket:{ticket} + check revoked:session / revoked:user
+  GW-->>U: ws.ready (sau đó xả earlyQueue)
+
+  Note over API,GW: Thu hồi thành viên realtime <= 2s
+  API->>APP: withTenant(wsId): UPDATE membership DISABLED + revoke sessions
+  API->>RED: SET revoked:user:{wsId}:{userId} + PUBLISH ws:{wsId}:ctrl ctrl:revoke
+  RED-->>GW: Deliver ctrl:revoke
+  GW-->>U: Close WS 4001 USER_REVOKED
+```
+
+---
+
+## 2. 7 Tệp & Hàm Quan Trọng Nhất Trong GĐ2b
+
+1. **[`0007_identity_and_workspace.sql`](../../packages/db/migrations/0007_identity_and_workspace.sql) & [`0006_auth_role_bootstrap.sql`](../../packages/db/migrations/0006_auth_role_bootstrap.sql)**
+   - *Làm gì:* Tạo role `auth_lookup_user` (`NOSUPERUSER NOBYPASSRLS`) ở `0006` (owner bootstrap), rồi chạy `0007` bằng `nexushub_schema_owner` tạo 7 bảng Identity/Workspace/Audit với `FORCE RLS` trên toàn bộ bảng có `workspace_id`, `audit_logs` chỉ cho phép `SELECT + INSERT` ở `app_rls_user`, và cấp quyền theo cột cho `auth_lookup_user` (`UPDATE (failed_login_attempts, locked_until, status)` trên `users`, cấm sờ `password_hash` hay bảng `messages`/`channels`).
+   - *Tại sao:* Tách pha "trước khi biết tenant" (login, chọn workspace, refresh) ra khỏi role nghiệp vụ `app_rls_user` mà vẫn giữ được đặc tính `app_rls_user` không thể đọc chéo tenant ngay cả khi code tầng ứng dụng có bug.
+
+2. **[`PasswordService`](../../apps/api/src/auth/password.service.ts) (`verifyPassword`, `constantTimeEqual`)**
+   - *Làm gì:* Băm mật khẩu bằng **Argon2id** (`memoryCost: 19_456`, `timeCost: 2`, `parallelism: 1`) hỗ trợ passphrase tới 128 ký tự (khắc phục giới hạn cắt 72 byte của bcrypt), luôn verify qua `DUMMY_ARGON2_HASH` khi không tìm thấy email, và so sánh `X-CSRF-Token` bằng `crypto.timingSafeEqual` trên digest SHA-256 cố định độ dài.
+   - *Tại sao:* Tránh side-channel dò sự tồn tại tài khoản qua thời gian phản hồi giữa email có thật và email giả.
+
+3. **[`AuthService.login`](../../apps/api/src/auth/auth.service.ts#L123) & [`RateLimitService`](../../apps/api/src/auth/rate-limit.service.ts)**
+   - *Làm gì:* Áp 2 lớp giới hạn qua Redis trước/sau khi kiểm tra mật khẩu: trần tổng theo IP (`25`/15m) và trần theo cặp `(emailHash, ip)` (`5`/15m trả `429`), trong khi DB chỉ đặt `locked_until` 15 phút khi `failed_login_attempts >= 10`.
+   - *Tại sao:* Nếu đặt DB lock toàn cục ngay ở lần thứ 5, kẻ tấn công chỉ cần đứng từ 1 IP thử sai 5 lần là khoá DoS được tài khoản của nạn nhân ở mọi thiết bị khác.
+
+4. **[`AuthService.refresh`](../../apps/api/src/auth/auth.service.ts) & [`CsrfGuard`](../../apps/api/src/auth/auth.guards.ts#L150)**
+   - *Làm gì:* Bắt buộc kiểm tra `Origin`/`Referer` nằm trong `ALLOWED_WS_ORIGINS` kèm double-submit cookie `nexushub_csrf === X-CSRF-Token`. Trong DB, thực hiện `UPDATE refresh_sessions SET revoked_at = now() ... WHERE token_hash = $1 AND revoked_at IS NULL RETURNING ...`: nếu row đã bị thu hồi trước đó, thu hồi toàn bộ `token_family_id`, ghi cờ Redis `revoked:session:*` và lưu `AUTH_TOKEN_REUSE_DETECTED` vào `audit_logs`.
+   - *Tại sao:* Atomic `UPDATE ... WHERE revoked_at IS NULL` chống race condition khi 2 request gửi đồng thời cùng 1 refresh token và phát hiện ngay trường hợp token bị đánh cắp sau khi user đã xoay vòng.
+
+5. **[`AuthGuard`](../../apps/api/src/auth/auth.guards.ts#L31) & [`RolesGuard`](../../apps/api/src/auth/auth.guards.ts#L125)**
+   - *Làm gì:* Mọi route nghiệp vụ (trừ route gắn `@AllowPreauth()`) chặn cứng JWT `scope === "preauth"` (`403 TENANT_CONTEXT_MISSING`), kiểm tra tham số `:wsId === claims.workspaceId`, kiểm tra Redis `revoked:session` / `revoked:user`, rồi dùng `dbService.withTenant(wsId, ...)` truy vấn **live** trạng thái & `role` trong `workspace_memberships`.
+   - *Tại sao:* Không tin mù quáng `role` cũ nằm trong JWT tối đa 15 phút; hạ quyền hoặc thu hồi member có hiệu lực tức thì.
+
+6. **[`WorkspaceService`](../../apps/api/src/workspace/workspace.service.ts) (`acceptInvite`, `revokeMember`, `getChannelForUser`, `backlinksPlaceholder`)**
+   - *Làm gì:* Lưu `workspace_invites.token_hash` dạng SHA-256 (không lưu raw token), nhận lời mời nguyên tử bằng `accepted_at IS NULL AND expires_at > now()`, nạp `guest_resource_grants` cho `GUEST`, trả `404 NOT_FOUND` nhất quán khi tài nguyên không thuộc grant của `GUEST` hoặc kênh `PRIVATE` chưa tham gia, và khi `revokeMember` thì phát `ctrl:revoke` lên Redis Pub/Sub `ws:{wsId}:ctrl`.
+   - *Tại sao:* Tránh rò rỉ thông tin tồn tại của kênh/tài liệu qua mã `403` vs `404` và ngăn tấn công dùng lại link mời đồng thời.
+
+7. **[`createGatewayServer`](../../apps/gateway/src/gateway-server.ts)**
+   - *Làm gì:* Kiểm tra `Origin` tại bước `server.on("upgrade")` (chặn `403` CSWSH), yêu cầu `ticket` trên URL, gắn listener đệm `earlyQueue` **trước** `await redis.getdel(...)` để không rơi message đầu tiên từ client, xử lý gia hạn `auth.refresh`, đóng socket quá `tokenExp + 60s`, và lắng nghe `ctrl:revoke` để đóng socket sống (`4001 USER_REVOKED`) dưới 2 giây.
+   - *Tại sao:* WebSocket của trình duyệt không gửi header `Authorization` tuỳ biến và không chịu CORS thông thường, nên phải dùng kết hợp `Origin` + One-time Ticket tiêu thụ đúng 1 lần qua Redis `GETDEL`.
+
+---
+
+## 3. 8 Câu Hỏi Tự Kiểm Tra Kiến Thức GĐ2b
+
+1. **Vì sao GĐ2b chọn `Argon2id` thay cho `bcrypt`, và vì sao phải chạy verify giả (`DUMMY_ARGON2_HASH`) khi email không tồn tại?**
+   - *Gợi ý trả lời:* `bcrypt` âm thầm cắt mật khẩu ở byte thứ 72 (vi phạm chính sách cho phép passphrase dài tới `128` ký tự theo SRS/NIST SP 800-63B), đồng thời `Argon2id` chống brute-force bằng GPU nhờ tiêu tốn RAM (`19_456 KiB`). Verify giả giữ thời gian xử lý tương đương khi email không có trong DB, ngăn attacker suy đoán danh sách email đã đăng ký qua đo độ trễ.
+
+2. **Tại sao bảng `refresh_sessions` có thể tồn tại dòng `workspace_id IS NULL`, còn bảng nghiệp vụ `messages`/`channels` thì không?**
+   - *Gợi ý trả lời:* Ở bước `register`/`login`, user mới xác thực danh tính và chưa chọn Workspace (`preauth`), nên phiên refresh ban đầu có `workspace_id = NULL`. Vì `app_rls_user` dùng `USING (workspace_id = NULLIF(current_setting('app.workspace_id', true), '')::uuid)` luôn đánh giá `NULL = ...` là false, luồng `preauth` & `refresh` được cô lập sang role `auth_lookup_user` với quyền hẹp nhất có thể.
+
+3. **Nếu attacker nắm được Refresh Token cũ (đã được user dùng để xoay vòng 1 lần trước đó) và gửi tới `POST /api/v1/auth/refresh`, hệ thống xử lý thế nào?**
+   - *Gợi ý trả lời:* Câu lệnh `UPDATE refresh_sessions SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL` trả 0 dòng; server đối chiếu thấy dòng có `token_hash` đó đã tồn tại và có `revoked_at IS NOT NULL`, lập tức thu hồi **toàn bộ** `refresh_sessions` cùng `token_family_id`, đưa các `sessionId` liên quan vào `revoked:session:*` trên Redis (15m), ghi sự kiện `AUTH_TOKEN_REUSE_DETECTED` vào `audit_logs`, xoá cookie và trả `401`.
+
+4. **Làm sao `POST /api/v1/auth/refresh` vừa dùng `HttpOnly` cookie mà vẫn chống được CSRF?**
+   - *Gợi ý trả lời:* Kết hợp 3 lớp: (1) `SameSite=Lax` trên cookie, (2) `CsrfGuard` kiểm tra `Origin` (hoặc `Referer`) thuộc `ALLOWED_WS_ORIGINS`, và (3) mô hình **double-submit**: cookie `nexushub_csrf` (`httpOnly: false` để FE cùng origin đọc được) phải khớp `timingSafeEqual` với header `X-CSRF-Token` do JS đính kèm — site khác origin không đọc được cookie cũng không gửi được custom header qua CORS mặc định.
+
+5. **Tại sao luồng khoá tài khoản tách ngưỡng cặp `(email, ip) >= 5` (429 trên Redis) và ngưỡng DB `failed_login_attempts >= 10`?**
+   - *Gợi ý trả lời:* Chống tấn công DoS ngược: nếu khoá toàn tài khoản sau 5 lần sai ở DB, bất kỳ ai biết email của người khác đều có thể khoá họ từ một IP lạ. Nhờ chặn theo cặp `(emailHash, ip)` ở mốc 5 trên Redis, attacker từ IP1 bị `429` trong khi chủ tài khoản ở IP sạch khác vẫn đăng nhập bình thường (chỉ tới mốc 10 lần sai tổng trên nhiều IP mới khoá mềm DB 15 phút).
+
+6. **Vì sao trong `apps/gateway/src/gateway-server.ts`, trình lắng nghe `ws.on("message")` phải gắn trước lệnh `await redis.getdel(...)` và vì sao ticket phải dùng `GETDEL`?**
+   - *Gợi ý trả lời:* Theo phát hiện ở `SPIKE-02`, sau khi handshake WS hoàn tất, trình duyệt có thể gửi frame đầu tiên ngay lập tức trong khi Gateway đang `await` Redis kiểm tra ticket; nếu gắn `ws.on("message")` sau `await`, frame đó bị rơi mất, nên phải đẩy vào `earlyQueue` rồi xả sau khi phát `ws.ready`. `GETDEL` đảm bảo 2 kết nối đua cùng lúc với 1 ticket thì tối đa chỉ 1 kết nối lấy được payload; kết nối còn lại bị đóng `4001 INVALID_OR_USED_TICKET`.
+
+7. **Khi Owner bấm thu hồi quyền một thành viên đang mở WebSocket, cơ chế nào ép kết nối đó ngắt trong vòng `<= 2 giây`?**
+   - *Gợi ý trả lời:* `WorkspaceService.revokeMember` chạy transaction cập nhật `workspace_memberships.status = 'DISABLED'` + thu hồi toàn bộ `refresh_sessions` của user trong workspace đó, đồng thời đặt `revoked:user:{wsId}:{userId}` lên Redis (TTL 15m) và `PUBLISH` bản tin `ctrl:revoke` vào kênh `ws:{wsId}:ctrl`. Mọi Gateway đang subscribe kênh này sẽ đóng mọi socket khớp `(workspaceId, userId)` với mã `4001 USER_REVOKED` gần như tức thời.
+
+8. **Tại sao với `GUEST`, các API không cấp quyền (như chi tiết kênh `PRIVATE` hay `backlinksPlaceholder` cho `pageId` lạ) trả `404` nhưng `/members` lại trả `403`?**
+   - *Gợi ý trả lời:* Với tài nguyên cụ thể xác định bằng ID (`/channels/:channelId`, `/wiki/pages/:pageId/backlinks`), trả `404 NOT_FOUND` tránh xác nhận sự tồn tại của ID tài nguyên mật cho kẻ dò quét (`resource existence disclosure`). Riêng endpoint tập hợp đặc quyền quản trị như `GET /members` hay `POST /channels` gắn sẵn `@Roles(...)` không phân biệt ID tài nguyên, trả `403 FORBIDDEN` rõ ràng theo RBAC.

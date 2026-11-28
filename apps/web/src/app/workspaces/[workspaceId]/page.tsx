@@ -3,7 +3,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { ChannelReorderBuffer, type ChatMessageItem, type WorkspaceRole } from "@nexushub/shared";
+import {
+  ChannelReorderBuffer,
+  createWsHeartbeatWatchdog,
+  WS_HEARTBEAT_INTERVAL_MS,
+  type ChatMessageItem,
+  type WorkspaceRole,
+} from "@nexushub/shared";
 import { apiRequest, clearAccessToken, ensureAccessToken } from "../../../lib/api-client";
 
 interface WorkspaceDetail {
@@ -190,6 +196,7 @@ export default function WorkspaceDetailPage() {
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let currentWs: WebSocket | null = null;
+    let currentWatchdog: ReturnType<typeof createWsHeartbeatWatchdog> | null = null;
     const timersMap = ackTimersRef.current;
 
     async function connect() {
@@ -213,7 +220,42 @@ export default function WorkspaceDetailPage() {
         currentWs = ws;
         wsRef.current = ws;
 
+        const watchdog = createWsHeartbeatWatchdog({
+          heartbeatIntervalMs: WS_HEARTBEAT_INTERVAL_MS,
+          maxMissedCycles: 2,
+          sendPing: () => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  v: 1,
+                  type: "ws.ping",
+                  id: crypto.randomUUID(),
+                  ts: new Date().toISOString(),
+                  payload: {},
+                }),
+              );
+            }
+          },
+          onTimeout: () => {
+            if (wsRef.current === ws) wsRef.current = null;
+            ws.onclose = null;
+            try {
+              ws.close(4000, "HEARTBEAT_TIMEOUT");
+            } catch {
+              // ignore
+            }
+            setWsStatus("disconnected");
+            if (!cancelled && navigator.onLine) {
+              reconnectTimer = setTimeout(() => void connect(), 400);
+            }
+          },
+        });
+        currentWatchdog?.stop();
+        currentWatchdog = watchdog;
+        watchdog.start();
+
         ws.onmessage = (event) => {
+          watchdog.recordActivity();
           try {
             const env = JSON.parse(String(event.data)) as {
               type: string;
@@ -288,6 +330,7 @@ export default function WorkspaceDetailPage() {
         };
 
         ws.onclose = () => {
+          watchdog.stop();
           if (wsRef.current === ws) wsRef.current = null;
           setWsStatus("disconnected");
           if (!cancelled && navigator.onLine) {
@@ -332,6 +375,7 @@ export default function WorkspaceDetailPage() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       for (const timer of timersMap.values()) clearTimeout(timer);
       timersMap.clear();
+      currentWatchdog?.stop();
       currentWs?.close();
     };
   }, [catchUpAfterSeq, syncMessagesFromBuffer, workspace]);

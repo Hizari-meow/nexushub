@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { INestApplication } from "@nestjs/common";
 import { Redis } from "ioredis";
@@ -7,7 +8,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ChatService, createApiApp } from "@nexushub/api";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
-import { ChannelReorderBuffer, type ChatMessageItem } from "@nexushub/shared";
+import {
+  ChannelReorderBuffer,
+  createWsHeartbeatWatchdog,
+  type ChatMessageItem,
+} from "@nexushub/shared";
 import { startOutboxRelayLoop } from "@nexushub/worker";
 import {
   startPostgresTestEnv,
@@ -991,5 +996,165 @@ describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))
     await gwDurable.close();
     await gwReconnect.close();
     await Promise.allSettled([dSub.quit(), dRedis.quit(), rSub.quit(), rRedis.quit()]);
+  });
+
+  it("detects silent TCP blackhole via 2-cycle heartbeat watchdog without FIN/RST, closes, reconnects, and catches up via afterSeq", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "tcp-drop-ch", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    const gwPort = Number(new URL(gwUrl).port);
+    let blackhole = false;
+    const activeSockets = new Set<net.Socket>();
+    const proxy = net.createServer((clientSock) => {
+      const upstreamSock = net.connect(gwPort, "127.0.0.1");
+      activeSockets.add(clientSock);
+      activeSockets.add(upstreamSock);
+      clientSock.on("data", (chunk) => {
+        if (!blackhole && upstreamSock.writable) upstreamSock.write(chunk);
+      });
+      upstreamSock.on("data", (chunk) => {
+        if (!blackhole && clientSock.writable) clientSock.write(chunk);
+      });
+      clientSock.on("close", () => upstreamSock.destroy());
+      upstreamSock.on("close", () => clientSock.destroy());
+      clientSock.on("error", () => upstreamSock.destroy());
+      upstreamSock.on("error", () => clientSock.destroy());
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const proxyUrl = `ws://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+
+    const buf = new ChannelReorderBuffer();
+    let watchdogTriggered = false;
+    const tk1 = (await (
+      await fetch(`${apiBaseUrl}/api/v1/ws-ticket`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      })
+    ).json()) as { ticket: string };
+
+    const ws1 = new WsClient(`${proxyUrl}/ws/chat?ticket=${encodeURIComponent(tk1.ticket)}`, {
+      headers: { Origin: allowedOrigin },
+    });
+
+    const watchdog = createWsHeartbeatWatchdog({
+      heartbeatIntervalMs: 180,
+      maxMissedCycles: 2,
+      sendPing: () => {
+        if (ws1.readyState === ws1.OPEN) {
+          ws1.send(
+            JSON.stringify({
+              v: 1,
+              type: "ws.ping",
+              id: crypto.randomUUID(),
+              ts: new Date().toISOString(),
+              payload: {},
+            }),
+          );
+        }
+      },
+      onTimeout: () => {
+        watchdogTriggered = true;
+        ws1.terminate();
+      },
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      ws1.on("error", reject);
+      ws1.on("message", (raw) => {
+        watchdog.recordActivity();
+        const env = JSON.parse(raw.toString()) as {
+          type: string;
+          payload: Record<string, unknown>;
+        };
+        if (env.type === "ws.ready") {
+          ws1.send(
+            JSON.stringify({
+              v: 1,
+              type: "channel.subscribe",
+              id: crypto.randomUUID(),
+              ts: new Date().toISOString(),
+              payload: { channelId: ch.id },
+            }),
+          );
+          return;
+        }
+        if (env.type === "channel.subscribed") {
+          watchdog.start();
+          resolve();
+          return;
+        }
+        if (env.type === "chat.message") {
+          buf.push(env.payload as unknown as ChatMessageItem);
+        }
+      });
+    });
+
+    // Tin #1 qua bình thường
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ content: "before-blackhole-1", clientMessageId: crypto.randomUUID() }),
+    });
+    const wait1 = Date.now() + 4000;
+    while (Date.now() < wait1 && buf.getHighestContiguousSeq() < 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(buf.getHighestContiguousSeq()).toBe(1);
+
+    // ĐÓNG BĂNG luồng TCP trong proxy (KHÔNG gửi FIN/RST) -> rớt mạng thật
+    blackhole = true;
+
+    // Hai tin được gửi trong lúc client bị blackhole
+    for (const txt of ["during-blackhole-2", "during-blackhole-3"]) {
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ content: txt, clientMessageId: crypto.randomUUID() }),
+      });
+    }
+
+    // Chờ watchdog tự phát hiện quá 2 chu kỳ heartbeat (~360ms) và kích hoạt onTimeout
+    const wDeadline = Date.now() + 2000;
+    while (Date.now() < wDeadline && !watchdogTriggered) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    watchdog.stop();
+    expect(watchdogTriggered).toBe(true);
+    expect(ws1.readyState).not.toBe(ws1.OPEN);
+
+    // Khôi phục mạng -> client kết nối lại và bù tin từ lastSeq = 1
+    blackhole = false;
+    const conn2 = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl: proxyUrl,
+      allowedOrigin,
+      jwt: ownerJwt,
+      channelId: ch.id,
+    });
+    const gapAfter = buf.observeServerLastSeq(conn2.subscribedSeq);
+    if (gapAfter !== null) {
+      const catchUp = (await (
+        await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages?afterSeq=${gapAfter}`,
+          { headers: { Authorization: `Bearer ${ownerJwt}` } },
+        )
+      ).json()) as { items: ChatMessageItem[] };
+      for (const item of catchUp.items) buf.push(item);
+    }
+
+    expect(buf.getMessages().map((m) => m.content)).toEqual([
+      "before-blackhole-1",
+      "during-blackhole-2",
+      "during-blackhole-3",
+    ]);
+
+    conn2.ws.close();
+    for (const s of activeSockets) s.destroy();
+    await new Promise<void>((resolve) => proxy.close(() => resolve()));
   });
 });

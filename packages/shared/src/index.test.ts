@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
   ChannelReorderBuffer,
+  createWsHeartbeatWatchdog,
   CreateChannelSchema,
   CreateInviteSchema,
   LARGE_CHANNEL_THRESHOLD,
@@ -97,5 +98,34 @@ describe("@nexushub/shared constants and schemas", () => {
 
     // Heartbeat báo serverLastSeq=5 -> yêu cầu bù afterSeq=3
     expect(buf.observeServerLastSeq(5)).toBe(3);
+  });
+
+  it("triggers timeout after 2 missed heartbeat cycles and resets on activity", async () => {
+    let pings = 0;
+    let timeouts = 0;
+    const watchdog = createWsHeartbeatWatchdog({
+      heartbeatIntervalMs: 35,
+      maxMissedCycles: 2,
+      sendPing: () => {
+        pings++;
+      },
+      onTimeout: () => {
+        timeouts++;
+      },
+    });
+    watchdog.start();
+    await new Promise((r) => setTimeout(r, 45));
+    expect(pings).toBe(1);
+    expect(timeouts).toBe(0);
+
+    // Có hoạt động từ server -> reset bộ đếm mất nhịp
+    watchdog.recordActivity();
+    await new Promise((r) => setTimeout(r, 45));
+    expect(timeouts).toBe(0);
+
+    // Im lặng hoàn toàn 2 chu kỳ -> kích hoạt onTimeout
+    await new Promise((r) => setTimeout(r, 85));
+    expect(timeouts).toBe(1);
+    watchdog.stop();
   });
 });

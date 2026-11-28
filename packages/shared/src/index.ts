@@ -116,6 +116,7 @@ export const OUTBOX_WAKEUP_CHANNEL = "outbox:wakeup";
 export const OUTBOX_BACKUP_POLL_MS = 75;
 
 export * from "./chat-buffer.js";
+export * from "./ws-watchdog.js";
 
 export const UuidSchema = z.string().uuid();
 

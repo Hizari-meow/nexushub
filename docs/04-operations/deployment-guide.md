@@ -35,3 +35,14 @@ Sau bước bootstrap ban đầu, tài khoản `nexushub_owner` (superuser) ch�
 ```bash
 NODE_ENV=production DATABASE_MIGRATE_URL="postgres://nexushub_schema_owner:<SECRET>@<HOST>:5432/nexushub" pnpm db:migrate
 ```
+
+---
+
+## 3. Cấu hình Cookie Phiên & Bảo vệ `__Host-`
+
+Thiết lập thực tế tại [`apps/api/src/auth/cookie.utils.ts`](../../apps/api/src/auth/cookie.utils.ts) và [`apps/web/src/lib/api-client.ts`](../../apps/web/src/lib/api-client.ts):
+
+| Môi trường | `COOKIE_SECURE` | Cookie Refresh | Cookie CSRF | Thuộc tính áp dụng |
+|---|---|---|---|---|
+| **Production / Staging HTTPS** (`NODE_ENV=production` hoặc `COOKIE_SECURE=true`) | `true` | `__Host-nexushub_refresh` | `__Host-nexushub_csrf` | `Secure=true`, `SameSite=Lax`, `Path=/`, không đặt `Domain` (tuân thủ RFC 6265bis cho tiền tố `__Host-`); Refresh bật `HttpOnly=true`, CSRF `HttpOnly=false` để double-submit header `X-CSRF-Token`. |
+| **Local Dev / CI E2E HTTP** (`http://127.0.0.1` / `localhost`, `COOKIE_SECURE=false`) | `false` | `nexushub_refresh` | `nexushub_csrf` | Trình duyệt từ chối cookie tiền tố `__Host-` trên kết nối HTTP thuần, nên tắt tiền tố ở local; `HttpOnly=true` cho Refresh (`Path=/api/v1/auth`), `SameSite=Lax`. |

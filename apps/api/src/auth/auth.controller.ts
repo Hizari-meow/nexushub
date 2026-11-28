@@ -13,47 +13,8 @@ import {
 import type { Response } from "express";
 import { ErrorCode, LoginSchema, RegisterSchema, SelectWorkspaceSchema } from "@nexushub/shared";
 import { AllowPreauth, AuthGuard, CsrfGuard, type AuthenticatedRequest } from "./auth.guards.js";
-import { AuthService, type SessionCookiesOutput } from "./auth.service.js";
-
-function isCookieSecure(): boolean {
-  if (process.env.COOKIE_SECURE === "true") return true;
-  if (process.env.COOKIE_SECURE === "false") return false;
-  return (process.env.NODE_ENV ?? "development") === "production";
-}
-
-function setAuthCookies(res: Response, cookies: SessionCookiesOutput): void {
-  const secure = isCookieSecure();
-  res.cookie("nexushub_refresh", cookies.refreshToken, {
-    httpOnly: true,
-    secure,
-    sameSite: "lax",
-    path: "/api/v1/auth",
-    maxAge: cookies.maxAgeSeconds * 1000,
-  });
-  res.cookie("nexushub_csrf", cookies.csrfToken, {
-    httpOnly: false,
-    secure,
-    sameSite: "lax",
-    path: "/",
-    maxAge: cookies.maxAgeSeconds * 1000,
-  });
-}
-
-function clearAuthCookies(res: Response): void {
-  const secure = isCookieSecure();
-  res.clearCookie("nexushub_refresh", {
-    httpOnly: true,
-    secure,
-    sameSite: "lax",
-    path: "/api/v1/auth",
-  });
-  res.clearCookie("nexushub_csrf", {
-    httpOnly: false,
-    secure,
-    sameSite: "lax",
-    path: "/",
-  });
-}
+import { AuthService } from "./auth.service.js";
+import { clearAuthCookies, readRefreshCookie, setAuthCookies } from "./cookie.utils.js";
 
 function extractClientIp(req: AuthenticatedRequest): string {
   return req.ip ?? req.socket?.remoteAddress ?? "127.0.0.1";
@@ -160,7 +121,7 @@ export class AuthController {
   async refresh(@Req() req: AuthenticatedRequest, @Res({ passthrough: true }) res: Response) {
     try {
       const result = await this.authService.refreshSession(
-        req.cookies?.nexushub_refresh,
+        readRefreshCookie(req.cookies),
         extractClientIp(req),
       );
       setAuthCookies(res, result.cookies);
@@ -181,7 +142,7 @@ export class AuthController {
   @HttpCode(200)
   @UseGuards(CsrfGuard)
   async logout(@Req() req: AuthenticatedRequest, @Res({ passthrough: true }) res: Response) {
-    await this.authService.logout(req.cookies?.nexushub_refresh);
+    await this.authService.logout(readRefreshCookie(req.cookies));
     clearAuthCookies(res);
     return { status: "logged_out" };
   }

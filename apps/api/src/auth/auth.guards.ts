@@ -13,6 +13,7 @@ import type { Redis } from "ioredis";
 import { ErrorCode, type WorkspaceRole } from "@nexushub/shared";
 import { DatabaseService } from "../database/database.service.js";
 import { API_REDIS } from "../health/health.constants.js";
+import { readCsrfCookie } from "./cookie.utils.js";
 import { PasswordService } from "./password.service.js";
 import { TokenService, type AccessTokenClaims } from "./token.service.js";
 
@@ -186,7 +187,7 @@ export class CsrfGuard implements CanActivate {
       }
     }
 
-    const csrfCookie = req.cookies?.nexushub_csrf;
+    const csrfCookie = readCsrfCookie(req.cookies);
     const csrfHeaderRaw = req.headers["x-csrf-token"];
     const csrfHeader = Array.isArray(csrfHeaderRaw) ? csrfHeaderRaw[0] : csrfHeaderRaw;
 

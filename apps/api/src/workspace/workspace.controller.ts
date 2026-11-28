@@ -28,16 +28,11 @@ import {
   RolesGuard,
   type AuthenticatedRequest,
 } from "../auth/auth.guards.js";
+import { setAuthCookies } from "../auth/cookie.utils.js";
 import { WorkspaceService } from "./workspace.service.js";
 
 function extractClientIp(req: AuthenticatedRequest): string {
   return req.ip ?? req.socket?.remoteAddress ?? "127.0.0.1";
-}
-
-function isCookieSecure(): boolean {
-  if (process.env.COOKIE_SECURE === "true") return true;
-  if (process.env.COOKIE_SECURE === "false") return false;
-  return (process.env.NODE_ENV ?? "development") === "production";
 }
 
 @Controller("api/v1")
@@ -66,21 +61,7 @@ export class WorkspaceController {
       ipAddress: extractClientIp(req),
     });
 
-    const secure = isCookieSecure();
-    res.cookie("nexushub_refresh", result.cookies.refreshToken, {
-      httpOnly: true,
-      secure,
-      sameSite: "lax",
-      path: "/api/v1/auth",
-      maxAge: result.cookies.maxAgeSeconds * 1000,
-    });
-    res.cookie("nexushub_csrf", result.cookies.csrfToken, {
-      httpOnly: false,
-      secure,
-      sameSite: "lax",
-      path: "/",
-      maxAge: result.cookies.maxAgeSeconds * 1000,
-    });
+    setAuthCookies(res, result.cookies);
 
     return {
       workspace: result.workspace,

@@ -1,9 +1,11 @@
 import "reflect-metadata";
 import type { ExecutionContext } from "@nestjs/common";
 import { Reflector } from "@nestjs/core";
+import type { Response } from "express";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { CsrfGuard, ROLES_KEY, RolesGuard } from "./auth.guards.js";
+import { getCookieNames, isCookieSecure, setAuthCookies } from "./cookie.utils.js";
 import type { OidcAuthAdapter } from "./oidc-auth.adapter.js";
 import { PasswordService } from "./password.service.js";
 import { RateLimitService } from "./rate-limit.service.js";
@@ -265,5 +267,65 @@ describe("CsrfGuard and RolesGuard", () => {
     expect(RateLimitService.computePairCooldownSeconds(7)).toBe(480);
     expect(RateLimitService.computePairCooldownSeconds(8)).toBe(900);
     expect(RateLimitService.computePairCooldownSeconds(20)).toBe(900);
+  });
+
+  it("uses __Host- cookie prefix with Path=/ and Secure=true in HTTPS production mode", () => {
+    const prevSecure = process.env.COOKIE_SECURE;
+    try {
+      process.env.COOKIE_SECURE = "false";
+      expect(isCookieSecure()).toBe(false);
+      expect(getCookieNames()).toEqual({
+        refreshName: "nexushub_refresh",
+        refreshPath: "/api/v1/auth",
+        csrfName: "nexushub_csrf",
+      });
+
+      process.env.COOKIE_SECURE = "true";
+      expect(isCookieSecure()).toBe(true);
+      expect(getCookieNames()).toEqual({
+        refreshName: "__Host-nexushub_refresh",
+        refreshPath: "/",
+        csrfName: "__Host-nexushub_csrf",
+      });
+
+      const recorded: Array<{ name: string; options: Record<string, unknown> }> = [];
+      const mockRes = {
+        cookie(name: string, _val: string, options: Record<string, unknown>) {
+          recorded.push({ name, options });
+        },
+      } as unknown as Response;
+
+      setAuthCookies(mockRes, {
+        refreshToken: "rt-123",
+        csrfToken: "csrf-123",
+        maxAgeSeconds: 3600,
+      });
+
+      expect(recorded).toEqual([
+        {
+          name: "__Host-nexushub_refresh",
+          options: {
+            httpOnly: true,
+            secure: true,
+            sameSite: "lax",
+            path: "/",
+            maxAge: 3_600_000,
+          },
+        },
+        {
+          name: "__Host-nexushub_csrf",
+          options: {
+            httpOnly: false,
+            secure: true,
+            sameSite: "lax",
+            path: "/",
+            maxAge: 3_600_000,
+          },
+        },
+      ]);
+    } finally {
+      if (prevSecure === undefined) delete process.env.COOKIE_SECURE;
+      else process.env.COOKIE_SECURE = prevSecure;
+    }
   });
 });

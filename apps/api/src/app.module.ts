@@ -8,6 +8,9 @@ import { AuthService } from "./auth/auth.service.js";
 import { PasswordService } from "./auth/password.service.js";
 import { RateLimitService } from "./auth/rate-limit.service.js";
 import { TokenService } from "./auth/token.service.js";
+import { ChatController } from "./chat/chat.controller.js";
+import { ChatService } from "./chat/chat.service.js";
+import { InternalChatController } from "./chat/internal-chat.controller.js";
 import {
   createAppPoolFromEnv,
   createAuthPoolFromEnv,
@@ -28,7 +31,13 @@ export interface AppModuleOptions {
 }
 
 @Module({
-  controllers: [HealthController, AuthController, WorkspaceController],
+  controllers: [
+    HealthController,
+    AuthController,
+    WorkspaceController,
+    ChatController,
+    InternalChatController,
+  ],
   providers: [
     {
       provide: DB_APP_POOL,
@@ -64,12 +73,14 @@ export interface AppModuleOptions {
     RolesGuard,
     CsrfGuard,
     WorkspaceService,
+    ChatService,
   ],
   exports: [
     DatabaseService,
     OutboxService,
     AuthService,
     WorkspaceService,
+    ChatService,
     TokenService,
     PasswordService,
   ],
@@ -78,7 +89,13 @@ export class AppModule {
   static register(options: AppModuleOptions = {}): DynamicModule {
     return {
       module: AppModule,
-      controllers: [HealthController, AuthController, WorkspaceController],
+      controllers: [
+        HealthController,
+        AuthController,
+        WorkspaceController,
+        ChatController,
+        InternalChatController,
+      ],
       providers: [
         options.appPool
           ? { provide: DB_APP_POOL, useValue: options.appPool }
@@ -114,12 +131,14 @@ export class AppModule {
         RolesGuard,
         CsrfGuard,
         WorkspaceService,
+        ChatService,
       ],
       exports: [
         DatabaseService,
         OutboxService,
         AuthService,
         WorkspaceService,
+        ChatService,
         TokenService,
         PasswordService,
       ],

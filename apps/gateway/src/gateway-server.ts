@@ -3,7 +3,14 @@ import http from "node:http";
 import { jwtVerify } from "jose";
 import type { Redis } from "ioredis";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
-import { WsEnvelopeSchema, type WorkspaceRole } from "@nexushub/shared";
+import {
+  WS_HEARTBEAT_INTERVAL_MS,
+  WsChannelSubscribeSchema,
+  WsChatSendPayloadSchema,
+  WsEnvelopeSchema,
+  type ChatMessageItem,
+  type WorkspaceRole,
+} from "@nexushub/shared";
 import type { Logger, ServiceMetrics } from "@nexushub/observability";
 
 export interface WsTicketPayload {
@@ -23,6 +30,7 @@ interface AuthenticatedSocketState {
   tokenExp: number;
   authenticated: boolean;
   earlyQueue: RawData[];
+  subscribedChannels: Set<string>;
 }
 
 function resolveJwtSecret(): Uint8Array {
@@ -37,6 +45,29 @@ function resolveJwtSecret(): Uint8Array {
   throw new Error("JWT_SECRET (minimum 32 chars) is required outside development/test");
 }
 
+function resolveInternalApiSecret(): string {
+  const secret = process.env.INTERNAL_API_SECRET;
+  if (secret && secret.length >= 16) return secret;
+  const nodeEnv = process.env.NODE_ENV ?? "development";
+  if (nodeEnv === "development" || nodeEnv === "test") {
+    return "nexushub_dev_internal_api_secret_key";
+  }
+  throw new Error("INTERNAL_API_SECRET (minimum 16 chars) is required outside development/test");
+}
+
+function sendEnvelope(ws: WebSocket, type: string, payload: Record<string, unknown>): void {
+  if (ws.readyState !== ws.OPEN) return;
+  ws.send(
+    JSON.stringify({
+      v: 1,
+      type,
+      id: crypto.randomUUID(),
+      ts: new Date().toISOString(),
+      payload,
+    }),
+  );
+}
+
 export function createGatewayServer(deps: {
   redis: Redis;
   redisSub: Redis;
@@ -44,9 +75,16 @@ export function createGatewayServer(deps: {
   logger: Logger;
   allowedOrigins?: string[];
   expiryGraceSeconds?: number;
+  internalApiUrl?: string;
+  internalApiSecret?: string;
+  heartbeatIntervalMs?: number;
 }) {
   const secretKey = resolveJwtSecret();
   const graceSeconds = deps.expiryGraceSeconds ?? 60;
+  const internalApiUrl =
+    deps.internalApiUrl ?? `http://127.0.0.1:${process.env.API_PORT ?? "3100"}`;
+  const internalSecret = deps.internalApiSecret ?? resolveInternalApiSecret();
+  const heartbeatMs = deps.heartbeatIntervalMs ?? WS_HEARTBEAT_INTERVAL_MS;
   const allowedOrigins =
     deps.allowedOrigins ??
     (process.env.ALLOWED_WS_ORIGINS ?? "http://127.0.0.1:3005,http://localhost:3005")
@@ -88,37 +126,180 @@ export function createGatewayServer(deps: {
 
   const wss = new WebSocketServer({ noServer: true });
   const connections = new Set<AuthenticatedSocketState>();
-  const subscribedCtrlTopics = new Set<string>();
+  const subscribedTopics = new Set<string>();
+  const dedupeCache = new Set<string>();
+  let redisSubHadDisconnect = false;
 
-  async function ensureCtrlTopicSubscribed(workspaceId: string): Promise<void> {
-    const topic = `ws:${workspaceId}:ctrl`;
-    if (subscribedCtrlTopics.has(topic)) return;
-    subscribedCtrlTopics.add(topic);
-    await deps.redisSub.subscribe(topic);
+  function markOrCheckDedupe(workspaceId: string, channelId: string, seq: number): boolean {
+    const key = `${workspaceId}:${channelId}:${seq}`;
+    if (dedupeCache.has(key)) return false;
+    dedupeCache.add(key);
+    if (dedupeCache.size > 10_000) {
+      const oldest = dedupeCache.values().next().value;
+      if (oldest) dedupeCache.delete(oldest);
+    }
+    return true;
   }
 
-  deps.redisSub.on("message", (_channel, message) => {
-    try {
-      const parsed = JSON.parse(message) as {
-        type?: string;
-        payload?: { reason?: string; workspaceId?: string; userId?: string };
-      };
-      if (parsed.type === "ctrl:revoke" && parsed.payload?.workspaceId && parsed.payload.userId) {
+  async function ensureWorkspaceSubscribed(workspaceId: string): Promise<void> {
+    for (const topic of [`ws:${workspaceId}:ctrl`, `ws:${workspaceId}:events`]) {
+      if (!subscribedTopics.has(topic)) {
+        subscribedTopics.add(topic);
+        await deps.redisSub.subscribe(topic);
+      }
+    }
+  }
+
+  async function broadcastSeqSnapshot(): Promise<void> {
+    const byWs = new Map<string, Set<string>>();
+    for (const conn of connections) {
+      if (!conn.authenticated || conn.subscribedChannels.size === 0) continue;
+      const set = byWs.get(conn.workspaceId) ?? new Set<string>();
+      for (const ch of conn.subscribedChannels) set.add(ch);
+      byWs.set(conn.workspaceId, set);
+    }
+
+    for (const [wsId, channelSet] of byWs.entries()) {
+      try {
+        const res = await fetch(`${internalApiUrl}/internal/v1/chat/seq-snapshot`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-internal-secret": internalSecret,
+          },
+          body: JSON.stringify({ workspaceId: wsId, channelIds: Array.from(channelSet) }),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json()) as { channelSeqs?: Record<string, number> };
+        const fullSeqs = data.channelSeqs ?? {};
         for (const conn of connections) {
-          if (
-            conn.workspaceId === parsed.payload.workspaceId &&
-            conn.userId === parsed.payload.userId
-          ) {
-            if (conn.ws.readyState === conn.ws.OPEN) {
-              conn.ws.send(JSON.stringify(parsed));
-              conn.ws.close(4001, parsed.payload.reason ?? "USER_REVOKED");
-            }
+          if (conn.workspaceId !== wsId || conn.subscribedChannels.size === 0) continue;
+          const scoped: Record<string, number> = {};
+          for (const ch of conn.subscribedChannels) {
+            if (typeof fullSeqs[ch] === "number") scoped[ch] = fullSeqs[ch];
+          }
+          if (Object.keys(scoped).length > 0) {
+            sendEnvelope(conn.ws, "ws.heartbeat", { channelSeqs: scoped });
           }
         }
+      } catch {
+        // Thử lại ở kỳ heartbeat tiếp theo
       }
-    } catch {
-      // Bỏ qua thông điệp điều khiển không hợp lệ
     }
+  }
+
+  deps.redisSub.on("close", () => {
+    redisSubHadDisconnect = true;
+  });
+
+  deps.redisSub.on("reconnecting", () => {
+    redisSubHadDisconnect = true;
+  });
+
+  deps.redisSub.on("ready", () => {
+    if (!redisSubHadDisconnect) return;
+    redisSubHadDisconnect = false;
+    void (async () => {
+      if (subscribedTopics.size > 0) {
+        await deps.redisSub.subscribe(...Array.from(subscribedTopics)).catch(() => undefined);
+      }
+      // Gateway tự động gửi last_seq xuống toàn bộ client ngay khi kết nối lại Redis
+      await broadcastSeqSnapshot();
+    })();
+  });
+
+  deps.redisSub.on("message", (redisChannel, message) => {
+    void (async () => {
+      try {
+        if (redisChannel.endsWith(":ctrl")) {
+          const parsed = JSON.parse(message) as {
+            type?: string;
+            payload?: {
+              reason?: string;
+              workspaceId?: string;
+              userId?: string;
+              channelId?: string;
+            };
+          };
+          if (
+            parsed.type === "ctrl:revoke" &&
+            parsed.payload?.workspaceId &&
+            parsed.payload.userId
+          ) {
+            for (const conn of connections) {
+              if (
+                conn.workspaceId !== parsed.payload.workspaceId ||
+                conn.userId !== parsed.payload.userId
+              ) {
+                continue;
+              }
+              if (parsed.payload.reason === "CHANNEL_ACCESS_REVOKED" && parsed.payload.channelId) {
+                conn.subscribedChannels.delete(parsed.payload.channelId);
+                if (conn.ws.readyState === conn.ws.OPEN) {
+                  conn.ws.send(JSON.stringify(parsed));
+                }
+                continue;
+              }
+              if (conn.ws.readyState === conn.ws.OPEN) {
+                conn.ws.send(JSON.stringify(parsed));
+                conn.ws.close(4001, parsed.payload.reason ?? "USER_REVOKED");
+              }
+            }
+          }
+          return;
+        }
+
+        if (redisChannel.endsWith(":events")) {
+          const wsId = redisChannel.split(":")[1];
+          if (!wsId) return;
+          const evt = JSON.parse(message) as {
+            eventType?: string;
+            payload?: { channelId?: string; messageId?: string; seq?: number };
+          };
+          if (
+            evt.eventType !== "chat.message" ||
+            !evt.payload?.channelId ||
+            !evt.payload.messageId ||
+            typeof evt.payload.seq !== "number"
+          ) {
+            return;
+          }
+
+          const { channelId, messageId, seq } = evt.payload;
+          // Khử trùng tại Gateway theo (workspaceId, channelId, seq)
+          if (!markOrCheckDedupe(wsId, channelId, seq)) {
+            return;
+          }
+
+          const targets = Array.from(connections).filter(
+            (c) =>
+              c.authenticated &&
+              c.workspaceId === wsId &&
+              c.subscribedChannels.has(channelId) &&
+              c.ws.readyState === c.ws.OPEN,
+          );
+          if (targets.length === 0) return;
+
+          const msgRes = await fetch(
+            `${internalApiUrl}/internal/v1/chat/messages/${messageId}?workspaceId=${encodeURIComponent(wsId)}`,
+            { headers: { "x-internal-secret": internalSecret } },
+          );
+          if (!msgRes.ok) return;
+          const fullMessage = (await msgRes.json()) as ChatMessageItem;
+
+          for (const target of targets) {
+            if (!target.subscribedChannels.has(channelId)) continue;
+            sendEnvelope(
+              target.ws,
+              "chat.message",
+              fullMessage as unknown as Record<string, unknown>,
+            );
+          }
+        }
+      } catch (err) {
+        deps.logger.error({ err }, "Failed handling Redis Pub/Sub frame");
+      }
+    })();
   });
 
   async function handleFrame(conn: AuthenticatedSocketState, raw: RawData): Promise<void> {
@@ -127,29 +308,13 @@ export function createGatewayServer(deps: {
       const text = typeof raw === "string" ? raw : Buffer.from(raw as Buffer).toString("utf8");
       jsonObj = JSON.parse(text);
     } catch {
-      conn.ws.send(
-        JSON.stringify({
-          v: 1,
-          type: "ws.error",
-          id: crypto.randomUUID(),
-          ts: new Date().toISOString(),
-          payload: { code: "INVALID_JSON" },
-        }),
-      );
+      sendEnvelope(conn.ws, "ws.error", { code: "INVALID_JSON" });
       return;
     }
 
     const parsed = WsEnvelopeSchema.safeParse(jsonObj);
     if (!parsed.success) {
-      conn.ws.send(
-        JSON.stringify({
-          v: 1,
-          type: "ws.error",
-          id: crypto.randomUUID(),
-          ts: new Date().toISOString(),
-          payload: { code: "INVALID_ENVELOPE" },
-        }),
-      );
+      sendEnvelope(conn.ws, "ws.error", { code: "INVALID_ENVELOPE" });
       return;
     }
 
@@ -188,31 +353,107 @@ export function createGatewayServer(deps: {
         }
 
         conn.tokenExp = payload.exp;
-        conn.ws.send(
-          JSON.stringify({
-            v: 1,
-            type: "auth.refreshed",
-            id: crypto.randomUUID(),
-            ts: new Date().toISOString(),
-            payload: { exp: payload.exp },
-          }),
-        );
+        sendEnvelope(conn.ws, "auth.refreshed", { exp: payload.exp });
       } catch {
         conn.ws.close(4001, "AUTH_REFRESH_FAILED");
       }
       return;
     }
 
+    if (env.type === "channel.subscribe") {
+      const subParsed = WsChannelSubscribeSchema.safeParse(env.payload);
+      if (!subParsed.success) {
+        sendEnvelope(conn.ws, "ws.error", { code: "INVALID_SUBSCRIBE" });
+        return;
+      }
+      const { channelId } = subParsed.data;
+      try {
+        const accessRes = await fetch(
+          `${internalApiUrl}/internal/v1/chat/channels/${channelId}/access?workspaceId=${encodeURIComponent(conn.workspaceId)}&userId=${encodeURIComponent(conn.userId)}&role=${encodeURIComponent(conn.role)}`,
+          { headers: { "x-internal-secret": internalSecret } },
+        );
+        if (!accessRes.ok) {
+          sendEnvelope(conn.ws, "ws.error", { code: "CHANNEL_ACCESS_DENIED", channelId });
+          return;
+        }
+        const accessJson = (await accessRes.json()) as {
+          allowed: boolean;
+          currentLastSeq: number;
+        };
+        if (!accessJson.allowed) {
+          sendEnvelope(conn.ws, "ws.error", { code: "CHANNEL_ACCESS_DENIED", channelId });
+          return;
+        }
+        conn.subscribedChannels.add(channelId);
+        sendEnvelope(conn.ws, "channel.subscribed", {
+          channelId,
+          currentLastSeq: accessJson.currentLastSeq,
+        });
+      } catch {
+        sendEnvelope(conn.ws, "ws.error", { code: "SUBSCRIBE_FAILED", channelId });
+      }
+      return;
+    }
+
+    if (env.type === "chat.send") {
+      const sendParsed = WsChatSendPayloadSchema.safeParse(env.payload);
+      if (!sendParsed.success) {
+        sendEnvelope(conn.ws, "ws.error", { code: "INVALID_MESSAGE_PAYLOAD" });
+        return;
+      }
+      try {
+        const apiRes = await fetch(`${internalApiUrl}/internal/v1/chat/messages`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-internal-secret": internalSecret,
+          },
+          body: JSON.stringify({
+            workspaceId: conn.workspaceId,
+            channelId: sendParsed.data.channelId,
+            senderId: conn.userId,
+            senderRole: conn.role,
+            content: sendParsed.data.content,
+            clientMessageId: sendParsed.data.clientMessageId,
+          }),
+        });
+        if (!apiRes.ok) {
+          const errJson = (await apiRes.json().catch(() => ({}))) as {
+            code?: string;
+            message?: string;
+          };
+          sendEnvelope(conn.ws, "ws.error", {
+            code: errJson.code ?? "CHAT_SEND_FAILED",
+            message: errJson.message ?? "Gửi tin nhắn thất bại",
+            clientMessageId: sendParsed.data.clientMessageId,
+          });
+          return;
+        }
+        const ack = (await apiRes.json()) as {
+          status: "CREATED" | "DUPLICATE";
+          messageId: string;
+          seq: number;
+          createdAt: string;
+        };
+        sendEnvelope(conn.ws, "chat.ack", {
+          channelId: sendParsed.data.channelId,
+          clientMessageId: sendParsed.data.clientMessageId,
+          messageId: ack.messageId,
+          seq: ack.seq,
+          status: ack.status,
+          createdAt: ack.createdAt,
+        });
+      } catch {
+        sendEnvelope(conn.ws, "ws.error", {
+          code: "CHAT_SEND_FAILED",
+          clientMessageId: sendParsed.data.clientMessageId,
+        });
+      }
+      return;
+    }
+
     if (env.type === "ws.ping") {
-      conn.ws.send(
-        JSON.stringify({
-          v: 1,
-          type: "ws.pong",
-          id: crypto.randomUUID(),
-          ts: new Date().toISOString(),
-          payload: {},
-        }),
-      );
+      sendEnvelope(conn.ws, "ws.pong", {});
     }
   }
 
@@ -249,6 +490,7 @@ export function createGatewayServer(deps: {
       tokenExp: 0,
       authenticated: false,
       earlyQueue: [],
+      subscribedChannels: new Set(),
     };
 
     // Bắt buộc gắn handler đệm frame sớm TRƯỚC khi chạy await kiểm tra ticket qua Redis (ADR-0004 / SPIKE-02)
@@ -296,22 +538,14 @@ export function createGatewayServer(deps: {
 
         connections.add(state);
         deps.metrics.wsActiveConnections.inc();
-        await ensureCtrlTopicSubscribed(parsed.workspaceId);
+        await ensureWorkspaceSubscribed(parsed.workspaceId);
 
-        ws.send(
-          JSON.stringify({
-            v: 1,
-            type: "ws.ready",
-            id: crypto.randomUUID(),
-            ts: new Date().toISOString(),
-            payload: {
-              userId: parsed.userId,
-              workspaceId: parsed.workspaceId,
-              role: parsed.role,
-              sessionId: parsed.sessionId,
-            },
-          }),
-        );
+        sendEnvelope(ws, "ws.ready", {
+          userId: parsed.userId,
+          workspaceId: parsed.workspaceId,
+          role: parsed.role,
+          sessionId: parsed.sessionId,
+        });
 
         while (state.earlyQueue.length > 0) {
           const queued = state.earlyQueue.shift()!;
@@ -333,22 +567,20 @@ export function createGatewayServer(deps: {
     }
   }, 5000);
 
+  const heartbeatTimer = setInterval(() => {
+    void broadcastSeqSnapshot();
+  }, heartbeatMs);
+
   return {
     server,
     wss,
+    triggerHeartbeatNow: () => broadcastSeqSnapshot(),
     close: async () => {
       clearInterval(expiryTimer);
+      clearInterval(heartbeatTimer);
       for (const client of wss.clients) {
         if (client.readyState === client.OPEN) {
-          client.send(
-            JSON.stringify({
-              v: 1,
-              type: "ws.reconnect_hint",
-              id: crypto.randomUUID(),
-              ts: new Date().toISOString(),
-              payload: { reason: "GATEWAY_SHUTDOWN" },
-            }),
-          );
+          sendEnvelope(client, "ws.reconnect_hint", { reason: "GATEWAY_SHUTDOWN" });
           client.close(1001, "GATEWAY_SHUTDOWN");
         }
       }

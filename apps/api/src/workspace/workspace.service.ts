@@ -459,28 +459,60 @@ export class WorkspaceService {
   async listVisibleChannels(workspaceId: string, userId: string, role: WorkspaceRole) {
     return this.dbService.withTenant(workspaceId, async ({ client }) => {
       if (role === "GUEST") {
-        // Guest CHỈ thấy kênh được gán tường minh trong guest_resource_grants
-        const res = await client.query<{ id: string; name: string; type: string }>(
-          `SELECT c.id, c.name, c.type
+        // Guest CHỈ thấy kênh được gán tường minh trong guest_resource_grants + channel_members
+        const res = await client.query<{
+          id: string;
+          name: string;
+          type: string;
+          is_member: boolean;
+          last_seq: string;
+        }>(
+          `SELECT c.id, c.name, c.type, true AS is_member, COALESCE(cs.last_seq, 0)::text AS last_seq
            FROM guest_resource_grants g
            JOIN channels c ON c.id = g.resource_id AND c.workspace_id = g.workspace_id
+           LEFT JOIN channel_sequences cs ON cs.workspace_id = c.workspace_id AND cs.channel_id = c.id
            WHERE g.workspace_id = $1 AND g.user_id = $2 AND g.resource_type = 'CHANNEL'
            ORDER BY c.created_at ASC`,
           [workspaceId, userId],
         );
-        return res.rows;
+        return res.rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          type: r.type,
+          isMember: r.is_member,
+          lastSeq: Number(r.last_seq),
+        }));
       }
 
-      const res = await client.query<{ id: string; name: string; type: string }>(
-        `SELECT DISTINCT c.id, c.name, c.type
+      const res = await client.query<{
+        id: string;
+        name: string;
+        type: string;
+        is_member: boolean;
+        last_seq: string;
+      }>(
+        `SELECT DISTINCT ON (c.id)
+                c.id,
+                c.name,
+                c.type,
+                (cm.user_id IS NOT NULL) AS is_member,
+                COALESCE(cs.last_seq, 0)::text AS last_seq
          FROM channels c
          LEFT JOIN channel_members cm
            ON cm.workspace_id = c.workspace_id AND cm.channel_id = c.id AND cm.user_id = $2
+         LEFT JOIN channel_sequences cs
+           ON cs.workspace_id = c.workspace_id AND cs.channel_id = c.id
          WHERE c.workspace_id = $1 AND (c.type = 'PUBLIC' OR cm.user_id IS NOT NULL)
          ORDER BY c.id ASC`,
         [workspaceId, userId],
       );
-      return res.rows;
+      return res.rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        type: r.type,
+        isMember: r.is_member,
+        lastSeq: Number(r.last_seq),
+      }));
     });
   }
 

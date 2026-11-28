@@ -171,7 +171,9 @@ export class WorkspaceController {
       req.auth!.sub,
       req.auth!.role!,
     );
-    return { channels };
+    const joined = channels.filter((c) => c.isMember);
+    const browsePublic = channels.filter((c) => !c.isMember && c.type === "PUBLIC");
+    return { channels, joined, browsePublic };
   }
 
   @Get("workspaces/:wsId/channels/:channelId")

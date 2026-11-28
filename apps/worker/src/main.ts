@@ -4,7 +4,7 @@ import { assertNonBypassRlsConnection } from "@nexushub/db";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
 import { createWorkerPoolFromEnv } from "./worker-pool.js";
 import { ensureFuturePartitions } from "./partition-maintenance.js";
-import { processOutboxBatch } from "./outbox-relay.js";
+import { startOutboxRelayLoop } from "./outbox-relay.js";
 
 const logger = createLogger("nexushub-worker");
 const telemetry = initTelemetry("nexushub-worker");
@@ -61,23 +61,14 @@ async function bootstrap(): Promise<void> {
   const created = await ensureFuturePartitions(workerPool, 3);
   logger.info({ partitions: created }, "Verified monthly message partitions");
 
-  await redisSub.subscribe("outbox:wakeup");
-  redisSub.on("message", () => {
-    if (running) {
-      void processOutboxBatch(workerPool, redisPub, telemetry.tracer).catch((err) => {
-        logger.error({ err }, "Outbox wakeup pump failed");
-      });
-    }
+  await redisPub.connect();
+  const relayLoop = await startOutboxRelayLoop({
+    workerPool,
+    redisPub,
+    redisSub,
+    tracer: telemetry.tracer,
+    logger,
   });
-
-  // Polling dự phòng (ADR-0006) phòng trường hợp tín hiệu outbox:wakeup bị mất
-  const pollTimer = setInterval(() => {
-    if (running) {
-      void processOutboxBatch(workerPool, redisPub, telemetry.tracer).catch((err) => {
-        logger.error({ err }, "Outbox fallback poll failed");
-      });
-    }
-  }, 100);
 
   // Bảo trì partition hàng ngày
   const partTimer = setInterval(
@@ -97,7 +88,7 @@ async function bootstrap(): Promise<void> {
 
   const shutdown = async () => {
     running = false;
-    clearInterval(pollTimer);
+    await relayLoop.stop();
     clearInterval(partTimer);
     server.close();
     await redisSub.quit().catch(() => undefined);

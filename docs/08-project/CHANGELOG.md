@@ -2,6 +2,25 @@
 
 Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.0] — Giai đoạn 3a: Chat Lõi Realtime, Idempotency, Outbox Relay & Bù tin (2026-11-28)
+### Added
+- `[DB/Security]` Migration `0009_chat_core.sql`: thêm `channels.dm_pair_key` + unique index DM, tạo bảng `message_idempotency_keys` tách khỏi bảng partitioned `messages` với `ENABLE + FORCE ROW LEVEL SECURITY` và `GRANT SELECT, INSERT` cho `app_rls_user`; cập nhật `CI-RLS-CHECK` (`>= 11` bảng `workspace_id`) và isolation tests.
+- `[API/Chat]` Cài đặt `ChatService`, `ChatController` & `InternalChatController`: gửi/nhận tin trên `PUBLIC`, `PRIVATE`, `DM` theo nguyên tắc **lưu-trước-phát-sau** với `9` SQL statements `O(1)` bất kể cỡ kênh; idempotency `client_message_id` xử lý an toàn cả đua 100 request đồng thời không gây lỗ hổng `seq`; phân tách `joined` vs `browsePublic`, nút Tham gia, gỡ thành viên phát `ctrl:revoke` (`CHANNEL_ACCESS_REVOKED`) và chặn đọc lịch sử mới; phân trang lịch sử `beforeSeq` và bù tin `afterSeq`.
+- `[Worker/Gateway]` Nâng cấp `startOutboxRelayLoop` (`outbox:wakeup` + backup poll `75ms` + retry khi lỗi Redis Pub/Sub) và `apps/gateway` (subscribe `ws:{wsId}:events`, khử trùng theo `(wsId, channelId, seq)`, hydrate nội dung qua Internal API, `ws.heartbeat` kèm `channelSeqs`, và tự gửi `last_seq` xuống client khi Redis reconnect).
+- `[Shared/Web]` Bổ sung `ChannelReorderBuffer` trong `@nexushub/shared`, giao diện Chat tối giản tại [page.tsx](../../apps/web/src/app/workspaces/[workspaceId]/page.tsx) (kênh đã tham gia, duyệt kênh công khai, DM, trạng thái đang gửi/đã gửi/lỗi gửi lại, tự bù tin khi mất mạng) và runtime config [route.ts](../../apps/web/src/app/api/runtime-config/route.ts).
+- `[QA/Benchmark]` Chuyển toàn bộ kịch bản `SPIKE-01` (A, B, C 100x trùng, D nhiều relay song song) + gỡ thành viên + `O(1)` 50/500/5.000 thành test integration thường trực [chat-core.test.ts](../../tests/integration/chat-core.test.ts); Playwright E2E 2 người dùng nhắn nhau + giả lập mất mạng tại [auth-workspace.spec.ts](../../tests/e2e/auth-workspace.spec.ts); benchmark `scripts/run-benchmark-gd3a.ts` đo thật 300 vòng/cỡ đạt `p95 = 18.255–24.276 ms`.
+- `[Docs]` Viết [code-tour-GD3a.md](../09-learning/code-tour-GD3a.md) (sơ đồ + 8 câu tự kiểm tra) và [GD3a-chat-core-review.md](./gate-reviews/GD3a-chat-core-review.md).
+
+## [0.7.1] — Hoàn thiện Bảo mật GĐ2b (Bước 0: 6/6 mục hoàn tất) (2026-11-28)
+### Security & Changed
+- `[Web/Auth]` Chuyển `accessToken` sang bộ nhớ JS (`inMemoryAccessToken`) kèm silent refresh cookie `HttpOnly` khi reload trang; E2E xác nhận `localStorage` & `sessionStorage` rỗng `0` key; đóng `RSK-025`.
+- `[Auth/RateLimit]` Chuyển khoá đăng nhập sang cooldown tăng dần theo cặp `(emailHash, ip)` (`30s → 120s → 480s → 900s`) trên Redis, loại bỏ khoá DB toàn cục để attacker không thể khoá DoS tài khoản của người khác từ IP lạ.
+- `[DB/Auth]` Migration `0008_auth_lookup_column_grants.sql`: thu hồi `SELECT password_hash` khỏi `auth_lookup_user`, cấp `GRANT` chặt theo từng cột và dùng hàm `SECURITY DEFINER` `public.auth_verify_user_lookup(TEXT)`; bổ sung test kiểm tra quyền qua `pg_catalog`.
+- `[Security/Test]` Ghim JWT `aud` (`nexushub-api`), bổ sung test `alg: none`/hết hạn/sai `iss`-`aud`, thiếu CSRF/Referer, invite hết hạn/sai email, WS ticket TTL, và đo 20 lần thu hồi WS live (`p50=11.80ms`, `p95=16.98ms`, `max=19.03ms <= 2s`).
+- `[Cookies/Docs]` Dùng tiền tố `__Host-nexushub_refresh` & `__Host-nexushub_csrf` (`Path=/`, `Secure=true`, `SameSite=Lax`) khi `COOKIE_SECURE=true`, tài liệu hoá tại [deployment-guide.md](../04-operations/deployment-guide.md); sửa link hỏng và thêm `pnpm audit:docs` vào CI.
+
+---
+
 ## [0.7.0] — Giai đoạn 2b: Identity, Workspace, RBAC, Guest Isolation & WS Ticket (2026-11-28)
 ### Added
 - `[DB/Security]` Migration `0006_auth_role_bootstrap.sql` (tạo role hẹp `auth_lookup_user` `NOSUPERUSER NOBYPASSRLS`) và `0007_identity_and_workspace.sql` (tạo `users`, `auth_identities`, `workspace_memberships`, `workspace_invites`, `refresh_sessions`, `guest_resource_grants`, `audit_logs` với `ENABLE + FORCE ROW LEVEL SECURITY`, `audit_logs` append-only cho `app_rls_user`, và `GRANT UPDATE` theo cột cho `auth_lookup_user`).

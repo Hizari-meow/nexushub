@@ -79,6 +79,8 @@ export default [
         document: "readonly",
         HTMLFormElement: "readonly",
         HTMLElement: "readonly",
+        WebSocket: "readonly",
+        crypto: "readonly",
         navigator: "readonly",
         localStorage: "readonly",
         sessionStorage: "readonly",

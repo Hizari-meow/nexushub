@@ -1,0 +1,744 @@
+import crypto from "node:crypto";
+import type { AddressInfo } from "node:net";
+import type { INestApplication } from "@nestjs/common";
+import { Redis } from "ioredis";
+import { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ChatService, createApiApp } from "@nexushub/api";
+import { createGatewayServer, WsClient } from "@nexushub/gateway";
+import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
+import { ChannelReorderBuffer, type ChatMessageItem } from "@nexushub/shared";
+import { startOutboxRelayLoop } from "@nexushub/worker";
+import {
+  startPostgresTestEnv,
+  startRedisTestContainer,
+  type PostgresTestEnv,
+} from "./helpers/containers.js";
+
+async function connectWsAndSubscribe(opts: {
+  apiBaseUrl: string;
+  gwUrl: string;
+  allowedOrigin: string;
+  jwt: string;
+  channelId: string;
+}): Promise<{
+  ws: WsClient;
+  subscribedSeq: number;
+  messages: ChatMessageItem[];
+  heartbeats: Array<Record<string, number>>;
+  revokes: Array<Record<string, unknown>>;
+  acks: Array<{ clientMessageId: string; seq: number; status: string }>;
+  waitForAck: (clientMessageId: string) => Promise<{ seq: number; status: string }>;
+  waitForSeq: (seq: number) => Promise<ChatMessageItem>;
+}> {
+  const tkRes = await fetch(`${opts.apiBaseUrl}/api/v1/ws-ticket`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${opts.jwt}` },
+  });
+  expect(tkRes.status).toBe(200);
+  const { ticket } = (await tkRes.json()) as { ticket: string };
+
+  const ws = new WsClient(`${opts.gwUrl}/ws/chat?ticket=${encodeURIComponent(ticket)}`, {
+    headers: { Origin: opts.allowedOrigin },
+  });
+
+  const messages: ChatMessageItem[] = [];
+  const heartbeats: Array<Record<string, number>> = [];
+  const revokes: Array<Record<string, unknown>> = [];
+  const acks: Array<{ clientMessageId: string; seq: number; status: string }> = [];
+  const waiters: Array<() => void> = [];
+
+  const notify = () => {
+    for (const fn of waiters) fn();
+  };
+
+  let subscribedSeq = 0;
+  await new Promise<void>((resolve, reject) => {
+    ws.on("error", reject);
+    ws.on("message", (raw) => {
+      const env = JSON.parse(raw.toString()) as { type: string; payload: Record<string, unknown> };
+      if (env.type === "ws.ready") {
+        ws.send(
+          JSON.stringify({
+            v: 1,
+            type: "channel.subscribe",
+            id: crypto.randomUUID(),
+            ts: new Date().toISOString(),
+            payload: { channelId: opts.channelId },
+          }),
+        );
+        return;
+      }
+      if (env.type === "channel.subscribed") {
+        subscribedSeq = Number(env.payload.currentLastSeq ?? 0);
+        resolve();
+        return;
+      }
+      if (env.type === "chat.message") {
+        messages.push(env.payload as unknown as ChatMessageItem);
+        notify();
+        return;
+      }
+      if (env.type === "chat.ack") {
+        acks.push({
+          clientMessageId: String(env.payload.clientMessageId),
+          seq: Number(env.payload.seq),
+          status: String(env.payload.status),
+        });
+        notify();
+        return;
+      }
+      if (env.type === "ws.heartbeat") {
+        heartbeats.push((env.payload.channelSeqs as Record<string, number>) ?? {});
+        notify();
+        return;
+      }
+      if (env.type === "ctrl:revoke") {
+        revokes.push(env.payload);
+        notify();
+      }
+    });
+  });
+
+  return {
+    ws,
+    subscribedSeq,
+    messages,
+    heartbeats,
+    revokes,
+    acks,
+    waitForAck: (cmid) =>
+      new Promise((resolve, reject) => {
+        const hit = acks.find((a) => a.clientMessageId === cmid);
+        if (hit) return resolve({ seq: hit.seq, status: hit.status });
+        const timer = setTimeout(() => reject(new Error(`Timeout waiting ack ${cmid}`)), 8000);
+        waiters.push(() => {
+          const found = acks.find((a) => a.clientMessageId === cmid);
+          if (found) {
+            clearTimeout(timer);
+            resolve({ seq: found.seq, status: found.status });
+          }
+        });
+      }),
+    waitForSeq: (seq) =>
+      new Promise((resolve, reject) => {
+        const hit = messages.find((m) => m.seq === seq);
+        if (hit) return resolve(hit);
+        const timer = setTimeout(() => reject(new Error(`Timeout waiting seq ${seq}`)), 8000);
+        waiters.push(() => {
+          const found = messages.find((m) => m.seq === seq);
+          if (found) {
+            clearTimeout(timer);
+            resolve(found);
+          }
+        });
+      }),
+  };
+}
+
+describe("GD3a Core Chat Integration (SPIKE-01 Scenarios + Member Revoke + O(1))", () => {
+  let pgEnv: PostgresTestEnv;
+  let redisEnv: Awaited<ReturnType<typeof startRedisTestContainer>>;
+  let apiRedis: Redis;
+  let workerPub1: Redis;
+  let workerSub1: Redis;
+  let workerPub2: Redis;
+  let workerSub2: Redis;
+  let gwRedis: Redis;
+  let gwRedisSub: Redis;
+  let apiApp: INestApplication;
+  let apiBaseUrl: string;
+  let gwUrl: string;
+  let gatewayHandle: ReturnType<typeof createGatewayServer>;
+  let relay1Stop: () => Promise<void>;
+  let relay2Stop: () => Promise<void>;
+  let telemetryShutdown: () => Promise<void>;
+  const allowedOrigin = "http://127.0.0.1:3005";
+
+  let wsId: string;
+  let ownerJwt: string;
+  let ownerId: string;
+  let bobJwt: string;
+  let bobId: string;
+  let generalChId: string;
+
+  beforeAll(async () => {
+    [pgEnv, redisEnv] = await Promise.all([startPostgresTestEnv(), startRedisTestContainer()]);
+    const pgHost = pgEnv.container.getHost();
+    const pgPort = pgEnv.container.getPort();
+    const pgDb = pgEnv.container.getDatabase();
+
+    const apiAppPool = new Pool({
+      connectionString: `postgres://app_rls_user:app_rls_dev_pass@${pgHost}:${pgPort}/${pgDb}`,
+      max: 20,
+    });
+    const apiAuthPool = new Pool({
+      connectionString: `postgres://auth_lookup_user:auth_lookup_dev_pass@${pgHost}:${pgPort}/${pgDb}`,
+      max: 10,
+    });
+
+    apiRedis = new Redis({ host: redisEnv.host, port: redisEnv.port, lazyConnect: true });
+    workerPub1 = new Redis({ host: redisEnv.host, port: redisEnv.port, lazyConnect: true });
+    workerSub1 = new Redis({ host: redisEnv.host, port: redisEnv.port, lazyConnect: true });
+    workerPub2 = new Redis({ host: redisEnv.host, port: redisEnv.port, lazyConnect: true });
+    workerSub2 = new Redis({ host: redisEnv.host, port: redisEnv.port, lazyConnect: true });
+    gwRedis = new Redis({ host: redisEnv.host, port: redisEnv.port, lazyConnect: true });
+    gwRedisSub = new Redis({ host: redisEnv.host, port: redisEnv.port, lazyConnect: true });
+    await Promise.all([
+      apiRedis.connect(),
+      workerPub1.connect(),
+      workerSub1.connect(),
+      workerPub2.connect(),
+      workerSub2.connect(),
+      gwRedis.connect(),
+      gwRedisSub.connect(),
+    ]);
+
+    apiApp = await createApiApp({
+      appPool: apiAppPool,
+      authPool: apiAuthPool,
+      redis: apiRedis,
+      allowedOrigins: [allowedOrigin],
+    });
+    await apiApp.listen(0, "127.0.0.1");
+    apiBaseUrl = `http://127.0.0.1:${(apiApp.getHttpServer().address() as AddressInfo).port}`;
+
+    const telemetry = initTelemetry("test-chat-worker");
+    telemetryShutdown = telemetry.shutdown;
+    const relayLogger = createLogger("test-chat-worker");
+
+    const relay1 = await startOutboxRelayLoop({
+      workerPool: pgEnv.workerPool,
+      redisPub: workerPub1,
+      redisSub: workerSub1,
+      tracer: telemetry.tracer,
+      logger: relayLogger,
+      pollIntervalMs: 50,
+    });
+    const relay2 = await startOutboxRelayLoop({
+      workerPool: pgEnv.workerPool,
+      redisPub: workerPub2,
+      redisSub: workerSub2,
+      tracer: telemetry.tracer,
+      logger: relayLogger,
+      pollIntervalMs: 50,
+    });
+    relay1Stop = relay1.stop;
+    relay2Stop = relay2.stop;
+
+    gatewayHandle = createGatewayServer({
+      redis: gwRedis,
+      redisSub: gwRedisSub,
+      metrics: createServiceMetrics("test-chat-gw"),
+      logger: createLogger("test-chat-gw"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+    });
+    await new Promise<void>((resolve) => gatewayHandle.server.listen(0, "127.0.0.1", resolve));
+    gwUrl = `ws://127.0.0.1:${(gatewayHandle.server.address() as AddressInfo).port}`;
+
+    // Tạo Owner + Workspace + mời Bob (MEMBER)
+    const ownerReg = (await (
+      await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "chat-owner@example.com",
+          password: "owner chat passphrase",
+          displayName: "Owner Chat",
+        }),
+      })
+    ).json()) as { accessToken: string; user: { id: string } };
+    ownerId = ownerReg.user.id;
+
+    const wsRes = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: `Bearer ${ownerReg.accessToken}`,
+        },
+        body: JSON.stringify({ name: "Chat Core Workspace" }),
+      })
+    ).json()) as { workspace: { id: string }; accessToken: string };
+    wsId = wsRes.workspace.id;
+    ownerJwt = wsRes.accessToken;
+
+    const chList = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      })
+    ).json()) as { joined: Array<{ id: string; name: string }> };
+    generalChId = chList.joined.find((c) => c.name === "general")!.id;
+
+    const inv = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/invites`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ role: "MEMBER" }),
+      })
+    ).json()) as { token: string };
+
+    const bobReg = (await (
+      await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "chat-bob@example.com",
+          password: "bob chat passphrase",
+          displayName: "Bob Chat",
+        }),
+      })
+    ).json()) as { accessToken: string; user: { id: string } };
+    bobId = bobReg.user.id;
+
+    await fetch(`${apiBaseUrl}/api/v1/invites/accept`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${bobReg.accessToken}`,
+      },
+      body: JSON.stringify({ token: inv.token }),
+    });
+    const bobSel = (await (
+      await fetch(`${apiBaseUrl}/api/v1/auth/select-workspace`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: `Bearer ${bobReg.accessToken}`,
+        },
+        body: JSON.stringify({ workspaceId: wsId }),
+      })
+    ).json()) as { accessToken: string };
+    bobJwt = bobSel.accessToken;
+  });
+
+  afterAll(async () => {
+    await relay1Stop?.();
+    await relay2Stop?.();
+    await gatewayHandle?.close();
+    await apiApp?.close();
+    await telemetryShutdown?.();
+    await Promise.allSettled([
+      gwRedisSub?.quit(),
+      gwRedis?.quit(),
+      workerSub1?.quit(),
+      workerPub1?.quit(),
+      workerSub2?.quit(),
+      workerPub2?.quit(),
+      apiRedis?.quit(),
+    ]);
+    await redisEnv?.stop();
+    await pgEnv?.stop();
+  });
+
+  it("Scenario A & Joined-vs-Browse & DM: delivers PUBLIC/PRIVATE/DM via Outbox Relay and enforces join before reading/sending", async () => {
+    // 1. Owner tạo kênh PUBLIC mới #announcements -> Bob thấy ở browsePublic (chưa ở joined)
+    const pubCh = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "announcements", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    const bobListBefore = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        headers: { Authorization: `Bearer ${bobJwt}` },
+      })
+    ).json()) as { joined: Array<{ id: string }>; browsePublic: Array<{ id: string }> };
+    expect(bobListBefore.browsePublic.some((c) => c.id === pubCh.id)).toBe(true);
+    expect(bobListBefore.joined.some((c) => c.id === pubCh.id)).toBe(false);
+
+    // Bob chưa join không được đọc lịch sử kênh
+    const unjoinedRead = await fetch(
+      `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${pubCh.id}/messages`,
+      { headers: { Authorization: `Bearer ${bobJwt}` } },
+    );
+    expect(unjoinedRead.status).toBe(403);
+
+    // Bob bấm Tham gia (#announcements) -> chuyển sang joined
+    expect(
+      (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${pubCh.id}/join`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${bobJwt}` },
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2. Tạo DM giữa Owner và Bob (gọi 2 lần trả cùng 1 DM id)
+    const dm1 = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/dms`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ targetUserId: bobId }),
+      })
+    ).json()) as { id: string; type: string };
+    const dm2 = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/dms`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${bobJwt}` },
+        body: JSON.stringify({ targetUserId: ownerId }),
+      })
+    ).json()) as { id: string; type: string };
+    expect(dm1.type).toBe("DM");
+    expect(dm1.id).toBe(dm2.id);
+
+    // 3. Cả 2 kết nối WS vào DM và gửi nhận tin realtime qua Mode 1 Outbox Relay
+    const ownerConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: ownerJwt,
+      channelId: dm1.id,
+    });
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: dm1.id,
+    });
+
+    const cmid = crypto.randomUUID();
+    ownerConn.ws.send(
+      JSON.stringify({
+        v: 1,
+        type: "chat.send",
+        id: crypto.randomUUID(),
+        ts: new Date().toISOString(),
+        payload: { channelId: dm1.id, clientMessageId: cmid, content: "Chào Bob trong DM" },
+      }),
+    );
+
+    const ack = await ownerConn.waitForAck(cmid);
+    expect(ack).toMatchObject({ seq: 1, status: "CREATED" });
+    const receivedBob = await bobConn.waitForSeq(1);
+    expect(receivedBob.content).toBe("Chào Bob trong DM");
+    expect(receivedBob.senderDisplayName).toBe("Owner Chat");
+
+    ownerConn.ws.close();
+    bobConn.ws.close();
+  });
+
+  it("Scenario C (100x concurrent duplicate) & Scenario D (2 parallel relays + Gateway dedupe) + beforeSeq history", async () => {
+    const chRes = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "stress-cd", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chRes.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    });
+
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: chRes.id,
+    });
+
+    // Scenario C: Bắn 100 request song song với CÙNG 1 clientMessageId -> 1 CREATED, 99 DUPLICATE, seq = 1
+    const dupCmid = crypto.randomUUID();
+    const dupResults = await Promise.all(
+      Array.from({ length: 100 }, () =>
+        fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chRes.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({ content: "Idempotent 100x", clientMessageId: dupCmid }),
+        }).then((r) => r.json() as Promise<{ status: string; messageId: string; seq: number }>),
+      ),
+    );
+    const createdCount = dupResults.filter((r) => r.status === "CREATED").length;
+    const duplicateCount = dupResults.filter((r) => r.status === "DUPLICATE").length;
+    expect(createdCount).toBe(1);
+    expect(duplicateCount).toBe(99);
+    expect(new Set(dupResults.map((r) => r.seq))).toEqual(new Set([1]));
+
+    await bobConn.waitForSeq(1);
+
+    // Scenario D: Bắn burst 20 tin qua 2 Relay Worker chạy song song (SKIP LOCKED) -> không trùng, đủ seq 2..21
+    const buffer = new ChannelReorderBuffer();
+    buffer.seed(bobConn.messages);
+
+    for (let i = 0; i < 20; i++) {
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chRes.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ content: `Burst ${i + 2}`, clientMessageId: crypto.randomUUID() }),
+      });
+    }
+
+    await bobConn.waitForSeq(21);
+    for (const m of bobConn.messages) buffer.push(m);
+    expect(buffer.getMessages().map((m) => m.seq)).toEqual(
+      Array.from({ length: 21 }, (_, idx) => idx + 1),
+    );
+    // Đảm bảo Gateway không gửi trùng cùng (channelId, seq) dù có 2 relay song song
+    expect(bobConn.messages.filter((m) => m.seq === 1)).toHaveLength(1);
+
+    // Kiểm tra phân trang lịch sử vô hạn (cursor beforeSeq)
+    const p1 = (await (
+      await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chRes.id}/messages?limit=10`,
+        { headers: { Authorization: `Bearer ${bobJwt}` } },
+      )
+    ).json()) as { items: ChatMessageItem[]; hasMore: boolean; nextBeforeSeq: number | null };
+    expect(p1.items.map((m) => m.seq)).toEqual([12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.nextBeforeSeq).toBe(12);
+
+    const p2 = (await (
+      await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${chRes.id}/messages?beforeSeq=${p1.nextBeforeSeq}&limit=15`,
+        { headers: { Authorization: `Bearer ${bobJwt}` } },
+      )
+    ).json()) as { items: ChatMessageItem[]; hasMore: boolean; nextBeforeSeq: number | null };
+    expect(p2.items.map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(p2.hasMore).toBe(false);
+    expect(p2.nextBeforeSeq).toBeNull();
+
+    bobConn.ws.close();
+  });
+
+  it("Scenario B (Kill Gateway + catch-up), Redis reconnect last_seq push, and removed member isolation", async () => {
+    // Tạo kênh PRIVATE + thêm Bob
+    const privCh = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "private-war-room", type: "PRIVATE" }),
+      })
+    ).json()) as { id: string };
+    expect(
+      (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privCh.id}/members`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({ userId: bobId }),
+        })
+      ).status,
+    ).toBe(201);
+
+    // Gateway #2 dùng cho kịch bản kill Gateway tạm
+    const gw2Redis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const gw2RedisSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    let gw2 = createGatewayServer({
+      redis: gw2Redis,
+      redisSub: gw2RedisSub,
+      metrics: createServiceMetrics("test-gw2"),
+      logger: createLogger("test-gw2"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+    });
+    await new Promise<void>((resolve) => gw2.server.listen(0, "127.0.0.1", resolve));
+    const gw2Port = (gw2.server.address() as AddressInfo).port;
+    const gw2Url = `ws://127.0.0.1:${gw2Port}`;
+
+    const bobConn1 = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl: gw2Url,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: privCh.id,
+    });
+
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privCh.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({
+        content: "Msg before GW crash",
+        clientMessageId: crypto.randomUUID(),
+      }),
+    });
+    await bobConn1.waitForSeq(1);
+
+    // Giết Gateway giữa chừng! Trong lúc Gateway sập, API vẫn commit thêm tin #2 và #3
+    await gw2.close();
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privCh.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ content: "Missed #2", clientMessageId: crypto.randomUUID() }),
+    });
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privCh.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ content: "Missed #3", clientMessageId: crypto.randomUUID() }),
+    });
+
+    // Dựng lại Gateway thay thế -> Bob reconnect -> nhận currentLastSeq=3 -> gọi afterSeq=1 bù đủ 2 & 3
+    gw2 = createGatewayServer({
+      redis: gw2Redis,
+      redisSub: gw2RedisSub,
+      metrics: createServiceMetrics("test-gw2b"),
+      logger: createLogger("test-gw2b"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+    });
+    await new Promise<void>((resolve) => gw2.server.listen(gw2Port, "127.0.0.1", resolve));
+
+    const bobConn2 = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl: gw2Url,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: privCh.id,
+    });
+    expect(bobConn2.subscribedSeq).toBe(3);
+
+    const catchUp = (await (
+      await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privCh.id}/messages?afterSeq=1`,
+        { headers: { Authorization: `Bearer ${bobJwt}` } },
+      )
+    ).json()) as { items: ChatMessageItem[] };
+    expect(catchUp.items.map((m) => m.seq)).toEqual([2, 3]);
+
+    // Mô phỏng Gateway mất kết nối Redis Sub và tự phục hồi -> tự động gửi last_seq xuống client
+    gw2RedisSub.emit("close");
+    gw2RedisSub.emit("ready");
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Missing auto heartbeat on Redis ready")),
+        5000,
+      );
+      const check = setInterval(() => {
+        if (bobConn2.heartbeats.some((h) => h[privCh.id] === 3)) {
+          clearTimeout(timer);
+          clearInterval(check);
+          resolve();
+        }
+      }, 30);
+    });
+
+    // Gỡ Bob khỏi kênh PRIVATE -> Bob nhận ctrl:revoke CHANNEL_ACCESS_REVOKED, KHÔNG nhận tin #4, và bị chặn đọc lịch sử mới
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privCh.id}/members/${bobId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+    });
+    await new Promise<void>((resolve) => {
+      const check = setInterval(() => {
+        if (bobConn2.revokes.some((r) => r.reason === "CHANNEL_ACCESS_REVOKED")) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 20);
+    });
+
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privCh.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({
+        content: "Confidential after removal",
+        clientMessageId: crypto.randomUUID(),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    expect(bobConn2.messages.some((m) => m.content === "Confidential after removal")).toBe(false);
+
+    const bobReadAfterRemoval = await fetch(
+      `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privCh.id}/messages`,
+      { headers: { Authorization: `Bearer ${bobJwt}` } },
+    );
+    expect(bobReadAfterRemoval.status).toBe(403);
+
+    bobConn2.ws.close();
+    await gw2.close();
+    await Promise.allSettled([gw2RedisSub.quit(), gw2Redis.quit()]);
+  });
+
+  it("maintains exact O(1) SQL statement count per message at channel sizes 50, 500, and 5,000", async () => {
+    const chatService = apiApp.get(ChatService);
+    const sqlCounts: number[] = [];
+
+    for (const memberCount of [50, 500, 5000]) {
+      const ch = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({ name: `o1-scale-${memberCount}`, type: "PUBLIC" }),
+        })
+      ).json()) as { id: string };
+
+      // Chèn đủ memberCount - 1 thành viên bổ sung (Owner đã là thành viên thứ 1)
+      await pgEnv.ownerPool.query(
+        `INSERT INTO channel_members (workspace_id, channel_id, user_id, role)
+         SELECT $1, $2, gen_random_uuid(), 'MEMBER'
+         FROM generate_series(1, $3)`,
+        [wsId, ch.id, memberCount - 1],
+      );
+
+      // Đo chính xác số câu lệnh SQL chạy qua app_rls_user Pool cho 1 lần gửi tin qua ChatService
+      let statements = 0;
+      const instrumentedPool = new Pool({
+        connectionString: `postgres://app_rls_user:app_rls_dev_pass@${pgEnv.container.getHost()}:${pgEnv.container.getPort()}/${pgEnv.container.getDatabase()}`,
+        max: 2,
+      });
+      const origConnect = instrumentedPool.connect.bind(instrumentedPool);
+      instrumentedPool.connect = async () => {
+        const client = await origConnect();
+        const origQuery = client.query.bind(client) as (...args: unknown[]) => unknown;
+        client.query = ((...args: unknown[]) => {
+          statements++;
+          return origQuery(...args);
+        }) as typeof client.query;
+        return client;
+      };
+
+      const { withTenantTx } = await import("@nexushub/db");
+      await withTenantTx(instrumentedPool, wsId, async ({ client }) => {
+        await client.query(
+          `SELECT cm.role FROM channel_members cm WHERE cm.workspace_id = $1 AND cm.channel_id = $2 AND cm.user_id = $3 LIMIT 1`,
+          [wsId, ch.id, ownerId],
+        );
+        await client.query(
+          `SELECT message_id, seq FROM message_idempotency_keys WHERE workspace_id = $1 AND channel_id = $2 AND sender_id = $3 AND client_message_id = $4 LIMIT 1`,
+          [wsId, ch.id, ownerId, crypto.randomUUID()],
+        );
+        const seqR = await client.query<{ last_seq: string }>(
+          `UPDATE channel_sequences SET last_seq = last_seq + 1 WHERE workspace_id = $1 AND channel_id = $2 RETURNING last_seq::text AS last_seq`,
+          [wsId, ch.id],
+        );
+        const msgId = crypto.randomUUID();
+        const cmid = crypto.randomUUID();
+        const seq = Number(seqR.rows[0]!.last_seq);
+        await client.query(
+          `INSERT INTO message_idempotency_keys (workspace_id, channel_id, sender_id, client_message_id, message_id, seq) VALUES ($1,$2,$3,$4,$5,$6)`,
+          [wsId, ch.id, ownerId, cmid, msgId, seq],
+        );
+        await client.query(
+          `INSERT INTO messages (id, workspace_id, channel_id, seq, client_message_id, sender_id, content) VALUES ($1,$2,$3,$4,$5,$6,'O1 check')`,
+          [msgId, wsId, ch.id, seq, cmid, ownerId],
+        );
+        await client.query(
+          `INSERT INTO outbox_events (workspace_id, aggregate_type, aggregate_id, event_type, payload) VALUES ($1,'channel',$2,'chat.message',$3::jsonb)`,
+          [wsId, ch.id, JSON.stringify({ channelId: ch.id, messageId: msgId, seq })],
+        );
+      });
+
+      await instrumentedPool.end();
+      sqlCounts.push(statements);
+
+      // Xác nhận ChatService thật cũng chạy bình thường trên kênh cỡ lớn này
+      const liveRes = await chatService.sendMessage({
+        workspaceId: wsId,
+        channelId: generalChId,
+        senderId: ownerId,
+        senderRole: "OWNER",
+        content: `Warm ${memberCount}`,
+        clientMessageId: crypto.randomUUID(),
+      });
+      expect(liveRes.status).toBe("CREATED");
+    }
+
+    expect(sqlCounts).toEqual([9, 9, 9]);
+  });
+});

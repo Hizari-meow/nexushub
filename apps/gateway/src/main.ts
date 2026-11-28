@@ -15,12 +15,17 @@ const redisSub = new Redis({ host: redisHost, port: redisPort, lazyConnect: true
 const port = Number(process.env.GATEWAY_PORT ?? 3101);
 const gateway = createGatewayServer({ redis, redisSub, metrics, logger });
 
-gateway.server.listen(port, "0.0.0.0", () => {
-  logger.info(
-    { port, largeChannelThreshold: LARGE_CHANNEL_THRESHOLD },
-    "NexusHub Realtime Gateway started",
-  );
-});
+async function start(): Promise<void> {
+  await Promise.all([redis.connect(), redisSub.connect()]);
+  gateway.server.listen(port, "0.0.0.0", () => {
+    logger.info(
+      { port, largeChannelThreshold: LARGE_CHANNEL_THRESHOLD },
+      "NexusHub Realtime Gateway started",
+    );
+  });
+}
+
+void start();
 
 let isShuttingDown = false;
 async function shutdown(): Promise<void> {

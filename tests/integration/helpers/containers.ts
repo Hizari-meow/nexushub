@@ -7,17 +7,24 @@ export interface PostgresTestEnv {
   container: StartedPostgreSqlContainer;
   ownerPool: Pool;
   schemaOwnerPool: Pool;
+  authPool: Pool;
   appPool: Pool;
   workerPool: Pool;
   stop: () => Promise<void>;
 }
 
+const BOOTSTRAP_FILES = new Set([
+  "0001_roles_and_core.sql",
+  "0002_worker_outbox_column_rls.sql",
+  "0003_partition_fn_least_privilege.sql",
+  "0004_partition_direct_access_lockdown.sql",
+  "0005_schema_owner_migrations.sql",
+  "0006_auth_role_bootstrap.sql",
+]);
+
 /**
- * Khởi tạo PostgreSQL 16 Testcontainer kèm migrations và 4 pool tách biệt:
- * - ownerPool: chỉ dùng cho bootstrap ban đầu / assertion hệ thống
- * - schemaOwnerPool: kết nối bằng `nexushub_schema_owner` (NOSUPERUSER, chạy migration 0006+)
- * - appPool: kết nối bằng `app_rls_user` (chịu FORCE RLS)
- * - workerPool: kết nối bằng `worker_system_user` (quyền tối thiểu)
+ * Khởi tạo PostgreSQL 16 Testcontainer kèm migrations (bootstrap 0001..0006 bằng ownerPool,
+ * các migration 0007+ chạy trực tiếp bằng nexushub_schema_owner) và 5 pool tách biệt.
  */
 export async function startPostgresTestEnv(): Promise<PostgresTestEnv> {
   const container = await new PostgreSqlContainer("postgres:16-alpine")
@@ -34,10 +41,16 @@ export async function startPostgresTestEnv(): Promise<PostgresTestEnv> {
     connectionString: container.getConnectionUri(),
     max: 5,
   });
-  await runMigrations(ownerPool);
+  await runMigrations(ownerPool, { filter: (f) => BOOTSTRAP_FILES.has(f) });
 
   const schemaOwnerPool = new Pool({
     connectionString: `postgres://nexushub_schema_owner:nexushub_schema_dev_pass@${host}:${port}/${db}`,
+    max: 5,
+  });
+  await runMigrations(schemaOwnerPool, { filter: (f) => !BOOTSTRAP_FILES.has(f) });
+
+  const authPool = new Pool({
+    connectionString: `postgres://auth_lookup_user:auth_lookup_dev_pass@${host}:${port}/${db}`,
     max: 5,
   });
 
@@ -55,11 +68,13 @@ export async function startPostgresTestEnv(): Promise<PostgresTestEnv> {
     container,
     ownerPool,
     schemaOwnerPool,
+    authPool,
     appPool,
     workerPool,
     stop: async () => {
       await appPool.end();
       await workerPool.end();
+      await authPool.end();
       await schemaOwnerPool.end();
       await ownerPool.end();
       await container.stop();

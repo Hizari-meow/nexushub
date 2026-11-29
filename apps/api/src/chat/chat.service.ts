@@ -44,6 +44,8 @@ interface RawMessageRow {
   reply_count: number;
   mention_channel: boolean;
   edited_at: Date | null;
+  edit_version: number;
+  reaction_version: number;
   deleted_at: Date | null;
   created_at: Date;
 }
@@ -52,7 +54,7 @@ const MESSAGE_SELECT_COLS = `
   m.id, m.workspace_id, m.channel_id, m.seq::text AS seq, m.client_message_id,
   m.sender_id, u.display_name AS sender_display_name, m.content,
   m.parent_message_id, m.also_send_to_channel, m.reply_count, m.mention_channel,
-  m.edited_at, m.deleted_at, m.created_at
+  m.edited_at, m.edit_version, m.reaction_version, m.deleted_at, m.created_at
 `;
 
 @Injectable()
@@ -158,6 +160,8 @@ export class ChatService {
         mentionedUserIds: mentionsByMsg.get(r.id) ?? [],
         reactions,
         editedAt: r.edited_at ? r.edited_at.toISOString() : null,
+        editVersion: Number(r.edit_version ?? 0),
+        reactionVersion: Number(r.reaction_version ?? 0),
         deletedAt: r.deleted_at ? r.deleted_at.toISOString() : null,
         createdAt: r.created_at.toISOString(),
       };
@@ -991,7 +995,8 @@ export class ChatService {
         `SELECT id, sender_id, seq::text AS seq, deleted_at
          FROM messages
          WHERE workspace_id = $1 AND channel_id = $2 AND id = $3
-         LIMIT 1`,
+         LIMIT 1
+         FOR UPDATE`,
         [input.workspaceId, input.channelId, input.messageId],
       );
       const msg = msgRes.rows[0];
@@ -1014,15 +1019,16 @@ export class ChatService {
         });
       }
 
-      const updRes = await client.query<{ seq: string; edited_at: Date }>(
+      const updRes = await client.query<{ seq: string; edited_at: Date; edit_version: number }>(
         `UPDATE messages
-         SET content = $1, edited_at = now()
-         WHERE workspace_id = $2 AND id = $3
-         RETURNING seq::text AS seq, edited_at`,
+         SET content = $1, edited_at = now(), edit_version = edit_version + 1
+         WHERE workspace_id = $2 AND id = $3 AND deleted_at IS NULL
+         RETURNING seq::text AS seq, edited_at, edit_version`,
         [input.content, input.workspaceId, input.messageId],
       );
       const seq = Number(updRes.rows[0]!.seq);
       const editedAt = updRes.rows[0]!.edited_at.toISOString();
+      const editVersion = Number(updRes.rows[0]!.edit_version);
 
       await client.query(
         `INSERT INTO outbox_events (workspace_id, aggregate_type, aggregate_id, event_type, payload, trace_id)
@@ -1035,6 +1041,7 @@ export class ChatService {
             messageId: input.messageId,
             seq,
             editedAt,
+            editVersion,
           }),
           traceParent,
         ],
@@ -1157,7 +1164,7 @@ export class ChatService {
     userId: string;
     role: WorkspaceRole;
     emoji: string;
-  }): Promise<{ added: boolean; seq: number }> {
+  }): Promise<{ added: boolean; seq: number; reactionVersion: number }> {
     const traceParent = getActiveTraceParent();
     const res = await this.dbService.withTenant(input.workspaceId, async ({ client }) => {
       await this.assertChannelAccess(
@@ -1167,11 +1174,17 @@ export class ChatService {
         input.userId,
         input.role,
       );
-      const msgRes = await client.query<{ seq: string; deleted_at: Date | null }>(
-        `SELECT seq::text AS seq, deleted_at
+      // Khoá dòng messages trước để tuần tự hoá reaction_version và tránh deadlock khi sửa/xoá đồng thời
+      const msgRes = await client.query<{
+        seq: string;
+        deleted_at: Date | null;
+        reaction_version: number;
+      }>(
+        `SELECT seq::text AS seq, deleted_at, reaction_version
          FROM messages
          WHERE workspace_id = $1 AND channel_id = $2 AND id = $3
-         LIMIT 1`,
+         LIMIT 1
+         FOR UPDATE`,
         [input.workspaceId, input.channelId, input.messageId],
       );
       const msg = msgRes.rows[0];
@@ -1199,7 +1212,13 @@ export class ChatService {
         [input.workspaceId, input.userId, input.emoji, input.channelId, input.messageId],
       );
       const added = ins.rows.length > 0;
+      let reactionVersion = Number(msg.reaction_version ?? 0);
       if (added) {
+        const rvRes = await client.query<{ reaction_version: number }>(
+          `UPDATE messages SET reaction_version = reaction_version + 1 WHERE workspace_id = $1 AND id = $2 RETURNING reaction_version`,
+          [input.workspaceId, input.messageId],
+        );
+        reactionVersion = Number(rvRes.rows[0]!.reaction_version);
         await client.query(
           `INSERT INTO outbox_events (workspace_id, aggregate_type, aggregate_id, event_type, payload, trace_id)
            VALUES ($1, 'channel', $2, 'chat.reaction_added', $3::jsonb, $4)`,
@@ -1212,12 +1231,13 @@ export class ChatService {
               seq,
               emoji: input.emoji,
               userId: input.userId,
+              reactionVersion,
             }),
             traceParent,
           ],
         );
       }
-      return { added, seq };
+      return { added, seq, reactionVersion };
     });
 
     if (res.added) {
@@ -1233,7 +1253,7 @@ export class ChatService {
     userId: string;
     role: WorkspaceRole;
     emoji: string;
-  }): Promise<{ removed: boolean; seq: number }> {
+  }): Promise<{ removed: boolean; seq: number; reactionVersion: number }> {
     const traceParent = getActiveTraceParent();
     const res = await this.dbService.withTenant(input.workspaceId, async ({ client }) => {
       await this.assertChannelAccess(
@@ -1243,11 +1263,12 @@ export class ChatService {
         input.userId,
         input.role,
       );
-      const msgRes = await client.query<{ seq: string }>(
-        `SELECT seq::text AS seq
+      const msgRes = await client.query<{ seq: string; reaction_version: number }>(
+        `SELECT seq::text AS seq, reaction_version
          FROM messages
          WHERE workspace_id = $1 AND channel_id = $2 AND id = $3
-         LIMIT 1`,
+         LIMIT 1
+         FOR UPDATE`,
         [input.workspaceId, input.channelId, input.messageId],
       );
       const msg = msgRes.rows[0];
@@ -1266,7 +1287,13 @@ export class ChatService {
         [input.workspaceId, input.messageId, input.userId, input.emoji],
       );
       const removed = del.rows.length > 0;
+      let reactionVersion = Number(msg.reaction_version ?? 0);
       if (removed) {
+        const rvRes = await client.query<{ reaction_version: number }>(
+          `UPDATE messages SET reaction_version = reaction_version + 1 WHERE workspace_id = $1 AND id = $2 RETURNING reaction_version`,
+          [input.workspaceId, input.messageId],
+        );
+        reactionVersion = Number(rvRes.rows[0]!.reaction_version);
         await client.query(
           `INSERT INTO outbox_events (workspace_id, aggregate_type, aggregate_id, event_type, payload, trace_id)
            VALUES ($1, 'channel', $2, 'chat.reaction_removed', $3::jsonb, $4)`,
@@ -1279,12 +1306,13 @@ export class ChatService {
               seq,
               emoji: input.emoji,
               userId: input.userId,
+              reactionVersion,
             }),
             traceParent,
           ],
         );
       }
-      return { removed, seq };
+      return { removed, seq, reactionVersion };
     });
 
     if (res.removed) {

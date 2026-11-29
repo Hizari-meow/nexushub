@@ -20,6 +20,8 @@ export interface ChatMessageItem {
   mentionedUserIds?: string[];
   reactions?: ChatReactionSummary[];
   editedAt?: string | null;
+  editVersion?: number;
+  reactionVersion?: number;
   deletedAt?: string | null;
   createdAt: string;
 }
@@ -41,8 +43,21 @@ export interface ReorderPushResult {
   gapAfterSeq: number | null;
 }
 
-function applyEditToItem(msg: ChatMessageItem, content: string, editedAt: string): ChatMessageItem {
+function applyEditToItem(
+  msg: ChatMessageItem,
+  content: string,
+  editedAt: string,
+  editVersion?: number,
+): ChatMessageItem {
+  // Bất biến (b): tin đã xoá luôn thắng mọi sự kiện sửa đến sau
   if (msg.deletedAt) return msg;
+
+  // Bất biến (a): ưu tiên so sánh editVersion tăng dần; fallback ISO timestamp nếu thiếu version
+  if (typeof editVersion === "number") {
+    const curVer = msg.editVersion ?? 0;
+    if (editVersion <= curVer) return msg;
+    return { ...msg, content, editedAt, editVersion };
+  }
   if (msg.editedAt && msg.editedAt > editedAt) return msg;
   return { ...msg, content, editedAt };
 }
@@ -60,6 +75,7 @@ function applyReactionToItem(
   emoji: string,
   userId: string,
   added: boolean,
+  reactionVersion?: number,
 ): ChatMessageItem {
   const current = msg.reactions
     ? msg.reactions.map((r) => ({ ...r, userIds: [...r.userIds] }))
@@ -79,15 +95,23 @@ function applyReactionToItem(
       current.splice(idx, 1);
     }
   }
-  return { ...msg, reactions: current };
+  const nextVer =
+    typeof reactionVersion === "number"
+      ? Math.max(msg.reactionVersion ?? 0, reactionVersion)
+      : msg.reactionVersion;
+  return {
+    ...msg,
+    reactions: current,
+    ...(nextVer !== undefined ? { reactionVersion: nextVer } : {}),
+  };
 }
 
 /**
- * Bộ đệm sắp xếp & khử trùng tin nhắn phía client theo `seq` (ADR-0006 §3.2 & GĐ3b):
+ * Bộ đệm sắp xếp & khử trùng tin nhắn phía client theo `seq` (ADR-0006 §3.2 & GĐ3b/GĐ3c):
  * - Khử trùng theo `seq` dù server/gateway gửi lặp lại.
  * - Sắp xếp tăng dần theo `seq` kể cả khi các frame đến lệch thứ tự.
- * - Phát hiện lỗ hổng `seq` (từ frame đến sớm hoặc từ `ws.heartbeat` `last_seq`) để kích hoạt gọi bù `afterSeq`.
- * - Đệm các cập nhật đến trước tin gốc theo `seq` (edit/delete/reaction out-of-order) và áp dụng ngay khi tin gốc tới.
+ * - Phát hiện lỗ hổng `seq` để kích hoạt bù `afterSeq`.
+ * - Đảm bảo thứ tự đơn điệu cho edit (`editVersion`), deleted luôn thắng edit, và reaction (`reactionVersion` theo `(seq, userId, emoji)`).
  */
 export class ChannelReorderBuffer {
   private readonly bySeq = new Map<number, ChatMessageItem>();
@@ -95,30 +119,77 @@ export class ChannelReorderBuffer {
     number,
     Array<(msg: ChatMessageItem) => ChatMessageItem>
   >();
+  private readonly deletedSeqs = new Set<number>();
+  private readonly maxEditVersionBySeq = new Map<number, number>();
+  private readonly reactionKeyVersions = new Map<string, number>();
   private ordered: ChatMessageItem[] = [];
   private maxObservedSeq = 0;
 
-  private applyWithPending(msg: ChatMessageItem): ChatMessageItem {
-    let updated = msg;
-    const queued = this.pendingMutations.get(msg.seq);
+  private applyWithPending(raw: ChatMessageItem): ChatMessageItem {
+    let updated = raw;
+    if (updated.deletedAt) {
+      this.deletedSeqs.add(updated.seq);
+      updated = { ...updated, content: "" };
+    }
+    if (typeof updated.editVersion === "number") {
+      const prevVer = this.maxEditVersionBySeq.get(updated.seq) ?? 0;
+      if (updated.editVersion > prevVer) {
+        this.maxEditVersionBySeq.set(updated.seq, updated.editVersion);
+      }
+    }
+
+    const queued = this.pendingMutations.get(updated.seq);
     if (queued && queued.length > 0) {
       for (const fn of queued) {
         updated = fn(updated);
       }
-      this.pendingMutations.delete(msg.seq);
+      this.pendingMutations.delete(updated.seq);
+    }
+
+    if (this.deletedSeqs.has(updated.seq)) {
+      updated = applyDeleteToItem(updated, updated.deletedAt ?? new Date().toISOString());
     }
     return updated;
+  }
+
+  private mergeIncoming(existing: ChatMessageItem, incoming: ChatMessageItem): ChatMessageItem {
+    if (existing.deletedAt || incoming.deletedAt) {
+      return {
+        ...existing,
+        ...incoming,
+        content: "",
+        deletedAt: existing.deletedAt ?? incoming.deletedAt ?? new Date().toISOString(),
+        editVersion: Math.max(existing.editVersion ?? 0, incoming.editVersion ?? 0),
+        reactionVersion: Math.max(existing.reactionVersion ?? 0, incoming.reactionVersion ?? 0),
+      };
+    }
+    const exVer = existing.editVersion ?? 0;
+    const inVer = incoming.editVersion ?? 0;
+    const newerContent =
+      inVer > exVer
+        ? { content: incoming.content, editedAt: incoming.editedAt, editVersion: inVer }
+        : inVer < exVer
+          ? { content: existing.content, editedAt: existing.editedAt, editVersion: exVer }
+          : (incoming.editedAt ?? "") > (existing.editedAt ?? "")
+            ? { content: incoming.content, editedAt: incoming.editedAt, editVersion: inVer }
+            : { content: existing.content, editedAt: existing.editedAt, editVersion: exVer };
+
+    const useIncomingReactions = (incoming.reactionVersion ?? 0) >= (existing.reactionVersion ?? 0);
+    return {
+      ...existing,
+      ...incoming,
+      ...newerContent,
+      reactions: useIncomingReactions ? incoming.reactions : existing.reactions,
+      reactionVersion: Math.max(existing.reactionVersion ?? 0, incoming.reactionVersion ?? 0),
+      replyCount: Math.max(existing.replyCount ?? 0, incoming.replyCount ?? 0),
+    };
   }
 
   seed(messages: ChatMessageItem[]): void {
     for (const raw of messages) {
       const msg = this.applyWithPending(raw);
       const existing = this.bySeq.get(msg.seq);
-      if (!existing) {
-        this.bySeq.set(msg.seq, msg);
-      } else {
-        this.bySeq.set(msg.seq, msg);
-      }
+      this.bySeq.set(msg.seq, existing ? this.mergeIncoming(existing, msg) : msg);
       if (msg.seq > this.maxObservedSeq) {
         this.maxObservedSeq = msg.seq;
       }
@@ -127,7 +198,11 @@ export class ChannelReorderBuffer {
   }
 
   push(raw: ChatMessageItem): ReorderPushResult {
-    if (this.bySeq.has(raw.seq)) {
+    const existing = this.bySeq.get(raw.seq);
+    if (existing) {
+      const merged = this.mergeIncoming(existing, this.applyWithPending(raw));
+      this.bySeq.set(raw.seq, merged);
+      this.rebuildOrdered();
       return { inserted: false, gapAfterSeq: this.detectGap() };
     }
     const msg = this.applyWithPending(raw);
@@ -139,19 +214,29 @@ export class ChannelReorderBuffer {
     return { inserted: true, gapAfterSeq: this.detectGap() };
   }
 
-  applyEdit(seq: number, content: string, editedAt: string): void {
+  applyEdit(seq: number, content: string, editedAt: string, editVersion?: number): void {
+    // Tin đã xoá luôn thắng mọi sự kiện sửa đến sau
+    if (this.deletedSeqs.has(seq)) return;
+
+    if (typeof editVersion === "number") {
+      const seenVer = this.maxEditVersionBySeq.get(seq) ?? 0;
+      if (editVersion <= seenVer) return;
+      this.maxEditVersionBySeq.set(seq, editVersion);
+    }
+
     const existing = this.bySeq.get(seq);
     if (existing) {
-      this.bySeq.set(seq, applyEditToItem(existing, content, editedAt));
+      this.bySeq.set(seq, applyEditToItem(existing, content, editedAt, editVersion));
       this.rebuildOrdered();
       return;
     }
     const list = this.pendingMutations.get(seq) ?? [];
-    list.push((msg) => applyEditToItem(msg, content, editedAt));
+    list.push((msg) => applyEditToItem(msg, content, editedAt, editVersion));
     this.pendingMutations.set(seq, list);
   }
 
   applyDelete(seq: number, deletedAt: string): void {
+    this.deletedSeqs.add(seq);
     const existing = this.bySeq.get(seq);
     if (existing) {
       this.bySeq.set(seq, applyDeleteToItem(existing, deletedAt));
@@ -163,15 +248,31 @@ export class ChannelReorderBuffer {
     this.pendingMutations.set(seq, list);
   }
 
-  applyReaction(seq: number, emoji: string, userId: string, added: boolean): void {
+  applyReaction(
+    seq: number,
+    emoji: string,
+    userId: string,
+    added: boolean,
+    reactionVersion?: number,
+  ): void {
+    if (this.deletedSeqs.has(seq)) return;
+
+    if (typeof reactionVersion === "number") {
+      const rKey = `${seq}:${userId}:${emoji}`;
+      const seenVer = this.reactionKeyVersions.get(rKey) ?? 0;
+      if (reactionVersion <= seenVer) return;
+      this.reactionKeyVersions.set(rKey, reactionVersion);
+    }
+
     const existing = this.bySeq.get(seq);
     if (existing) {
-      this.bySeq.set(seq, applyReactionToItem(existing, emoji, userId, added));
+      if (existing.deletedAt) return;
+      this.bySeq.set(seq, applyReactionToItem(existing, emoji, userId, added, reactionVersion));
       this.rebuildOrdered();
       return;
     }
     const list = this.pendingMutations.get(seq) ?? [];
-    list.push((msg) => applyReactionToItem(msg, emoji, userId, added));
+    list.push((msg) => applyReactionToItem(msg, emoji, userId, added, reactionVersion));
     this.pendingMutations.set(seq, list);
   }
 

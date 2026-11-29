@@ -729,4 +729,209 @@ describe("GD3b Collaboration Integration (Edit/Delete, Threads, Reactions, Menti
     expect(sqlCounts).toEqual([6, 6, 6]);
     expect(Math.max(...latenciesMs)).toBeLessThan(200);
   });
+
+  it("preserves edit_version, delete-wins, and reaction_version across 50 out-of-order iterations with 2 parallel relays", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "mutation-order-50x", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    });
+
+    // Bật relay song song thứ 2 (SKIP LOCKED)
+    const workerPub2 = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const workerSub2 = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const tel2 = initTelemetry("test-collab-worker-2");
+    const relay2 = await startOutboxRelayLoop({
+      workerPool: pgEnv.workerPool,
+      redisPub: workerPub2,
+      redisSub: workerSub2,
+      tracer: tel2.tracer,
+      logger: createLogger("test-collab-worker-2"),
+      pollIntervalMs: 30,
+    });
+
+    const chatService = apiApp.get(ChatService);
+    const liveBuf = new ChannelReorderBuffer();
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: ch.id,
+    });
+    bobConn.ws.on("message", (raw) => {
+      const env = JSON.parse(raw.toString()) as { type: string; payload: Record<string, unknown> };
+      if (env.type === "chat.message") liveBuf.push(env.payload as unknown as ChatMessageItem);
+      else if (env.type === "chat.message_updated") {
+        const m = env.payload as unknown as ChatMessageItem;
+        liveBuf.applyEdit(m.seq, m.content, m.editedAt ?? "", m.editVersion);
+      } else if (env.type === "chat.message_deleted") {
+        liveBuf.applyDelete(Number(env.payload.seq), String(env.payload.deletedAt ?? ""));
+      } else if (env.type === "chat.reaction_added" || env.type === "chat.reaction_removed") {
+        liveBuf.applyReaction(
+          Number(env.payload.seq),
+          String(env.payload.emoji),
+          String(env.payload.userId),
+          env.type === "chat.reaction_added",
+          typeof env.payload.reactionVersion === "number" ? env.payload.reactionVersion : undefined,
+        );
+      }
+    });
+
+    const seqPairs: Array<{ editSeq: number; delSeq: number; idx: number }> = [];
+
+    try {
+      for (let i = 0; i < 50; i++) {
+        // 1. Tạo m1 (test sửa ngược thứ tự + reaction thêm rồi bỏ ngược thứ tự) và m2 (test sửa rồi xoá ngược thứ tự)
+        const m1 = await chatService.sendMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          senderId: ownerId,
+          senderRole: "OWNER",
+          content: `base-edit-${i}`,
+          clientMessageId: crypto.randomUUID(),
+        });
+        const m2 = await chatService.sendMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          senderId: ownerId,
+          senderRole: "OWNER",
+          content: `base-del-${i}`,
+          clientMessageId: crypto.randomUUID(),
+        });
+        seqPairs.push({ editSeq: m1.seq, delSeq: m2.seq, idx: i });
+
+        const e1 = await chatService.editMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m1.messageId,
+          actorUserId: ownerId,
+          actorRole: "OWNER",
+          content: `edited-v1-${i}`,
+        });
+        const e2 = await chatService.editMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m1.messageId,
+          actorUserId: ownerId,
+          actorRole: "OWNER",
+          content: `edited-v2-${i}`,
+        });
+        expect(e1.editVersion).toBe(1);
+        expect(e2.editVersion).toBe(2);
+
+        const rAdd = await chatService.addReaction({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m1.messageId,
+          userId: bobId,
+          role: "MEMBER",
+          emoji: "🔥",
+        });
+        const rDel = await chatService.removeReaction({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m1.messageId,
+          userId: bobId,
+          role: "MEMBER",
+          emoji: "🔥",
+        });
+        expect(rAdd.reactionVersion).toBe(1);
+        expect(rDel.reactionVersion).toBe(2);
+
+        const eDelTarget = await chatService.editMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m2.messageId,
+          actorUserId: ownerId,
+          actorRole: "OWNER",
+          content: `edited-before-del-${i}`,
+        });
+        const d2 = await chatService.deleteMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m2.messageId,
+          actorUserId: ownerId,
+          actorRole: "OWNER",
+        });
+
+        // Kiểm chứng hội tụ bất chấp thứ tự ngược trên ChannelReorderBuffer (giả lập 2 relay đẩy lệch)
+        const buf = new ChannelReorderBuffer();
+        // Đưa v2 trước v1; bỏ reaction v2 trước thêm reaction v1; xoá đến trước sửa trên m2
+        buf.applyEdit(m1.seq, e2.content, e2.editedAt!, e2.editVersion);
+        buf.applyEdit(m1.seq, e1.content, e1.editedAt!, e1.editVersion);
+        buf.applyReaction(m1.seq, "🔥", bobId, false, rDel.reactionVersion);
+        buf.applyReaction(m1.seq, "🔥", bobId, true, rAdd.reactionVersion);
+        buf.applyDelete(m2.seq, d2.deletedAt);
+        buf.applyEdit(m2.seq, eDelTarget.content, eDelTarget.editedAt!, eDelTarget.editVersion);
+
+        buf.push({
+          id: m1.messageId,
+          workspaceId: wsId,
+          channelId: ch.id,
+          seq: m1.seq,
+          clientMessageId: "c1",
+          senderId: ownerId,
+          senderDisplayName: "Alice",
+          content: `base-edit-${i}`,
+          editVersion: 0,
+          reactionVersion: 0,
+          createdAt: m1.createdAt,
+        });
+        buf.push({
+          id: m2.messageId,
+          workspaceId: wsId,
+          channelId: ch.id,
+          seq: m2.seq,
+          clientMessageId: "c2",
+          senderId: ownerId,
+          senderDisplayName: "Alice",
+          content: `base-del-${i}`,
+          editVersion: 0,
+          reactionVersion: 0,
+          createdAt: m2.createdAt,
+        });
+
+        const out = buf.getMessages();
+        expect(out[0]?.content).toBe(`edited-v2-${i}`);
+        expect(out[0]?.editVersion).toBe(2);
+        expect(out[0]?.reactions ?? []).toEqual([]);
+        expect(out[1]?.deletedAt).toBeTruthy();
+        expect(out[1]?.content).toBe("");
+      }
+
+      // Xác nhận cả 2 relay song song đã xử lý sạch outbox và Gateway nhận đủ events cuối
+      const outboxDeadline = Date.now() + 8000;
+      while (Date.now() < outboxDeadline) {
+        const p = await pgEnv.ownerPool.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM outbox_events WHERE workspace_id = $1 AND aggregate_id = $2 AND status = 'PENDING'`,
+          [wsId, ch.id],
+        );
+        if (Number(p.rows[0]?.cnt ?? 0) === 0 && liveBuf.getMessages().length >= 100) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      // Xác nhận trạng thái cuối trên WS thật qua 2 relay song song hội tụ 100% đúng phiên bản
+      const bySeq = new Map(liveBuf.getMessages().map((m) => [m.seq, m]));
+      for (const pair of seqPairs) {
+        const lm1 = bySeq.get(pair.editSeq);
+        const lm2 = bySeq.get(pair.delSeq);
+        expect(lm1?.content).toBe(`edited-v2-${pair.idx}`);
+        expect(lm1?.reactions ?? []).toEqual([]);
+        expect(lm2?.deletedAt).toBeTruthy();
+        expect(lm2?.content).toBe("");
+      }
+    } finally {
+      bobConn.ws.close();
+      await relay2.stop();
+      await Promise.allSettled([workerSub2.quit(), workerPub2.quit()]);
+      await tel2.shutdown();
+    }
+  });
 });

@@ -434,9 +434,17 @@ export default function WorkspaceDetailPage() {
             if (env.type === "chat.message_updated") {
               const msg = env.payload as unknown as ChatMessageItem;
               if (msg.channelId === activeChannelRef.current) {
-                bufferRef.current.applyEdit(msg.seq, msg.content, msg.editedAt ?? "");
+                bufferRef.current.applyEdit(
+                  msg.seq,
+                  msg.content,
+                  msg.editedAt ?? "",
+                  msg.editVersion,
+                );
                 syncMessagesFromBuffer();
-                setThreadReplies((prev) => prev.map((r) => (r.id === msg.id ? msg : r)));
+                const merged = bufferRef.current.getMessages().find((m) => m.id === msg.id);
+                if (merged) {
+                  setThreadReplies((prev) => prev.map((r) => (r.id === msg.id ? merged : r)));
+                }
               }
               return;
             }
@@ -461,16 +469,27 @@ export default function WorkspaceDetailPage() {
               const seq = Number(env.payload.seq ?? 0);
               const emoji = String(env.payload.emoji ?? "");
               const userId = String(env.payload.userId ?? "");
+              const reactionVersion =
+                typeof env.payload.reactionVersion === "number"
+                  ? env.payload.reactionVersion
+                  : undefined;
               const added = env.type === "chat.reaction_added";
               if (chId === activeChannelRef.current) {
-                bufferRef.current.applyReaction(seq, emoji, userId, added);
+                bufferRef.current.applyReaction(seq, emoji, userId, added, reactionVersion);
                 syncMessagesFromBuffer();
                 setThreadReplies((prev) =>
                   prev.map((r) => {
                     if (r.id !== msgId) return r;
+                    if (
+                      typeof reactionVersion === "number" &&
+                      typeof r.reactionVersion === "number" &&
+                      reactionVersion <= r.reactionVersion
+                    ) {
+                      return r;
+                    }
                     const tempBuf = new ChannelReorderBuffer();
                     tempBuf.seed([r]);
-                    tempBuf.applyReaction(r.seq, emoji, userId, added);
+                    tempBuf.applyReaction(r.seq, emoji, userId, added, reactionVersion);
                     return tempBuf.getMessages()[0]!;
                   }),
                 );

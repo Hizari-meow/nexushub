@@ -133,32 +133,171 @@ export function createGatewayServer(deps: {
   const subscribedTopics = new Set<string>();
   const dedupeCache = new Set<string>();
   const localMsgCache = new Map<string, { item: ChatMessageItem; expiresAt: number }>();
+  const invalidationEpochs = new Map<string, number>();
+  const deletedCacheKeys = new Set<string>();
   const hydrateQueues = new Map<string, Set<number>>();
   const hydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const hydrateInFlight = new Map<string, Promise<Map<number, ChatMessageItem>>>();
   let redisSubHadDisconnect = false;
 
+  const LUA_CONDITIONAL_CACHE_PUT = `
+    local curInv = redis.call("GET", KEYS[2]) or "0"
+    if curInv ~= ARGV[1] then
+      return 0
+    end
+    redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
+    return 1
+  `;
+
   function cacheKeyFor(wsId: string, chId: string, seq: number): string {
     return `cache:msg:${wsId}:${chId}:${seq}`;
   }
 
-  function putLocalCache(wsId: string, chId: string, item: ChatMessageItem): void {
+  function invKeyFor(wsId: string, chId: string, seq: number): string {
+    return `inv:msg:${wsId}:${chId}:${seq}`;
+  }
+
+  async function bumpCacheInvalidation(
+    wsId: string,
+    chId: string,
+    seq: number,
+    markDeleted: boolean,
+  ): Promise<void> {
+    const k = cacheKeyFor(wsId, chId, seq);
+    invalidationEpochs.set(k, (invalidationEpochs.get(k) ?? 0) + 1);
+    if (invalidationEpochs.size > 10_000) {
+      const oldest = invalidationEpochs.keys().next().value;
+      if (oldest) invalidationEpochs.delete(oldest);
+    }
+    if (markDeleted) {
+      deletedCacheKeys.add(k);
+      if (deletedCacheKeys.size > 10_000) {
+        const oldest = deletedCacheKeys.values().next().value;
+        if (oldest) deletedCacheKeys.delete(oldest);
+      }
+    }
+    localMsgCache.delete(k);
+    const pipe = deps.redis.pipeline();
+    pipe.incr(invKeyFor(wsId, chId, seq));
+    pipe.expire(invKeyFor(wsId, chId, seq), 60);
+    pipe.del(k);
+    await pipe.exec().catch(() => undefined);
+  }
+
+  function putLocalCache(
+    wsId: string,
+    chId: string,
+    item: ChatMessageItem,
+    expectedLocalEpoch?: number,
+  ): boolean {
     const k = cacheKeyFor(wsId, chId, item.seq);
+    // Không bao giờ cache tin đã bị xoá mềm
+    if (item.deletedAt || deletedCacheKeys.has(k)) {
+      localMsgCache.delete(k);
+      return false;
+    }
+    // Từ chối ghi đè nếu có mutation chen ngang trong lúc hydrate đang bay
+    if (
+      expectedLocalEpoch !== undefined &&
+      (invalidationEpochs.get(k) ?? 0) !== expectedLocalEpoch
+    ) {
+      return false;
+    }
+    const existing = localMsgCache.get(k);
+    if (existing) {
+      if (existing.item.deletedAt) return false;
+      if ((existing.item.editVersion ?? 0) > (item.editVersion ?? 0)) return false;
+      if ((existing.item.reactionVersion ?? 0) > (item.reactionVersion ?? 0)) return false;
+    }
     localMsgCache.set(k, { item, expiresAt: Date.now() + 5_000 });
     if (localMsgCache.size > 5_000) {
       const oldest = localMsgCache.keys().next().value;
       if (oldest) localMsgCache.delete(oldest);
     }
+    return true;
   }
 
   function getLocalCache(wsId: string, chId: string, seq: number): ChatMessageItem | null {
-    const entry = localMsgCache.get(cacheKeyFor(wsId, chId, seq));
+    const k = cacheKeyFor(wsId, chId, seq);
+    if (deletedCacheKeys.has(k)) return null;
+    const entry = localMsgCache.get(k);
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) {
-      localMsgCache.delete(cacheKeyFor(wsId, chId, seq));
+      localMsgCache.delete(k);
+      return null;
+    }
+    if (entry.item.deletedAt) {
+      localMsgCache.delete(k);
       return null;
     }
     return entry.item;
+  }
+
+  async function fetchBatchAndCacheSafely(
+    wsId: string,
+    channelId: string,
+    targetSeqs: number[],
+    fetched: Map<number, ChatMessageItem>,
+  ): Promise<void> {
+    if (targetSeqs.length === 0) return;
+    const localEpochBefore = new Map<number, number>();
+    for (const s of targetSeqs) {
+      localEpochBefore.set(s, invalidationEpochs.get(cacheKeyFor(wsId, channelId, s)) ?? 0);
+    }
+    const invKeys = targetSeqs.map((s) => invKeyFor(wsId, channelId, s));
+    const redisInvBeforeRaw = await deps.redis
+      .mget(...invKeys)
+      .catch(() => invKeys.map(() => null));
+    const redisInvBefore = new Map<number, string>();
+    targetSeqs.forEach((s, idx) => {
+      redisInvBefore.set(s, redisInvBeforeRaw[idx] ?? "0");
+    });
+
+    const fetchMin = Math.min(...targetSeqs);
+    const fetchMax = Math.max(...targetSeqs);
+    const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-internal-secret": internalSecret,
+      },
+      body: JSON.stringify({
+        workspaceId: wsId,
+        channelId,
+        minSeq: fetchMin,
+        maxSeq: fetchMax,
+      }),
+    });
+    if (!res.ok) return;
+
+    const data = (await res.json()) as { items: ChatMessageItem[] };
+    for (const item of data.items) {
+      const k = cacheKeyFor(wsId, channelId, item.seq);
+      const epochBefore = localEpochBefore.get(item.seq) ?? 0;
+      const localChanged = (invalidationEpochs.get(k) ?? 0) !== epochBefore;
+      // Luôn trả item về WS để không rớt chat.message gốc;
+      // chỉ chặn ghi đè vào cache 5s nếu tin đã bị xoá hoặc có mutation chen ngang trong lúc bay
+      fetched.set(item.seq, item);
+      if (localChanged || deletedCacheKeys.has(k) || item.deletedAt) {
+        if (item.deletedAt) deletedCacheKeys.add(k);
+        localMsgCache.delete(k);
+        continue;
+      }
+
+      putLocalCache(wsId, channelId, item, epochBefore);
+      const expectedRedisInv = redisInvBefore.get(item.seq) ?? "0";
+      await deps.redis
+        .eval(
+          LUA_CONDITIONAL_CACHE_PUT,
+          2,
+          k,
+          invKeyFor(wsId, channelId, item.seq),
+          expectedRedisInv,
+          JSON.stringify(item),
+          "5",
+        )
+        .catch(() => undefined);
+    }
   }
 
   async function hydrateRangeCoalesced(
@@ -236,31 +375,7 @@ export function createGatewayServer(deps: {
               });
 
               if (uncached.length > 0) {
-                const fetchMin = Math.min(...uncached);
-                const fetchMax = Math.max(...uncached);
-                const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
-                  method: "POST",
-                  headers: {
-                    "content-type": "application/json",
-                    "x-internal-secret": internalSecret,
-                  },
-                  body: JSON.stringify({
-                    workspaceId: wsId,
-                    channelId,
-                    minSeq: fetchMin,
-                    maxSeq: fetchMax,
-                  }),
-                });
-                if (res.ok) {
-                  const data = (await res.json()) as { items: ChatMessageItem[] };
-                  const pipe = deps.redis.pipeline();
-                  for (const item of data.items) {
-                    fetched.set(item.seq, item);
-                    putLocalCache(wsId, channelId, item);
-                    pipe.set(cacheKeyFor(wsId, channelId, item.seq), JSON.stringify(item), "EX", 5);
-                  }
-                  await pipe.exec().catch(() => undefined);
-                }
+                await fetchBatchAndCacheSafely(wsId, channelId, uncached, fetched);
               }
               stillMissing.length = 0;
             } finally {
@@ -294,31 +409,7 @@ export function createGatewayServer(deps: {
 
         // Fallback cuối cùng nếu giữ lock hết số lần thử mà vẫn còn seq chưa lấy được
         if (stillMissing.length > 0) {
-          const fetchMin = Math.min(...stillMissing);
-          const fetchMax = Math.max(...stillMissing);
-          const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-internal-secret": internalSecret,
-            },
-            body: JSON.stringify({
-              workspaceId: wsId,
-              channelId,
-              minSeq: fetchMin,
-              maxSeq: fetchMax,
-            }),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as { items: ChatMessageItem[] };
-            const pipe = deps.redis.pipeline();
-            for (const item of data.items) {
-              fetched.set(item.seq, item);
-              putLocalCache(wsId, channelId, item);
-              pipe.set(cacheKeyFor(wsId, channelId, item.seq), JSON.stringify(item), "EX", 5);
-            }
-            await pipe.exec().catch(() => undefined);
-          }
+          await fetchBatchAndCacheSafely(wsId, channelId, stillMissing, fetched);
         }
       }
       return fetched;
@@ -553,9 +644,13 @@ export function createGatewayServer(deps: {
             dedupeCache.add(evtDedupeKey);
           }
 
-          // Vô hiệu hoá cache ngắn khi tin nhắn thay đổi
-          localMsgCache.delete(cacheKeyFor(wsId, channelId, seq));
-          await deps.redis.del(cacheKeyFor(wsId, channelId, seq)).catch(() => undefined);
+          // Vô hiệu hoá cache ngắn khi tin nhắn thay đổi (kèm invalidation epoch chống hydrate đang bay ghi đè)
+          await bumpCacheInvalidation(
+            wsId,
+            channelId,
+            seq,
+            evt.eventType === "chat.message_deleted",
+          );
 
           const targets = Array.from(connections).filter(
             (c) =>
@@ -564,7 +659,6 @@ export function createGatewayServer(deps: {
               c.subscribedChannels.has(channelId) &&
               c.ws.readyState === c.ws.OPEN,
           );
-          if (targets.length === 0) return;
 
           if (evt.eventType === "chat.message_updated") {
             const res = await fetch(
@@ -574,6 +668,7 @@ export function createGatewayServer(deps: {
             if (!res.ok) return;
             const updatedItem = (await res.json()) as ChatMessageItem;
             putLocalCache(wsId, channelId, updatedItem);
+            if (targets.length === 0) return;
             for (const target of targets) {
               sendEnvelope(
                 target.ws,
@@ -583,6 +678,8 @@ export function createGatewayServer(deps: {
             }
             return;
           }
+
+          if (targets.length === 0) return;
 
           if (
             evt.eventType === "chat.message_deleted" ||

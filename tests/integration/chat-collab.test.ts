@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import type { INestApplication } from "@nestjs/common";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ChatService, createApiApp } from "@nexushub/api";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
@@ -932,6 +932,138 @@ describe("GD3b Collaboration Integration (Edit/Delete, Threads, Reactions, Menti
       await relay2.stop();
       await Promise.allSettled([workerSub2.quit(), workerPub2.quit()]);
       await tel2.shutdown();
+    }
+  });
+
+  it("prevents stale in-flight batch-range hydrate from overwriting newer edit or deleted message in 5s cache", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "hydrate-stale-race", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    });
+
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: ch.id,
+    });
+
+    const chatService = apiApp.get(ChatService);
+
+    // Dọn cache Redis cho 2 seq sắp test và cài bẫy chen ngang vào batch-range lần đầu
+    let releaseStaleBatch!: () => void;
+    const staleBatchHolding = new Promise<void>((resolve) => {
+      releaseStaleBatch = resolve;
+    });
+    let staleBatchEntered!: () => void;
+    const staleBatchStarted = new Promise<void>((resolve) => {
+      staleBatchEntered = resolve;
+    });
+
+    const origFetch = globalThis.fetch.bind(globalThis);
+    let intercepted = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (
+        !intercepted &&
+        url.includes("/internal/v1/chat/messages/batch-range") &&
+        typeof init?.body === "string" &&
+        init.body.includes(ch.id)
+      ) {
+        intercepted = true;
+        // Đọc bản cũ tại T=0 rồi giữ response lơ lửng chờ mutation chen ngang xảy ra
+        const realRes = await origFetch(input, init);
+        const bodyText = await realRes.text();
+        staleBatchEntered();
+        await staleBatchHolding;
+        return new Response(bodyText, {
+          status: realRes.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return origFetch(input, init);
+    });
+
+    try {
+      // Gửi tin seq=1 -> kích hoạt batch-range đọc bản "original-v0" tại T=0 rồi đứng chờ
+      const msg1 = await chatService.sendMessage({
+        workspaceId: wsId,
+        channelId: ch.id,
+        senderId: ownerId,
+        senderRole: "OWNER",
+        content: "original-v0-should-never-stick",
+        clientMessageId: crypto.randomUUID(),
+      });
+
+      await staleBatchStarted;
+
+      // Chen ngang ngay khi hydrate cũ đang bay: sửa thành "fresh-v1" rồi xoá hẳn
+      await chatService.editMessage({
+        workspaceId: wsId,
+        channelId: ch.id,
+        messageId: msg1.messageId,
+        actorUserId: ownerId,
+        actorRole: "OWNER",
+        content: "fresh-v1",
+      });
+
+      // Chờ Gateway xử lý xong invalidation từ chat.message_updated
+      const invKey = `inv:msg:${wsId}:${ch.id}:${msg1.seq}`;
+      const dl1 = Date.now() + 4000;
+      while (Date.now() < dl1) {
+        const invVal = await gwRedis.get(invKey);
+        if (Number(invVal ?? 0) >= 1) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(Number((await gwRedis.get(invKey)) ?? 0)).toBeGreaterThanOrEqual(1);
+
+      // Nhả batch-range cũ ("original-v0") về -> không được ghi đè Redis hay local cache
+      releaseStaleBatch();
+      await new Promise((r) => setTimeout(r, 120));
+
+      const cachedRawAfterEditRace = await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${msg1.seq}`);
+      if (cachedRawAfterEditRace !== null) {
+        const parsed = JSON.parse(cachedRawAfterEditRace) as ChatMessageItem;
+        expect(parsed.content).toBe("fresh-v1");
+        expect(parsed.content).not.toBe("original-v0-should-never-stick");
+      }
+
+      // Kiểm tra kịch bản 2: hydrate tin vừa xoá mềm không bao giờ ghi vào cache 5s
+      const msg2 = await chatService.sendMessage({
+        workspaceId: wsId,
+        channelId: ch.id,
+        senderId: ownerId,
+        senderRole: "OWNER",
+        content: "secret-to-be-deleted",
+        clientMessageId: crypto.randomUUID(),
+      });
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message" && e.payload.id === msg2.messageId,
+      );
+      await chatService.deleteMessage({
+        workspaceId: wsId,
+        channelId: ch.id,
+        messageId: msg2.messageId,
+        actorUserId: ownerId,
+        actorRole: "OWNER",
+      });
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message_deleted" && e.payload.messageId === msg2.messageId,
+      );
+      expect(await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${msg2.seq}`)).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+      bobConn.ws.close();
     }
   });
 });

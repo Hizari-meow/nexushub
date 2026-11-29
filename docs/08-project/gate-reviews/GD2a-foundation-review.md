@@ -7,9 +7,11 @@
 
 ---
 
-## 1. Bảng Kiểm Tra Chứng Cứ Thực Thi (**CHỈ MỚI CHẠY CỤC BỘ** — chưa xác nhận trên GitHub Actions runner)
+## 1. Bảng Kiểm Tra Chứng Cứ Thực Thi (CI GitHub đã xanh tại `6311e54`; các nâng cấp & bổ sung sau đó đã chạy cục bộ)
 
-> **Lưu ý trung thực:** Toàn bộ các kết quả dưới đây **đã chạy cục bộ** trên máy phát triển macOS (`Darwin 24.6.0 x86_64`). Repo chưa có remote GitHub và chưa kích hoạt CI trên `ubuntu-latest`, nên **CHƯA ĐƯỢC XÁC NHẬN CI XANH TRÊN GITHUB**.
+> **Ghi nhận trung thực:**
+> - **Trên GitHub Actions (`ubuntu-latest`):** Workflow `ci.yml` Run #1 trên commit `6311e54` đã chạy xanh (`Status: Success`, `1m 58s`, có 1 warning non-fatal về actions target Node 20 chuyển sang Node 24).
+> - **Sau `6311e54` (nâng cấp Nhóm a/b/Vitest 5, khoá partition con & migration dưới `nexushub_schema_owner`):** Các kết quả dưới đây **đã chạy cục bộ** và chờ push để GitHub Actions xác nhận lượt mới.
 
 | Hạng mục kiểm tra | Lệnh thực thi | Kết quả quan sát được |
 |---|---|---|

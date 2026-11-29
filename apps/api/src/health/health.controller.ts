@@ -3,9 +3,9 @@ import type { Response } from "express";
 import type { Redis } from "ioredis";
 import type { ServiceMetrics } from "@nexushub/observability";
 import { DatabaseService } from "../database/database.service.js";
+import { API_METRICS, API_REDIS } from "./health.constants.js";
 
-export const API_REDIS = Symbol("API_REDIS");
-export const API_METRICS = Symbol("API_METRICS");
+export { API_METRICS, API_REDIS };
 
 @Controller()
 export class HealthController {

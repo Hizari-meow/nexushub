@@ -27,8 +27,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check forbidden dependencies (RSK-013)
-        run: pnpm audit:deps
+      - name: Check forbidden dependencies & docs links (RSK-013)
+        run: pnpm audit:deps && pnpm audit:docs
 
       - name: Security dependency audit
         run: pnpm audit --audit-level=high
@@ -47,3 +47,9 @@ jobs:
 
       - name: Integration tests & CI-RLS-CHECK (Testcontainers)
         run: pnpm test:integration
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: E2E test (Playwright + Testcontainers)
+        run: pnpm test:e2e

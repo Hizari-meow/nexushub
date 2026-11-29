@@ -3,7 +3,7 @@
 **Phiên bản:** 1.1.0 (Đồng bộ sau Review độc lập GĐ1)  
 **Người lập:** `[VAI: Tech Lead / Scrum Master]`  
 **Phạm vi:** Chỉ bao gồm **Đợt 1 — MVP Lõi** (không chia task chi tiết ở GĐ1).  
-**Liên kết:** [roadmap.md](../00-vision/roadmap.md), [mvp-core-stories.md](../../01-requirements/user-stories/mvp-core-stories.md)
+**Liên kết:** [roadmap.md](../../00-vision/roadmap.md), [mvp-core-stories.md](../../01-requirements/user-stories/mvp-core-stories.md)
 
 ---
 

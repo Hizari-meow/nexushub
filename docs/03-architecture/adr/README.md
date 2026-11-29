@@ -19,4 +19,4 @@
 | **ADR-0008** | Lưu trữ Tệp & Bảo mật Upload (MinIO Pre-signed POST + Magic-bytes Verification + Virus Scan Adapter) | GĐ3 / Đợt 2 | Planned (cơ bản cho `FR-BASE-01` làm ở cuối GĐ3) | — |
 | **ADR-0009** | Chiến lược Observability & Tracing xuyên HTTP ↔ WS ↔ Outbox ↔ Worker | GĐ1 (cho GĐ2) | Accepted | [ADR-0009](./ADR-0009-observability-otel-pino-prometheus.md) |
 | **ADR-0010** | Mô hình Phân quyền Thống nhất & Đồng bộ ACL vào Search Index | GĐ1 | Accepted (v1.1) | [ADR-0010](./ADR-0010-unified-authorization-and-search-acl-sync.md) |
-| **ADR-0011** | Chuỗi `seq` theo kênh & Tính toán Đọc/Chưa đọc (Joined vs Browse Channels) | GĐ1 | Accepted (v1.1) | [ADR-0011](./ADR-0011-channel-sequence-and-unread-accounting.md) |
+| **ADR-0011** | Chuỗi `seq` theo kênh & Tính toán Đọc/Chưa đọc (Joined vs Browse Channels) | GĐ1 → GĐ3b | Accepted (v1.3) | [ADR-0011](./ADR-0011-channel-sequence-and-unread-accounting.md) |

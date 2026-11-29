@@ -3,6 +3,7 @@ packages:
   - "packages/*"
 
 allowBuilds:
+  argon2: true
   esbuild: true
   protobufjs: true
   ssh2: true
@@ -10,7 +11,6 @@ allowBuilds:
 
 overrides:
   postcss: ">=8.5.33"
-  tinypool: ">=2.2.0"
   undici: "^6.29.1"
   "@fastify/busboy": ">=3.2.6"
   "@opentelemetry/propagator-jaeger": ">=2.12.1"

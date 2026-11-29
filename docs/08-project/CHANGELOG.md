@@ -2,6 +2,69 @@
 
 Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.0] — Giai đoạn 3b: Chat Cộng tác & Hoàn thiện Độ tin cậy GĐ3a (2026-11-29)
+### Added & Changed (Bước 0: 7/7 Commit Hoàn thiện GĐ3a)
+- `[Gateway/Hydrate]` Gộp hydrate theo lô `(workspaceId, channelId, dải seq)` qua `POST /internal/v1/chat/messages/batch-range` kèm Redis single-flight lock + cache 5s (giảm từ `100 -> 36` lần gọi trên 2 GW và `200 -> 60` lần trên 4 GW cho burst 50 tin).
+- `[Gateway/Security]` Thêm rà soát định kỳ `WS_CHANNEL_REVALIDATE_INTERVAL_MS` (`30s`) + ngay khi Redis reconnect (`subscriptions/revalidate`) để thu hồi thành viên bền vững kể cả khi mất `ctrl:revoke`.
+- `[Client/WS]` Thêm `createWsHeartbeatWatchdog` phát hiện rớt TCP âm thầm quá 2 chu kỳ heartbeat (kèm test proxy TCP blackhole không gửi `FIN`/`RST`).
+- `[API/Perf]` Tối ưu `ChatService.sendMessage` bằng **single-CTE `WITH`** cuối transaction (từ `157.17 -> 205.09 msg/s` và ACK `p95` `328.74 -> 253.61 ms` ở benchmark 20 senders × 100 tin), thêm rate limit Redis per-`(channel, user)` (`10 tin/5s`), cập nhật [ADR-0011](../03-architecture/adr/ADR-0011-channel-sequence-and-unread-accounting.md) & `RSK-018`.
+- `[DB/Worker]` Migration `0010_idempotency_ttl_cleanup.sql`: thêm index `created_at`, hàm `SECURITY DEFINER cleanup_expired_idempotency_keys(30, 5000)`, job Worker hằng ngày và tính dung lượng tại [capacity-assumptions.md](../03-architecture/capacity-assumptions.md).
+- `[Security/Docs]` Khoá chặt `/api/v1/internal/*` (`404`) qua [proxy-guard.ts](../../apps/web/src/lib/proxy-guard.ts), bổ sung [deployment-guide.md](../04-operations/deployment-guide.md) §4, thêm `RSK-027` & `RSK-028` vào [risk-register.md](./risk-register.md) (`0.4.0`).
+
+### Added (GĐ3b: Chat Cộng tác)
+- `[DB/Security]` Migration `0011_chat_collab_gd3b.sql`: mở rộng partitioned `messages` (`parent_message_id`, `also_send_to_channel`, `edited_at`, `deleted_at`, `reply_count`, `mention_channel`), tạo `message_reactions`, `message_mentions` (FK kép `(message_id, message_created_at)`), và `read_cursors` với `ENABLE + FORCE ROW LEVEL SECURITY`; nâng `CI-RLS-CHECK` lên `>= 14` bảng và cập nhật tenant isolation tests.
+- `[API/Gateway/Shared]` Hỗ trợ đầy đủ chỉnh sửa tin (chỉ tác giả), xoá mềm giữ tombstone `seq` (tác giả/admin kênh/workspace admin), thread `parent_message_id` + `also_send_to_channel`, reactions chống trùng lặp (`ON CONFLICT DO NOTHING`), mention `@user` đúng thành viên kênh & `@channel` giới hạn Admin, `read_cursors` + `unread-summary` + `mute`; mở rộng `ChannelReorderBuffer` đệm mutation đến trước tin gốc theo `seq` và Gateway vô hiệu hoá cache 5s khi có cập nhật.
+- `[Web/E2E/Docs]` Nâng cấp Chat UI với action bar Sửa/Xoá/Reaction, Thread Drawer, `@mention` picker, nút Tắt tiếng & Unread/Mention Sidebar badges; Playwright E2E 2 người dùng pass; thêm `pnpm seed:demo`, làm mới CV-ready [README.md](../../README.md), [code-tour-GD3b.md](../09-learning/code-tour-GD3b.md), và [GD3b-chat-collab-review.md](./gate-reviews/GD3b-chat-collab-review.md).
+
+## [0.8.0] — Giai đoạn 3a: Chat Lõi Realtime, Idempotency, Outbox Relay & Bù tin (2026-11-28)
+### Added
+- `[DB/Security]` Migration `0009_chat_core.sql`: thêm `channels.dm_pair_key` + unique index DM, tạo bảng `message_idempotency_keys` tách khỏi bảng partitioned `messages` với `ENABLE + FORCE ROW LEVEL SECURITY` và `GRANT SELECT, INSERT` cho `app_rls_user`; cập nhật `CI-RLS-CHECK` (`>= 11` bảng `workspace_id`) và isolation tests.
+- `[API/Chat]` Cài đặt `ChatService`, `ChatController` & `InternalChatController`: gửi/nhận tin trên `PUBLIC`, `PRIVATE`, `DM` theo nguyên tắc **lưu-trước-phát-sau** với `9` SQL statements `O(1)` bất kể cỡ kênh; idempotency `client_message_id` xử lý an toàn cả đua 100 request đồng thời không gây lỗ hổng `seq`; phân tách `joined` vs `browsePublic`, nút Tham gia, gỡ thành viên phát `ctrl:revoke` (`CHANNEL_ACCESS_REVOKED`) và chặn đọc lịch sử mới; phân trang lịch sử `beforeSeq` và bù tin `afterSeq`.
+- `[Worker/Gateway]` Nâng cấp `startOutboxRelayLoop` (`outbox:wakeup` + backup poll `75ms` + retry khi lỗi Redis Pub/Sub) và `apps/gateway` (subscribe `ws:{wsId}:events`, khử trùng theo `(wsId, channelId, seq)`, hydrate nội dung qua Internal API, `ws.heartbeat` kèm `channelSeqs`, và tự gửi `last_seq` xuống client khi Redis reconnect).
+- `[Shared/Web]` Bổ sung `ChannelReorderBuffer` trong `@nexushub/shared`, giao diện Chat tối giản tại [page.tsx](../../apps/web/src/app/workspaces/[workspaceId]/page.tsx) (kênh đã tham gia, duyệt kênh công khai, DM, trạng thái đang gửi/đã gửi/lỗi gửi lại, tự bù tin khi mất mạng) và runtime config [route.ts](../../apps/web/src/app/api/runtime-config/route.ts).
+- `[QA/Benchmark]` Chuyển toàn bộ kịch bản `SPIKE-01` (A, B, C 100x trùng, D nhiều relay song song) + gỡ thành viên + `O(1)` 50/500/5.000 thành test integration thường trực [chat-core.test.ts](../../tests/integration/chat-core.test.ts); Playwright E2E 2 người dùng nhắn nhau + giả lập mất mạng tại [auth-workspace.spec.ts](../../tests/e2e/auth-workspace.spec.ts); benchmark `scripts/run-benchmark-gd3a.ts` đo thật 300 vòng/cỡ đạt `p95 = 18.255–24.276 ms`.
+- `[Docs]` Viết [code-tour-GD3a.md](../09-learning/code-tour-GD3a.md) (sơ đồ + 8 câu tự kiểm tra) và [GD3a-chat-core-review.md](./gate-reviews/GD3a-chat-core-review.md).
+
+## [0.7.1] — Hoàn thiện Bảo mật GĐ2b (Bước 0: 6/6 mục hoàn tất) (2026-11-28)
+### Security & Changed
+- `[Web/Auth]` Chuyển `accessToken` sang bộ nhớ JS (`inMemoryAccessToken`) kèm silent refresh cookie `HttpOnly` khi reload trang; E2E xác nhận `localStorage` & `sessionStorage` rỗng `0` key; đóng `RSK-025`.
+- `[Auth/RateLimit]` Chuyển khoá đăng nhập sang cooldown tăng dần theo cặp `(emailHash, ip)` (`30s → 120s → 480s → 900s`) trên Redis, loại bỏ khoá DB toàn cục để attacker không thể khoá DoS tài khoản của người khác từ IP lạ.
+- `[DB/Auth]` Migration `0008_auth_lookup_column_grants.sql`: thu hồi `SELECT password_hash` khỏi `auth_lookup_user`, cấp `GRANT` chặt theo từng cột và dùng hàm `SECURITY DEFINER` `public.auth_verify_user_lookup(TEXT)`; bổ sung test kiểm tra quyền qua `pg_catalog`.
+- `[Security/Test]` Ghim JWT `aud` (`nexushub-api`), bổ sung test `alg: none`/hết hạn/sai `iss`-`aud`, thiếu CSRF/Referer, invite hết hạn/sai email, WS ticket TTL, và đo 20 lần thu hồi WS live (`p50=11.80ms`, `p95=16.98ms`, `max=19.03ms <= 2s`).
+- `[Cookies/Docs]` Dùng tiền tố `__Host-nexushub_refresh` & `__Host-nexushub_csrf` (`Path=/`, `Secure=true`, `SameSite=Lax`) khi `COOKIE_SECURE=true`, tài liệu hoá tại [deployment-guide.md](../04-operations/deployment-guide.md); sửa link hỏng và thêm `pnpm audit:docs` vào CI.
+
+---
+
+## [0.7.0] — Giai đoạn 2b: Identity, Workspace, RBAC, Guest Isolation & WS Ticket (2026-11-28)
+### Added
+- `[DB/Security]` Migration `0006_auth_role_bootstrap.sql` (tạo role hẹp `auth_lookup_user` `NOSUPERUSER NOBYPASSRLS`) và `0007_identity_and_workspace.sql` (tạo `users`, `auth_identities`, `workspace_memberships`, `workspace_invites`, `refresh_sessions`, `guest_resource_grants`, `audit_logs` với `ENABLE + FORCE ROW LEVEL SECURITY`, `audit_logs` append-only cho `app_rls_user`, và `GRANT UPDATE` theo cột cho `auth_lookup_user`).
+- `[API/Auth]` Cài đặt đầy đủ luồng Auth hai bước (`preauth` → `select-workspace`), `argon2id` (`memoryCost: 19_456`, `timeCost: 2`, `parallelism: 1`) + `DUMMY_ARGON2_HASH` anti-enumeration timing, rate limit 2 lớp Redis (IP + cặp `(emailHash, ip)` ngưỡng 5 tránh khoá DoS ở lần 5, DB soft-lock ở lần 10), xoay vòng cookie `HttpOnly` Refresh Token + phát hiện tái sử dụng thu hồi cả `token_family_id`, `CsrfGuard` (`Origin`/`Referer` + double-submit `X-CSRF-Token`), và hợp đồng `OidcAuthAdapter`.
+- `[API/RBAC]` Cài đặt Workspace Picker, tạo workspace kèm `#general`, link mời dùng 1 lần lưu SHA-256 (`accepted_at IS NULL`), `AuthGuard` truy vấn membership live qua `withTenant`, `RolesGuard`, cô lập `GUEST` theo `guest_resource_grants` (kèm placeholder `/search` & `/wiki/pages/:pageId/backlinks` trả `404` khi không có quyền), và thu hồi thành viên phát sự kiện `ctrl:revoke` qua Redis Pub/Sub.
+- `[Gateway/WS]` Cài đặt xác thực WebSocket tại `apps/gateway`: chặn CSWSH qua `ALLOWED_WS_ORIGINS` (`403`), tiêu thụ one-time WS ticket bằng Redis `GETDEL` (`4001 INVALID_OR_USED_TICKET`), đệm `earlyQueue` trước `await`, gia hạn `auth.refresh`, timeout theo `tokenExp + 60s`, và đóng socket ngay (`<= 2s`) khi nhận `ctrl:revoke` (`USER_REVOKED`).
+- `[Web/E2E]` Xây dựng các màn hình Auth & Workspace (`/register`, `/login`, `/workspaces`, `/workspaces/[workspaceId]`, `/invite/[token]`), Dynamic API Proxy [route.ts](../../apps/web/src/app/api/v1/[...path]/route.ts), unit tests (`12/12`), integration tests Testcontainers (`21/21`), và Playwright E2E test (`tests/e2e/auth-workspace.spec.ts` chạy bởi `scripts/run-e2e.mjs` và gắn vào `.github/workflows/ci.yml`).
+- `[Docs/Governance]` Bổ sung [code-tour-GD2b.md](../09-learning/code-tour-GD2b.md), [GD2b-identity-workspace-review.md](./gate-reviews/GD2b-identity-workspace-review.md), [deployment-guide.md](../04-operations/deployment-guide.md), checklist PR bắt buộc cho bảng mới có `workspace_id`, và `RSK-023`..`RSK-025` trong [risk-register.md](./risk-register.md).
+
+### Security & Fixes
+- `[Security]` Sửa `WorkspaceService.backlinksPlaceholder` yêu cầu kiểm tra grant của `GUEST` trên chính tài nguyên đích (`404 NOT_FOUND`) và lọc kênh `PRIVATE` cho non-member.
+- `[Ops]` Bắt buộc mật khẩu `nexushub_schema_owner` / `nexushub_owner` / DB pools / `JWT_SECRET` chỉ đọc từ biến môi trường khi `NODE_ENV` khác `development`/`test` (kèm integration test kiểm chứng).
+
+---
+
+## [0.6.2] — Xác nhận CI GitHub Xanh, Nâng cấp Major (a)/(b)/Vitest 5 & Khoá Partition/Migration (2026-11-27)
+### Verified
+- `[CI]` Xác nhận GitHub Actions workflow `.github/workflows/ci.yml` (Run #1 trên `6311e54`, `1m 58s`) chạy xanh toàn phần trên `ubuntu-latest`.
+
+### Changed
+- `[Deps/a]` Nâng cấp `eslint@10.15.0` (`@eslint/js@10.0.1`), `next@16.4.6` (Turbopack), bổ sung `@next/eslint-plugin-next@16.4.6` vào `eslint.config.mjs`; sửa `no-useless-assignment` tại `apps/worker/src/outbox-relay.ts` và chuyển `apps/web/postcss.config.mjs` sang cú pháp object cho Turbopack.
+- `[Deps/b]` Nâng cấp `@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express` lên `12.5.0` (bản ≥ 2 tuần tuổi, giữ nguyên `ioredis`, `pino`, `typescript@5.9.3`).
+- `[Deps/Test]` Nâng cấp `vitest@5.1.0` (bỏ được override `tinypool`, giảm lỗ hổng moderate từ 7 xuống 4, `0` high/critical). Chi tiết tại [GD2a-major-upgrade-proposal.md](./gate-reviews/GD2a-major-upgrade-proposal.md).
+
+### Security & Database
+- `[DB/Security]` Migration `0004_partition_direct_access_lockdown.sql`: thu hồi mọi quyền trực tiếp trên các bảng con partition của `messages` (cả hiện tại lẫn mới tạo trong `ensure_messages_partitions`), mở rộng `CI-RLS-CHECK` kiểm tra bảng con và thêm test chứng minh `app_rls_user` truy vấn thẳng vào partition bị từ chối `permission denied`.
+- `[DB/Ops]` Migration `0005_schema_owner_migrations.sql`: cấp quyền `LOGIN` (`NOSUPERUSER NOBYPASSRLS`) cho `nexushub_schema_owner`, chuyển quyền sở hữu toàn bộ bảng/sequence sang role này; cập nhật `packages/db/src/migrate-cli.ts` chạy migration `0006+` bằng `nexushub_schema_owner` và ghi quy ước vào [README.md](../../README.md).
+
+---
+
 ## [0.6.1] — Khắc phục Tồn đọng GĐ2a (Bước 0: 6/6 mục hoàn tất, chờ duyệt nâng major) (2026-11-27)
 ### Added
 - `[Security/DB]` Tạo migration `0002_worker_outbox_column_rls.sql` (thêm `sent_at`, giới hạn `worker_system_user` chỉ `UPDATE` 4 cột `status, retry_count, next_retry_at, sent_at`, thay `USING (true)` bằng policy hẹp theo `PENDING`/cửa sổ `SENT` 1 phút) và `0003_partition_fn_least_privilege.sql` (`nexushub_schema_owner` `NOSUPERUSER NOBYPASSRLS` sở hữu `messages` và `ensure_messages_partitions`, `REVOKE ALL FROM PUBLIC`, chỉ cấp `EXECUTE` cho `worker_system_user`).

@@ -38,6 +38,10 @@
 ## 3. Tính toán Lưu trữ & Bộ nhớ (Giả định 5.000 nhân sự / 1 năm)
 
 - **PostgreSQL Chat:** 5.000 user × 30 tin/ngày × 250 ngày = 37,5 triệu tin/năm (~3,1 triệu tin/tháng; ~3,5 GB/tháng cả index). Phân vùng theo tháng giữ mỗi partition nhỏ gọn trong RAM.
+- **`message_idempotency_keys` (TTL 30 ngày — Migration `0010`):**
+  - Mỗi dòng gồm 5 UUID (`workspace_id`, `channel_id`, `sender_id`, `client_message_id`, `message_id` = 80 B) + `seq` (8 B) + `created_at` (8 B) + header tuple PostgreSQL (~24 B) + chi phí PK 4 cột & index `idx_msg_idempotency_created_at` (~100–140 B) ≈ **~220–260 B/dòng**.
+  - Với 150.000 tin/ngày (5.000 user × 30 tin/ngày): dung lượng phát sinh hằng ngày khoảng **`~33–39 MB/ngày`**.
+  - Job worker hằng ngày gọi `cleanup_expired_idempotency_keys(30, 5000)` giữ tổng kích thước ổn định ở mức steady-state **~1,0–1,2 GB** (`30 ngày`) thay vì phình vô hạn (`~9,8 GB/năm`).
 - **PostgreSQL Yjs Updates:** Debounce 400 ms giúp giảm số dòng `doc_yjs_updates` đi ~5–15 lần so với ghi từng phím gõ (ước tính lý thuyết), kết hợp Compaction Worker giữ kích thước tài liệu ổn định.
 - **Meilisearch:** Với dataset test 50.000–200.000 bản ghi, LMDB tiêu thụ ~200–600 MB RAM (phù hợp máy dev 16 GB).
 
@@ -47,7 +51,7 @@
 
 | Giả định | Trạng thái |
 |---|---|
-| Bất biến O(1) query/message & p95 Store-First + Outbox Relay | **CHƯA CHẠY** (`SPIKE-01`, `LOAD-02`) |
+| Bất biến O(1) query/message & p95 Store-First + Outbox Relay | **ĐÃ CHẠY** (`SPIKE-01` & Full-stack GĐ3a/GĐ3b: `O(1)` ở 50/500/5.000; kênh nóng `205,09 msg/s`, ACK `p95 = 253,61 ms`) |
 | Debounce 400ms Yjs + Compaction an toàn qua 2 Gateway | **CHƯA CHẠY** (`SPIKE-02`) |
 | Meilisearch `đ→d` & 500 `acl_tokens` p95 < 100ms | **CHƯA CHẠY** (`SPIKE-03`) |
 | Tổng RAM thực tế Docker Compose full profile trên máy dev | **CHƯA CHẠY** (GĐ2 & GĐ6) |

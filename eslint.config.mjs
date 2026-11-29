@@ -1,4 +1,5 @@
 import js from "@eslint/js";
+import nextPlugin from "@next/eslint-plugin-next";
 import tseslint from "@typescript-eslint/eslint-plugin";
 import tsparser from "@typescript-eslint/parser";
 import prettierConfig from "eslint-config-prettier";
@@ -22,6 +23,9 @@ export default [
       globals: {
         process: "readonly",
         console: "readonly",
+        URL: "readonly",
+        fetch: "readonly",
+        setTimeout: "readonly",
       },
     },
   },
@@ -37,12 +41,16 @@ export default [
         process: "readonly",
         console: "readonly",
         Buffer: "readonly",
+        TextEncoder: "readonly",
+        TextDecoder: "readonly",
         setTimeout: "readonly",
         clearTimeout: "readonly",
         setInterval: "readonly",
         clearInterval: "readonly",
         URL: "readonly",
         fetch: "readonly",
+        Response: "readonly",
+        Headers: "readonly",
         performance: "readonly",
       },
     },
@@ -61,6 +69,35 @@ export default [
         "error",
         { prefer: "type-imports" },
       ],
+    },
+  },
+  {
+    files: ["apps/web/**/*.ts", "apps/web/**/*.tsx", "tests/e2e/**/*.ts"],
+    languageOptions: {
+      globals: {
+        window: "readonly",
+        document: "readonly",
+        HTMLFormElement: "readonly",
+        HTMLElement: "readonly",
+        WebSocket: "readonly",
+        crypto: "readonly",
+        navigator: "readonly",
+        localStorage: "readonly",
+        sessionStorage: "readonly",
+      },
+    },
+    plugins: {
+      "@next/next": nextPlugin,
+    },
+    settings: {
+      next: {
+        rootDir: "apps/web",
+      },
+    },
+    rules: {
+      ...nextPlugin.configs.recommended.rules,
+      ...nextPlugin.configs["core-web-vitals"].rules,
+      "@next/next/no-html-link-for-pages": "off",
     },
   },
   prettierConfig,

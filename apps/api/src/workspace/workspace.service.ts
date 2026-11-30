@@ -475,7 +475,13 @@ export class WorkspaceService {
           last_seq: string;
           member_count: number;
         }>(
-          `SELECT c.id, c.name, c.type, true AS is_member, COALESCE(cs.last_seq, 0)::text AS last_seq, c.member_count
+          `SELECT c.id, c.name, c.type, true AS is_member, COALESCE(cs.last_seq, 0)::text AS last_seq,
+                  COALESCE(
+                    (SELECT SUM(b.member_count)::int
+                     FROM channel_member_buckets b
+                     WHERE b.workspace_id = c.workspace_id AND b.channel_id = c.id),
+                    c.member_count
+                  ) AS member_count
            FROM guest_resource_grants g
            JOIN channels c ON c.id = g.resource_id AND c.workspace_id = g.workspace_id
            LEFT JOIN channel_sequences cs ON cs.workspace_id = c.workspace_id AND cs.channel_id = c.id
@@ -511,7 +517,12 @@ export class WorkspaceService {
                 c.type,
                 (cm.user_id IS NOT NULL) AS is_member,
                 COALESCE(cs.last_seq, 0)::text AS last_seq,
-                c.member_count
+                COALESCE(
+                  (SELECT SUM(b.member_count)::int
+                   FROM channel_member_buckets b
+                   WHERE b.workspace_id = c.workspace_id AND b.channel_id = c.id),
+                  c.member_count
+                ) AS member_count
          FROM channels c
          LEFT JOIN channel_members cm
            ON cm.workspace_id = c.workspace_id AND cm.channel_id = c.id AND cm.user_id = $2
@@ -550,7 +561,13 @@ export class WorkspaceService {
           type: string;
           member_count: number;
         }>(
-          `SELECT c.id, c.name, c.type, c.member_count
+          `SELECT c.id, c.name, c.type,
+                  COALESCE(
+                    (SELECT SUM(b.member_count)::int
+                     FROM channel_member_buckets b
+                     WHERE b.workspace_id = c.workspace_id AND b.channel_id = c.id),
+                    c.member_count
+                  ) AS member_count
            FROM guest_resource_grants g
            JOIN channels c ON c.id = g.resource_id AND c.workspace_id = g.workspace_id
            WHERE g.workspace_id = $1 AND g.user_id = $2 AND g.resource_type = 'CHANNEL' AND c.id = $3
@@ -574,7 +591,13 @@ export class WorkspaceService {
         type: string;
         member_count: number;
       }>(
-        `SELECT c.id, c.name, c.type, c.member_count
+        `SELECT c.id, c.name, c.type,
+                COALESCE(
+                  (SELECT SUM(b.member_count)::int
+                   FROM channel_member_buckets b
+                   WHERE b.workspace_id = c.workspace_id AND b.channel_id = c.id),
+                  c.member_count
+                ) AS member_count
          FROM channels c
          LEFT JOIN channel_members cm
            ON cm.workspace_id = c.workspace_id AND cm.channel_id = c.id AND cm.user_id = $2

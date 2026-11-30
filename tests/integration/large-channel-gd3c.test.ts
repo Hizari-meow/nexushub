@@ -673,4 +673,100 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
       await Promise.allSettled([bpGwRedisSub.quit(), bpGwRedis.quit()]);
     }
   });
+
+  it("handles concurrent join/leave storm (250 parallel ops) on a large channel without deadlocks or member_count drift", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "join-leave-storm", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    // Seed sẵn 3.000 thành viên nền (kênh lớn) + tạo 250 user thật
+    await pgEnv.ownerPool.query(
+      `INSERT INTO channel_members (workspace_id, channel_id, user_id, role)
+       SELECT $1::uuid, $2::uuid, (substr(md5(g::text || $2::text), 1, 8) || '-' ||
+                       substr(md5(g::text || $2::text), 9, 4) || '-4' ||
+                       substr(md5(g::text || $2::text), 14, 3) || '-8' ||
+                       substr(md5(g::text || $2::text), 18, 3) || '-' ||
+                       substr(md5(g::text || $2::text), 21, 12))::uuid,
+              'MEMBER'
+       FROM generate_series(1, 3000) AS g`,
+      [wsId, ch.id],
+    );
+
+    const stormUsers: Array<{ userId: string; jwt: string }> = [];
+    for (let i = 0; i < 250; i++) {
+      const u = await registerAndJoinWorkspace({
+        apiBaseUrl,
+        wsId,
+        ownerJwt,
+        email: `storm-u${i}-${Date.now().toString(36)}@acme.local`,
+        displayName: `Storm ${i}`,
+      });
+      stormUsers.push(u);
+    }
+
+    // 100 user đã tham gia trước để lát nữa rời song song với 150 user tham gia mới
+    await Promise.all(
+      stormUsers.slice(0, 100).map((u) =>
+        fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${u.jwt}` },
+        }),
+      ),
+    );
+
+    const latenciesMs: number[] = [];
+    const results = await Promise.all([
+      ...stormUsers.slice(100).map(async (u) => {
+        const t0 = performance.now();
+        const res = await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${u.jwt}` },
+        });
+        latenciesMs.push(performance.now() - t0);
+        return res.status;
+      }),
+      ...stormUsers.slice(0, 100).map(async (u) => {
+        const t0 = performance.now();
+        const res = await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/members/${u.userId}`,
+          { method: "DELETE", headers: { Authorization: `Bearer ${ownerJwt}` } },
+        );
+        latenciesMs.push(performance.now() - t0);
+        return res.status;
+      }),
+    ]);
+
+    expect(results.every((s) => s === 200)).toBe(true);
+
+    const sorted = [...latenciesMs].sort((a, b) => a - b);
+    const p50 = sorted[Math.floor(sorted.length * 0.5)]!;
+    const p95 = sorted[Math.floor(sorted.length * 0.95)]!;
+    const max = sorted[sorted.length - 1]!;
+    console.log(
+      JSON.stringify({
+        stormOps: results.length,
+        p50Ms: Number(p50.toFixed(1)),
+        p95Ms: Number(p95.toFixed(1)),
+        maxMs: Number(max.toFixed(1)),
+      }),
+    );
+
+    // Kiểm chứng không sai lệch bucket member_count so với COUNT(*) thật: 1 (owner) + 3000 + 150 = 3151
+    const verifyRes = await pgEnv.ownerPool.query<{
+      cached_count: number;
+      actual_count: string;
+    }>(
+      `SELECT COALESCE((SELECT SUM(b.member_count)::int FROM channel_member_buckets b WHERE b.workspace_id = c.workspace_id AND b.channel_id = c.id), 0) AS cached_count,
+              (SELECT count(*)::text FROM channel_members cm WHERE cm.workspace_id = c.workspace_id AND cm.channel_id = c.id) AS actual_count
+       FROM channels c
+       WHERE c.workspace_id = $1 AND c.id = $2`,
+      [wsId, ch.id],
+    );
+    expect(verifyRes.rows[0]?.cached_count).toBe(3151);
+    expect(Number(verifyRes.rows[0]?.actual_count)).toBe(3151);
+  });
 });

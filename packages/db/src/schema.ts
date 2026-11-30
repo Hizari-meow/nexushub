@@ -6,6 +6,7 @@ import {
   jsonb,
   pgTable,
   primaryKey,
+  smallint,
   text,
   timestamp,
   uuid,
@@ -56,6 +57,21 @@ export const channelMembers = pgTable(
     joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.workspaceId, t.channelId, t.userId] })],
+);
+
+export const channelMemberBuckets = pgTable(
+  "channel_member_buckets",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    channelId: uuid("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    bucket: smallint("bucket").notNull(),
+    memberCount: integer("member_count").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.channelId, t.bucket] })],
 );
 
 export const messages = pgTable(

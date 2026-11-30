@@ -142,6 +142,16 @@ export const WsChannelSubscribeSchema = z.object({
 
 export const OUTBOX_WAKEUP_CHANNEL = "outbox:wakeup";
 export const OUTBOX_BACKUP_POLL_MS = 75;
+export const PRESENCE_TTL_SECONDS = 45;
+export const PRESENCE_DEBOUNCE_MS = 350;
+
+export const WsChannelUnsubscribeSchema = z.object({
+  channelId: z.string().uuid(),
+});
+
+export const WsPresenceChannelSchema = z.object({
+  channelId: z.string().uuid(),
+});
 
 export * from "./chat-buffer.js";
 export * from "./ws-watchdog.js";

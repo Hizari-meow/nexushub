@@ -14,6 +14,7 @@ import type { Redis } from "ioredis";
 import { getActiveTraceParent } from "@nexushub/observability";
 import {
   ErrorCode,
+  LARGE_CHANNEL_THRESHOLD,
   MAX_CHANNEL_MEMBERS,
   OUTBOX_WAKEUP_CHANNEL,
   type ChatMessageItem,
@@ -848,11 +849,25 @@ export class ChatService {
     channelId: string;
     userId: string;
     role: WorkspaceRole;
-  }): Promise<{ allowed: boolean; currentLastSeq: number }> {
+  }): Promise<{
+    allowed: boolean;
+    currentLastSeq: number;
+    memberCount: number;
+    isLargeChannel: boolean;
+    presenceMode: "push" | "pull";
+  }> {
     return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
-      const res = await client.query<{ has_guest_grant: boolean; last_seq: string | null }>(
-        `SELECT (g.resource_id IS NOT NULL) AS has_guest_grant, cs.last_seq::text AS last_seq
+      const res = await client.query<{
+        has_guest_grant: boolean;
+        last_seq: string | null;
+        member_count: number;
+      }>(
+        `SELECT (g.resource_id IS NOT NULL) AS has_guest_grant,
+                cs.last_seq::text AS last_seq,
+                c.member_count
          FROM channel_members cm
+         JOIN channels c
+           ON c.workspace_id = cm.workspace_id AND c.id = cm.channel_id
          LEFT JOIN channel_sequences cs
            ON cs.workspace_id = cm.workspace_id AND cs.channel_id = cm.channel_id
          LEFT JOIN guest_resource_grants g
@@ -866,10 +881,80 @@ export class ChatService {
       );
       const row = res.rows[0];
       if (!row || (input.role === "GUEST" && !row.has_guest_grant)) {
-        return { allowed: false, currentLastSeq: 0 };
+        return {
+          allowed: false,
+          currentLastSeq: 0,
+          memberCount: 0,
+          isLargeChannel: false,
+          presenceMode: "push",
+        };
       }
-      return { allowed: true, currentLastSeq: Number(row.last_seq ?? 0) };
+      const memberCount = Number(row.member_count ?? 0);
+      const isLargeChannel = memberCount > LARGE_CHANNEL_THRESHOLD;
+      return {
+        allowed: true,
+        currentLastSeq: Number(row.last_seq ?? 0),
+        memberCount,
+        isLargeChannel,
+        presenceMode: isLargeChannel ? "pull" : "push",
+      };
     });
+  }
+
+  /**
+   * Kéo trạng thái hiện diện (pull-mode) cho kênh lớn hoặc đọc snapshot tức thời không fan-out push.
+   * Độ phức tạp SQL O(1) (chỉ assertChannelAccess + đọc member_count trên channels).
+   */
+  async getChannelPresencePull(input: {
+    workspaceId: string;
+    channelId: string;
+    userId: string;
+    role: WorkspaceRole;
+  }): Promise<{
+    channelId: string;
+    memberCount: number;
+    isLargeChannel: boolean;
+    presenceMode: "push" | "pull";
+    onlineCount: number;
+    sampleUserIds: string[];
+    truncated: boolean;
+  }> {
+    const { memberCount } = await this.dbService.withTenant(
+      input.workspaceId,
+      async ({ client }) => {
+        await this.assertChannelAccess(
+          client,
+          input.workspaceId,
+          input.channelId,
+          input.userId,
+          input.role,
+        );
+        const res = await client.query<{ member_count: number }>(
+          `SELECT member_count FROM channels WHERE workspace_id = $1 AND id = $2 LIMIT 1`,
+          [input.workspaceId, input.channelId],
+        );
+        return { memberCount: Number(res.rows[0]?.member_count ?? 0) };
+      },
+    );
+
+    const isLargeChannel = memberCount > LARGE_CHANNEL_THRESHOLD;
+    const presenceKey = `presence:ch:${input.channelId}`;
+    const now = Date.now();
+    await this.redis.zremrangebyscore(presenceKey, "-inf", now).catch(() => 0);
+    const [onlineCount, sampleUserIds] = await Promise.all([
+      this.redis.zcard(presenceKey).catch(() => 0),
+      this.redis.zrange(presenceKey, 0, 49).catch(() => []),
+    ]);
+
+    return {
+      channelId: input.channelId,
+      memberCount,
+      isLargeChannel,
+      presenceMode: isLargeChannel ? "pull" : "push",
+      onlineCount,
+      sampleUserIds,
+      truncated: onlineCount > sampleUserIds.length,
+    };
   }
 
   async getChannelSeqSnapshotInternal(

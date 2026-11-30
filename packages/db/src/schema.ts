@@ -27,6 +27,7 @@ export const channels = pgTable("channels", {
   type: text("type").notNull(),
   name: text("name").notNull(),
   dmPairKey: text("dm_pair_key"),
+  memberCount: integer("member_count").notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

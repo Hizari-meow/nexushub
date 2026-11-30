@@ -19,6 +19,7 @@ flowchart LR
 ```
 
 ### Điểm nhấn Kỹ thuật
+
 - **Cô lập Multi-Tenant ở tầng Database (`FORCE RLS` + 4 DB Roles):** Mọi bảng nghiệp vụ có `workspace_id` đều bật `ENABLE + FORCE ROW LEVEL SECURITY` kiểm tra tự động trong CI (`CI-RLS-CHECK`); `app_rls_user` chỉ truy cập qua `withTenantTx` (`SET LOCAL`), `worker_system_user` chỉ sửa 4 cột vận hành trên `outbox_events` và gọi hàm `SECURITY DEFINER`, `auth_lookup_user` chỉ có `GRANT SELECT` đúng các cột xác thực, và migration chạy dưới role `nexushub_schema_owner` (`NOSUPERUSER NOBYPASSRLS`).
 - **Độ tin cậy Chat Store-First + Outbox Relay (`ADR-0006` / `ADR-0011`):**
   - Ghi đơn nguyên tử bằng **single-CTE `WITH`** (`channel_sequences` -> `message_idempotency_keys` -> `messages` -> `outbox_events`) thu hẹp tối đa thời gian giữ row-lock.
@@ -30,10 +31,12 @@ flowchart LR
 ## Khởi chạy Nhanh (1 Lệnh Hạ tầng + Seed Demo)
 
 ### Yêu cầu Máy Tối thiểu
+
 - **Chạy Dev (`core`: PostgreSQL + Redis):** 4 cores / 8 threads, **8 GB RAM**, Node.js `>= 22`, pnpm `>= 9`, Docker Compose v2.
 - **Chạy Full Test Suite (Testcontainers + Playwright):** Khuyến nghị **16 GB RAM** trở lên.
 
 ### Cài đặt & Chạy Demo Cục bộ
+
 ```bash
 # 1. Cấu hình môi trường & cài phụ thuộc
 cp .env.example .env
@@ -65,29 +68,36 @@ pnpm dev:web
 
 Toàn bộ số đo dưới đây được chạy trên **Intel Core i9-9880H (16 logical CPUs), 16 GiB RAM, macOS Darwin 24.6.0, Node.js `v24.16.0`, PostgreSQL `16.15` Docker, Redis `7` Docker** với `app_rls_user` + `FORCE RLS` bật đầy đủ:
 
-| Hạng mục Kiểm chứng | Điều kiện Đo | Kết quả Đo Thực tế | Kịch bản / Báo cáo |
-|---|---|---|---|
-| **Bất biến `O(1)` SQL (GĐ3b)** | `100` vòng/cỡ tại `50`, `500`, `5.000` thành viên kênh | `sendMessage` **`6` SQL**, `sendThreadReply` **`7` SQL**, `editMessage` **`10` SQL**, `add/removeReaction` **`7` SQL**, `deleteMessage` **`8` SQL**, `getUnreadSummary` **`4` SQL** (giữ nguyên qua cả 3 cỡ; `sendMessage` tại 5.000 TV: `p50=7.729ms`, `p95=15.555ms`) | [baseline-rls.md](docs/05-quality/baseline-rls.md) |
-| **Kênh nóng 20 Senders × 100 Tin (`2.000` tin)** | Full-stack (`API + FORCE RLS + Relay + Gateway`), trước vs sau gộp single-CTE | Trước CTE: `157.17 msg/s`, ACK `p50=82.57ms`, `p95=328.74ms`. **Sau single-CTE:** **`205.09 msg/s` (+30.5%)**, ACK **`p50=69.78ms`, `p95=253.61ms`, `p99=374.29ms`** (`2000/2000` tới WS) | [ADR-0011](docs/03-architecture/adr/ADR-0011-channel-sequence-and-unread-accounting.md) |
-| **Gộp Hydrate Đa Gateway (`50` tin burst)** | Đo số lần gọi `/internal/v1/chat/messages*` | `2` Gateways: `100 -> 36` lần (`0.72/tin`, **-64%**). `4` Gateways: `200 -> 60` lần (`1.20/tin`, **-70%**) | [run-benchmark-gateway-hydrate.ts](scripts/run-benchmark-gateway-hydrate.ts) |
-| **Kiểm thử Tự động Toàn cục** | Unit + Integration Testcontainers + Playwright 2-User E2E | `test:unit` (4 files / 18 tests), `ci-rls-check` (`>= 14` bảng `workspace_id`), `tenant-isolation`, `chat-core` (10 tests), `chat-collab` (3 tests), Playwright E2E (3 specs) | [CHANGELOG.md](docs/08-project/CHANGELOG.md) |
+| Hạng mục Kiểm chứng                                         | Điều kiện Đo                                                                                       | Kết quả Đo Thực tế                                                                                                                                                                                                                                                                               | Kịch bản / Báo cáo                                                                      |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| **Bất biến `O(1)` SQL (GĐ3b→GĐ3c)**                         | `100` vòng/cỡ tại `50`, `500`, `5.000` thành viên kênh (kể cả khi bật trigger `member_count` GĐ3c) | `sendMessage` **`6` SQL** (`3` truy vấn nghiệp vụ + `3` tx control), `sendThreadReply` **`7` SQL**, `editMessage` **`10` SQL**, `add/removeReaction` **`7` SQL**, `deleteMessage` **`8` SQL**, `getUnreadSummary` **`4` SQL** (`sendMessage` tại 5.000 TV: `p50=7.729ms`, `p95=15.555ms`)        | [baseline-rls.md](docs/05-quality/baseline-rls.md)                                      |
+| **Kênh nóng 20 Senders × 100 Tin (`5` vòng lặp)**           | Full-stack (`API + FORCE RLS + Relay + Gateway`), tắt vs bật rate limit (`10 tin/5s`)              | **Tắt burst (`MAX=100k`):** **`283.81 msg/s`** (`[246.7..289.2]`), ACK `p50=50.16ms`, `p95=177.69ms`, WS E2E `p50=152.00ms`, `p95=285.27ms` (`postAck` Relay/Hydrate `~89ms`). **Bật (`10/5s`):** chặn đúng `300/500` lượt bằng `429` (`p50=16.28ms`)                                            | [ADR-0011](docs/03-architecture/adr/ADR-0011-channel-sequence-and-unread-accounting.md) |
+| **Đo tải đa mốc `100..1.000` WS trên kênh 5.000 TV (GĐ3c)** | 2 process tách biệt (Server + Driver), mỗi mốc lặp `3` lần × `60` tin broadcast + pull presence    | **`500/500` WS (`NFR-03`):** `100%` giao gói, WS E2E **`p95 = 174.32 ms` (`< 300 ms`)**, RSS `312.9 MiB`. **`800/800` WS:** `p95 = 243.78 ms`. **`1.000/1.000` WS:** `100%` giao gói, **`p95 = 328.08 ms`** do nghẽn CPU 1 core Event Loop (`94.2–98%`); Pull presence giữ **`7.97 ms` (`p95`)** | [load-test-report.md](docs/05-quality/load-test-report.md)                              |
+| **Gộp Hydrate Đa Gateway (`50` tin burst)**                 | Đo số lần gọi `/internal/v1/chat/messages*`                                                        | `2` Gateways: `100 -> 36` lần (`0.72/tin`, **-64%**). `4` Gateways: `200 -> 60` lần (`1.20/tin`, **-70%**)                                                                                                                                                                                       | [run-benchmark-gateway-hydrate.ts](scripts/run-benchmark-gateway-hydrate.ts)            |
+| **Kiểm thử Tự động Toàn cục**                               | Unit + Integration Testcontainers + Playwright E2E                                                 | `test:unit` (4 files / `20/20` passed), `test:integration` (7 files / `42/42` passed: `ci-rls-check`, `tenant-isolation`, `auth-workspace`, `chat-core`, `chat-collab`, `large-channel-gd3c`, `otel-outbox-trace`), Playwright E2E (`3/3` passed)                                                | [CHANGELOG.md](docs/08-project/CHANGELOG.md)                                            |
 
 ---
 
-## Showcase Giao diện (Chỗ đặt Ảnh / GIF Demo)
+## Showcase Giao diện & Kịch bản Quay GIF Demo
 
-> *Ghi chú: Chạy `pnpm dev:*` + `pnpm seed:demo` rồi chụp/quay màn hình trực tiếp các luồng dưới đây để đính kèm khi nộp CV/Portfolio.*
+> **Hướng dẫn tự quay nhanh 2 GIF/ảnh minh hoạ (2–3 phút):**
+>
+> 1. Bật hạ tầng & seed: `docker compose up -d --wait && pnpm build && pnpm db:migrate && pnpm seed:demo`
+> 2. Chạy `pnpm dev:api`, `pnpm dev:gateway`, `pnpm dev:worker`, `pnpm dev:web`.
+> 3. **Kịch bản GIF 1 — Chat Realtime, Thread, Reaction & Unread (`demo-chat-thread.gif`):** Mở 2 cửa sổ trình duyệt cạnh nhau (`alice.demo@nexushub.local` và `bob.demo@nexushub.local`, mật khẩu `nexushub demo passphrase`) vào `#general`, gửi tin từ Alice, Bob thấy ngay không reload, bấm Reply mở Thread Drawer + React emoji + chỉnh sửa/xoá tin và quan sát badge Unread/Mention trên Sidebar cập nhật tức thì.
+> 4. **Kịch bản GIF 2 — Silent TCP Drop & Reconnect Bù tin (`demo-reconnect-catchup.gif`):** Bật DevTools → Network → _Offline_ trên tab Bob, Alice gửi 3 tin nhắn liên tiếp, bật lại _Online_ trên tab Bob → quan sát Gateway heartbeat & `afterSeq` tự bù đủ 3 tin đúng thứ tự `seq` mà không trùng hoặc thiếu.
 
-- `[Screenshot / GIF Placeholder]`: **Realtime Chat & Thread Sidebar (`docs/02-design/assets/demo-chat-thread.png`)** — Hai trình duyệt Alice & Bob nhắn tin, thả reaction, mở Thread Drawer và cập nhật unread badge tức thì.
-- `[Screenshot / GIF Placeholder]`: **Silent Network Drop & Recovery (`docs/02-design/assets/demo-reconnect-catchup.gif`)** — Ngắt kết nối mạng, hiển thị nút *Gửi lại* và tự động bù tin theo `seq` khi mạng phục hồi.
+- `[Screenshot / GIF Placeholder]`: **Realtime Chat & Thread Sidebar (`docs/02-design/assets/demo-chat-thread.png`)**
+- `[Screenshot / GIF Placeholder]`: **Silent Network Drop & Recovery (`docs/02-design/assets/demo-reconnect-catchup.gif`)**
 
 ---
 
 ## Giới hạn Hiện tại & Lộ trình Tiếp theo
 
-- **Phạm vi chưa cài đặt ở GĐ3b (theo đúng lộ trình):**
-  - **GĐ3c:** Presence (Online/Typing debounce), tối ưu kênh rất lớn (`> 300` thành viên), đính kèm tệp qua MinIO Pre-signed POST + Virus Scan adapter (`ADR-0008`).
-  - **GĐ4 & GĐ5:** Trình soạn thảo cộng tác TipTap + Yjs CRDT (`Room Compaction`), Wiki verified/stale/archive, và Tìm kiếm toàn cục Meilisearch kèm ACL filter (`0ms` leak).
-  - **GĐ6:** Kiểm thử tải k6 đa người dùng, mTLS / short-lived token thay `INTERNAL_API_SECRET` tĩnh (`RSK-027`), step-up auth chống distributed brute-force (`RSK-028`).
-- **Trần vật lý kênh nóng đơn lẻ (`RSK-018`):** Một kênh đơn vẫn tuần tự hoá trên row `channel_sequences` (~`205 msg/s` trên phần cứng dev), được bảo vệ bằng rate limit `10 tin/5s` theo `(channel, user)`.
+- **Phạm vi GĐ3c (đã thu hẹp có chủ đích theo kế hoạch):**
+  - Đã hoàn tất **Chế độ Kênh lớn (`> 300` thành viên)**, topic subscription động theo kênh đang mở, **Pull Presence** cho kênh lớn vs TTL+debounce cho kênh nhỏ, **Backpressure `4008 SLOW_CONSUMER`**, fallback rate limit khi Redis lỗi, và đo tải đa mốc `100..1.000` WS.
+  - **Không cài đặt** Đính kèm tệp (MinIO / virus scan — `ADR-0008`) và Typing indicator trong đợt này.
+- **GĐ4 & GĐ5 (Kế tiếp):** Trình soạn thảo cộng tác TipTap + Yjs CRDT (`Room Compaction`), Wiki verified/stale/archive, và Tìm kiếm toàn cục Meilisearch kèm ACL filter (`0ms` leak).
+- **GĐ6 (Production Hardening):** Kiểm thử tải cụm **multi-Gateway (`≥ 2` node)** bằng k6 vượt mốc `1.000` WS (`RSK-001`, `RSK-008`), mTLS / short-lived token thay `INTERNAL_API_SECRET` tĩnh (`RSK-027`), step-up auth chống distributed brute-force (`RSK-028`).
+- **Trần vật lý kênh nóng đơn lẻ (`RSK-018`):** Một kênh đơn tuần tự hoá trên row `channel_sequences` (trung vị `283,81 msg/s` trên `i9-9880H` khi tắt burst, bảo vệ bằng rate limit `10 tin/5s`).
 - **Phân biệt môi trường CI:** Kết quả benchmark số hiệu năng đo trên phần cứng cục bộ; Workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) kiểm định tự động lint, typecheck, build, unit, integration (Testcontainers) và Playwright E2E.

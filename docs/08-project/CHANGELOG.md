@@ -2,6 +2,19 @@
 
 Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.0] — Giai đoạn 3c (Thu hẹp): Vá GĐ3b, Kênh lớn > 300 Thành viên & Đo tải Đa mốc (2026-11-30)
+### Fixed & Hardened (Bước 0: 5/5 Commit Khép GĐ3b)
+- `[Chat/Ordering]` Migration `0012_mutation_versions.sql`: bổ sung `edit_version` và `reaction_version` đơn điệu kèm `FOR UPDATE` khoá dòng khi sửa/reaction; nâng cấp `ChannelReorderBuffer` theo quy tắc **delete-wins** và chống reaction "ma" (kiểm chứng bằng 50 vòng xáo trộn thứ tự qua 2 Outbox Relay song song).
+- `[Gateway/Cache]` Gắn khoá epoch Redis `inv:msg:{wsId}:{chId}:{seq}` + Lua script `LUA_CONDITIONAL_CACHE_PUT` ngăn hydrate `batch-range` đang bay ghi đè bản sửa mới hơn hoặc tin đã xoá vào cache 5s (`fetchBatchAndCacheSafely` vẫn giữ dòng chảy `chat.message` cho viewer mới).
+- `[Security/Privacy]` Kiểm toán toàn bộ đường đọc tin đã xoá mềm (`getMessages`, `afterSeq`, `getThreadReplies` parent/items, Internal API, Gateway cache, `unread-summary`, danh sách kênh), redact triệt để `content`, `mentionChannel`, `mentionedUserIds`, `reactions`, ban hành [ADR-0012](../03-architecture/adr/ADR-0012-deleted-message-retention.md).
+- `[Perf/Benchmark]` Đo lại kênh nóng `5` vòng lặp mỗi cấu hình (`scripts/run-benchmark-hot-channel.ts`), phân tách ACK (`50.16ms` p50) vs Post-ACK Relay/Hydrate (`89.05ms` p50) giải thích trung thực vì sao WS E2E giữ ở `152.00ms` p50, và chứng minh rate limit `10 tin/5s` chặn chính xác `300/500` lượt vượt ngưỡng (`429` ở `16.28ms` p50).
+- `[Reliability/Security]` Nâng cấp `RateLimitService` fallback sang bộ nhớ cục bộ có trần `10.000` khoá (siết 50% ngưỡng cho login IP và chat send) khi Redis lỗi `ECONNREFUSED`, ban hành [ADR-0013](../03-architecture/adr/ADR-0013-rate-limit-redis-fallback.md).
+
+### Added & Verified (Bước 1–3: Kênh lớn, Pull Presence, Backpressure & Đo tải Thật)
+- `[DB/API]` Migration `0013_channel_member_counts.sql`: thêm `channels.member_count` duy trì bằng statement triggers; `checkChannelAccessInternal` trả `isLargeChannel` & `presenceMode` (`> 300`); bổ sung pull presence endpoint `GET /api/v1/workspaces/:wsId/channels/:chId/presence`.
+- `[Worker/Gateway]` Outbox Relay xuất sự kiện kênh theo topic hẹp `ws:{wsId}:ch:{chId}:events`; Gateway chỉ subscribe topic khi `0 -> 1` và unsubscribe khi `1 -> 0`, fan-out theo `channelSubscribers` (`O(active)`), pull-only presence cho kênh `> 300` vs debounced push `350ms` cho kênh `<= 300`, và ngắt backpressure `4008 SLOW_CONSUMER` không làm nghẽn client khoẻ.
+- `[Load Test/Docs]` Thực thi [run-load-test-gd3c.ts](../../scripts/run-load-test-gd3c.ts) đa mốc `100 / 300 / 500 / 800 / 1.000` WS (3 vòng/mốc) trên kênh `5.000` thành viên: đạt `500/500` (`p95 = 174.32ms`) & `800/800` (`p95 = 243.78ms`) và định vị rõ nghẽn CPU Event Loop đơn luồng ở `1.000/1.000` (`p95 = 328.08ms`); cập nhật [load-test-report.md](../05-quality/load-test-report.md), [capacity-assumptions.md](../03-architecture/capacity-assumptions.md), `RSK-001`/`RSK-008`, [code-tour-GD3c.md](../09-learning/code-tour-GD3c.md) và [GD3c-large-channel-review.md](./gate-reviews/GD3c-large-channel-review.md).
+
 ## [0.9.0] — Giai đoạn 3b: Chat Cộng tác & Hoàn thiện Độ tin cậy GĐ3a (2026-11-29)
 ### Added & Changed (Bước 0: 7/7 Commit Hoàn thiện GĐ3a)
 - `[Gateway/Hydrate]` Gộp hydrate theo lô `(workspaceId, channelId, dải seq)` qua `POST /internal/v1/chat/messages/batch-range` kèm Redis single-flight lock + cache 5s (giảm từ `100 -> 36` lần gọi trên 2 GW và `200 -> 60` lần trên 4 GW cho burst 50 tin).

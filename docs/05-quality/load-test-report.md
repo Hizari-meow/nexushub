@@ -38,7 +38,23 @@
 
 ---
 
-## 3. Kết luận Đã Sửa Sau Khi Tách CPU Gateway vs Driver Shards
+## 3. Đo lại Với Đúng Cấu hình Mặc định Triển khai (`poll=75ms`, `batch=50`, `rateLimit=10/5s`, `backpressure=256 KiB/200`)
+
+Cấu hình chi tiết chuẩn triển khai được ghi tại [deployment-guide.md §5](../04-operations/deployment-guide.md#5-giá-trị-cấu-hình-mặc-định-khi-triển-khai-production-defaults). Kết quả chạy lại toàn bộ 5 mốc (`3` vòng × `60` tin, `50` user gửi xen kẽ dưới trần `10 tin/5s` không chạm `429`):
+
+| Mốc WS | WS đạt được | Giao đủ (%) | WS E2E `p50` (ms) | WS E2E `p95` (ms) | WS E2E `p99` *(chỉ báo)* (ms) | Pull Presence `p95` (ms) | **Gateway CPU / EL `p95` / RSS** | Driver Max Shard CPU / EL `p95` |
+|---|---|---|---|---|---|---|---|---|
+| **100 WS** | `100` `[100..100]` | **`100%`** | `75,62` `[75,15..89,15]` | **`109,11`** `[103,79..152,19]` | `124,54` | `9,46` | `41,1%` / `16,61ms` / `190,6 MiB` | `13,8%` / `11,28ms` |
+| **300 WS** | `300` `[300..300]` | **`100%`** | `79,80` `[70,92..93,85]` | **`134,73`** `[109,63..153,83]` | `147,38` | `9,76` | `59,8%` / `26,90ms` / `240,7 MiB` | `26,6%` / `11,36ms` |
+| **500 WS** *(Mốc `NFR-03`)* | **`500`** `[500..500]` | **`100%`** | `93,56` `[91,76..105,17]` | **`149,53`** `[143,63..163,72]` | `174,08` | `7,79` | `70,1%` / `39,45ms` / `284,1 MiB` | `32,9%` / `11,15ms` |
+| **800 WS** | `800` `[800..800]` | **`100%`** | `215,28` `[210,55..241,74]` | **`313,17`** `[300,41..319,44]` | `360,42` | `7,43` | `75,8%` / `31,51ms` / `331,4 MiB` | `27,5%` / `11,17ms` |
+| **1.000 WS** | **`1000`** `[1000..1000]` | **`100%`** | `329,97` `[289,56..346,57]` | **`468,25`** `[422,28..496,88]` | `493,45` | `7,38` | `78,8%` / `11,62ms` / `344,9 MiB` | `29,5%` / `11,05ms` |
+
+*(Nhận xét: vì Worker có đánh thức tức thì `outbox:wakeup`, tăng `pollIntervalMs` từ `40 ms` lên mặc định `75 ms` giảm bớt tranh chấp DB idle và đạt `1.000/1.000` WS thành công cả 3/3 vòng, trong khi điểm gãy `p95 > 300 ms` vẫn nhất quán nằm giữa `500` WS (`149,53 ms`) và `800` WS (`313,17 ms`).)*
+
+---
+
+## 4. Kết luận Đã Sửa Sau Khi Tách CPU Gateway vs Driver Shards
 
 1. **Công cụ sinh tải KHÔNG phải cổ chai:** Khi chia ra `4` tiến trình Driver Shard (tối đa `250` WS/shard), CPU tối đa của từng shard chỉ ở mức **`24,9%–31,8%`** và Event Loop `p95` cực kỳ ổn định **`11,02–11,13 ms`**.
 2. **Tiến trình bão hoà CPU & tăng độ trễ chính là `Gateway` đơn lẻ:**
@@ -50,7 +66,7 @@
 
 ---
 
-## 4. Phạm vi CHƯA ĐO & Giả thuyết / Cách Kiểm chứng Ở GĐ6
+## 5. Phạm vi CHƯA ĐO & Giả thuyết / Cách Kiểm chứng Ở GĐ6
 
 | Hạng mục chưa đo | Trạng thái | Giả thuyết kỹ thuật | Cách kiểm chứng ở GĐ6 |
 |---|---|---|---|

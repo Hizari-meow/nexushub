@@ -7,6 +7,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import type { Redis } from "ioredis";
@@ -20,6 +21,7 @@ import {
   type UnreadChannelSummaryItem,
   type WorkspaceRole,
 } from "@nexushub/shared";
+import { RateLimitService } from "../auth/rate-limit.service.js";
 import { DatabaseService } from "../database/database.service.js";
 import { API_REDIS } from "../health/health.constants.js";
 
@@ -59,10 +61,15 @@ const MESSAGE_SELECT_COLS = `
 
 @Injectable()
 export class ChatService {
+  private readonly fallbackRateLimiter: RateLimitService;
+
   constructor(
     @Inject(DatabaseService) private readonly dbService: DatabaseService,
     @Inject(API_REDIS) private readonly redis: Redis,
-  ) {}
+    @Optional() @Inject(RateLimitService) rateLimitService?: RateLimitService,
+  ) {
+    this.fallbackRateLimiter = rateLimitService ?? new RateLimitService(redis);
+  }
 
   private async lookupIdempotency(
     workspaceId: string,
@@ -193,15 +200,19 @@ export class ChatService {
     const rateMax = Number(process.env.CHAT_RATE_LIMIT_MAX ?? 10);
     const rateWindowSec = Number(process.env.CHAT_RATE_LIMIT_WINDOW_SEC ?? 5);
     const rateKey = `ratelimit:chat:send:${input.workspaceId}:${input.channelId}:${input.senderId}`;
-    const currentCount = await this.redis.incr(rateKey);
-    if (currentCount === 1) {
-      await this.redis.expire(rateKey, rateWindowSec);
-    }
-    if (currentCount > rateMax) {
+    const rl = await this.fallbackRateLimiter.consumeFixedWindow({
+      key: rateKey,
+      max: rateMax,
+      windowSec: rateWindowSec,
+      degradedMax: Math.min(rateMax, Math.max(3, Math.floor(rateMax / 2))),
+    });
+    if (!rl.allowed) {
       throw new HttpException(
         {
           code: ErrorCode.RATE_LIMITED,
-          message: `Bạn gửi tin nhắn quá nhanh (tối đa ${rateMax} tin/${rateWindowSec}s trong kênh này)`,
+          message: `Bạn gửi tin nhắn quá nhanh (tối đa ${rl.limit} tin/${rateWindowSec}s trong kênh này)`,
+          retryAfterSeconds: rl.retryAfterSeconds,
+          degraded: rl.degraded,
         },
         HttpStatus.TOO_MANY_REQUESTS,
       );

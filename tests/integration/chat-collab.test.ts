@@ -1270,4 +1270,75 @@ describe("GD3b Collaboration Integration (Edit/Delete, Threads, Reactions, Menti
       bobConn.ws.close();
     }
   });
+
+  it("falls back to stricter in-memory chat rate limit during Redis outage and returns 429 cleanly", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "redis-fallback-test", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    const prevMax = process.env.CHAT_RATE_LIMIT_MAX;
+    process.env.CHAT_RATE_LIMIT_MAX = "8";
+
+    const origIncr = apiRedis.incr.bind(apiRedis);
+    const incrSpy = vi
+      .spyOn(apiRedis, "incr")
+      .mockRejectedValue(new Error("connect ECONNREFUSED 127.0.0.1:6382"));
+
+    try {
+      // degradedMax = floor(8 / 2) = 4 tin được phép trong cửa sổ 5s; tin thứ 5 bị chặn 429 sạch sẽ (không 500)
+      for (let i = 1; i <= 4; i++) {
+        const okRes = await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+            body: JSON.stringify({
+              content: `degraded-ok-${i}`,
+              clientMessageId: crypto.randomUUID(),
+            }),
+          },
+        );
+        expect(okRes.status).toBe(201);
+      }
+
+      const throttledRes = await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "degraded-should-429",
+            clientMessageId: crypto.randomUUID(),
+          }),
+        },
+      );
+      expect(throttledRes.status).toBe(429);
+      const errBody = (await throttledRes.json()) as { code: string; degraded?: boolean };
+      expect(errBody.code).toBe("RATE_LIMITED");
+      expect(errBody.degraded).toBe(true);
+
+      // Khi Redis phục hồi, gửi lại được bình thường trên Redis thật
+      incrSpy.mockImplementation(origIncr);
+      const recoveredRes = await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "redis-recovered-ok",
+            clientMessageId: crypto.randomUUID(),
+          }),
+        },
+      );
+      expect(recoveredRes.status).toBe(201);
+    } finally {
+      incrSpy.mockRestore();
+      if (prevMax === undefined) delete process.env.CHAT_RATE_LIMIT_MAX;
+      else process.env.CHAT_RATE_LIMIT_MAX = prevMax;
+    }
+  });
 });

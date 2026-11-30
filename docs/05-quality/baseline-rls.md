@@ -113,3 +113,18 @@ Mỗi lần ghi (`baseline-rls-multiscale`) thực hiện tuần tự **7 câu l
 | `deleteMessage` | `8` | `8` | `8` | — |
 | `markChannelRead` | `6` | `6` | `6` | — |
 | `getUnreadSummary` | `4` | `4` | `4` | — |
+
+---
+
+## 6. Bổ sung Đo Lặp Kênh Nóng Full-Stack (`5` vòng/cấu hình — GĐ3c Bước 0)
+
+- **Lệnh thực thi:** `node --experimental-strip-types scripts/run-benchmark-hot-channel.ts`
+- **Công cụ sinh tải & topo chạy chung:** 20 async `fetch` loops trong Node.js chạy chung 1 tiến trình với API (`NestJS/Fastify`), Outbox Relay Worker (`poll = 40 ms`), và WS Gateway (`hydrateBatch = 15 ms`) trên cùng máy macOS (`Intel i9-9880H`, `16 GiB RAM`, Node `v24.16.0`) cùng PostgreSQL `16.15` + Redis `7` Docker. Chi phí context-switch event loop và gom lô nội bộ làm tăng độ trễ post-ACK.
+- **Kết quả đo (`5` vòng lặp mỗi cấu hình — trung vị `[min .. max]`):**
+
+| Cấu hình Rate Limit | Lý do cấu hình | Accepted / 429 | Thông lượng (`msg/s`) | HTTP ACK `p50 / p95 / p99` (ms) | WS E2E `p50 / p95 / p99` (ms) | Post-ACK `p50 / p95` (ms) |
+|---|---|---|---|---|---|---|
+| **Tắt trần burst** (`MAX=100000`, `WIN=5s`) | Cô lập trần khoá dòng `channel_sequences` với 20 senders × 100 tin/vòng | `2000 / 0` | **`283,81`** `[246,70 .. 289,21]` | `50,16` `[48,52..54,18]` / `177,69` `[172,62..200,58]` / `260,30` `[256,21..336,17]` | `152,00` `[150,37..167,70]` / `285,27` `[276,82..327,82]` / `373,44` `[365,42..442,29]` | `89,05` `[83,19..101,64]` / `145,90` `[145,08..163,54]` |
+| **Bật rate limit chuẩn** (`MAX=10`, `WIN=5s`) | Kiểm chứng chặn burst 20 senders × 25 lượt/vòng tại Redis trước khi chạm DB | `200 / 300` (`min=max`) | **`208,94`** `[168,91 .. 217,36]` | `50,83` `[43,46..55,25]` / `169,80` `[147,11..232,42]` / `270,60` `[185,86..403,64]` (`429`: `16,28 / 23,75 ms`) | `156,98` `[139,87..197,51]` / `273,10` `[250,07..378,65]` / `393,68` `[298,09..543,73]` | `94,79` `[73,01..138,40]` / `167,07` `[151,03..180,89]` |
+
+- **Kết luận trung thực về WS E2E:** Dù single-CTE giúp ACK giảm rõ rệt (`82,57 -> 50,16 ms`), độ trễ WS E2E (`114 -> 158 ms` ở đơn vòng GĐ3b, `152,00 ms` trung vị 5 vòng) **không** cải thiện tương ứng vì chặng **Post-ACK Delivery** (`~89 ms` ở `p50`) nằm ở Outbox Worker polling (`40 ms`) + Gateway hydrate batch (`15 ms`) + Internal API round-trip và tranh chấp 1 event loop khi chạy gộp tiến trình. Rate limit `10 tin/5s` chặn chính xác `300/500` lượt vượt ngưỡng với `429` phản hồi ở `16,28 ms` (`p50`) mà không làm tăng tải khoá DB.

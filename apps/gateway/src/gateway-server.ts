@@ -4,10 +4,14 @@ import { jwtVerify } from "jose";
 import type { Redis } from "ioredis";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import {
+  PRESENCE_DEBOUNCE_MS,
+  PRESENCE_TTL_SECONDS,
   WS_HEARTBEAT_INTERVAL_MS,
   WsChannelSubscribeSchema,
+  WsChannelUnsubscribeSchema,
   WsChatSendPayloadSchema,
   WsEnvelopeSchema,
+  WsPresenceChannelSchema,
   type ChatMessageItem,
   type WorkspaceRole,
 } from "@nexushub/shared";
@@ -31,6 +35,8 @@ interface AuthenticatedSocketState {
   authenticated: boolean;
   earlyQueue: RawData[];
   subscribedChannels: Set<string>;
+  pendingSendCount: number;
+  slowConsumerClosed: boolean;
 }
 
 function resolveJwtSecret(): Uint8Array {
@@ -79,6 +85,10 @@ export function createGatewayServer(deps: {
   internalApiSecret?: string;
   heartbeatIntervalMs?: number;
   channelRevalidateIntervalMs?: number;
+  maxSocketBufferedBytes?: number;
+  maxPendingSendFrames?: number;
+  presenceDebounceMs?: number;
+  presenceTtlSeconds?: number;
 }) {
   const secretKey = resolveJwtSecret();
   const graceSeconds = deps.expiryGraceSeconds ?? 60;
@@ -89,6 +99,17 @@ export function createGatewayServer(deps: {
   const revalidateMs =
     deps.channelRevalidateIntervalMs ??
     Number(process.env.WS_CHANNEL_REVALIDATE_INTERVAL_MS ?? 30_000);
+  const maxBufferedBytes =
+    deps.maxSocketBufferedBytes ?? Number(process.env.WS_MAX_BUFFERED_BYTES ?? 256 * 1024);
+  const maxPendingFrames =
+    deps.maxPendingSendFrames ?? Number(process.env.WS_MAX_PENDING_FRAMES ?? 200);
+  const presenceDebounceMs = deps.presenceDebounceMs ?? PRESENCE_DEBOUNCE_MS;
+  const presenceTtlSeconds = deps.presenceTtlSeconds ?? PRESENCE_TTL_SECONDS;
+  const channelSubscribers = new Map<string, Set<AuthenticatedSocketState>>();
+  const channelPresenceMode = new Map<string, "push" | "pull">();
+  const presenceDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const workspaceConnCounts = new Map<string, number>();
+  let slowConsumerDisconnects = 0;
   const allowedOrigins =
     deps.allowedOrigins ??
     (process.env.ALLOWED_WS_ORIGINS ?? "http://127.0.0.1:3005,http://localhost:3005")
@@ -133,32 +154,171 @@ export function createGatewayServer(deps: {
   const subscribedTopics = new Set<string>();
   const dedupeCache = new Set<string>();
   const localMsgCache = new Map<string, { item: ChatMessageItem; expiresAt: number }>();
+  const invalidationEpochs = new Map<string, number>();
+  const deletedCacheKeys = new Set<string>();
   const hydrateQueues = new Map<string, Set<number>>();
   const hydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const hydrateInFlight = new Map<string, Promise<Map<number, ChatMessageItem>>>();
   let redisSubHadDisconnect = false;
 
+  const LUA_CONDITIONAL_CACHE_PUT = `
+    local curInv = redis.call("GET", KEYS[2]) or "0"
+    if curInv ~= ARGV[1] then
+      return 0
+    end
+    redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
+    return 1
+  `;
+
   function cacheKeyFor(wsId: string, chId: string, seq: number): string {
     return `cache:msg:${wsId}:${chId}:${seq}`;
   }
 
-  function putLocalCache(wsId: string, chId: string, item: ChatMessageItem): void {
+  function invKeyFor(wsId: string, chId: string, seq: number): string {
+    return `inv:msg:${wsId}:${chId}:${seq}`;
+  }
+
+  async function bumpCacheInvalidation(
+    wsId: string,
+    chId: string,
+    seq: number,
+    markDeleted: boolean,
+  ): Promise<void> {
+    const k = cacheKeyFor(wsId, chId, seq);
+    invalidationEpochs.set(k, (invalidationEpochs.get(k) ?? 0) + 1);
+    if (invalidationEpochs.size > 10_000) {
+      const oldest = invalidationEpochs.keys().next().value;
+      if (oldest) invalidationEpochs.delete(oldest);
+    }
+    if (markDeleted) {
+      deletedCacheKeys.add(k);
+      if (deletedCacheKeys.size > 10_000) {
+        const oldest = deletedCacheKeys.values().next().value;
+        if (oldest) deletedCacheKeys.delete(oldest);
+      }
+    }
+    localMsgCache.delete(k);
+    const pipe = deps.redis.pipeline();
+    pipe.incr(invKeyFor(wsId, chId, seq));
+    pipe.expire(invKeyFor(wsId, chId, seq), 60);
+    pipe.del(k);
+    await pipe.exec().catch(() => undefined);
+  }
+
+  function putLocalCache(
+    wsId: string,
+    chId: string,
+    item: ChatMessageItem,
+    expectedLocalEpoch?: number,
+  ): boolean {
     const k = cacheKeyFor(wsId, chId, item.seq);
+    // Không bao giờ cache tin đã bị xoá mềm
+    if (item.deletedAt || deletedCacheKeys.has(k)) {
+      localMsgCache.delete(k);
+      return false;
+    }
+    // Từ chối ghi đè nếu có mutation chen ngang trong lúc hydrate đang bay
+    if (
+      expectedLocalEpoch !== undefined &&
+      (invalidationEpochs.get(k) ?? 0) !== expectedLocalEpoch
+    ) {
+      return false;
+    }
+    const existing = localMsgCache.get(k);
+    if (existing) {
+      if (existing.item.deletedAt) return false;
+      if ((existing.item.editVersion ?? 0) > (item.editVersion ?? 0)) return false;
+      if ((existing.item.reactionVersion ?? 0) > (item.reactionVersion ?? 0)) return false;
+    }
     localMsgCache.set(k, { item, expiresAt: Date.now() + 5_000 });
     if (localMsgCache.size > 5_000) {
       const oldest = localMsgCache.keys().next().value;
       if (oldest) localMsgCache.delete(oldest);
     }
+    return true;
   }
 
   function getLocalCache(wsId: string, chId: string, seq: number): ChatMessageItem | null {
-    const entry = localMsgCache.get(cacheKeyFor(wsId, chId, seq));
+    const k = cacheKeyFor(wsId, chId, seq);
+    if (deletedCacheKeys.has(k)) return null;
+    const entry = localMsgCache.get(k);
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) {
-      localMsgCache.delete(cacheKeyFor(wsId, chId, seq));
+      localMsgCache.delete(k);
+      return null;
+    }
+    if (entry.item.deletedAt) {
+      localMsgCache.delete(k);
       return null;
     }
     return entry.item;
+  }
+
+  async function fetchBatchAndCacheSafely(
+    wsId: string,
+    channelId: string,
+    targetSeqs: number[],
+    fetched: Map<number, ChatMessageItem>,
+  ): Promise<void> {
+    if (targetSeqs.length === 0) return;
+    const localEpochBefore = new Map<number, number>();
+    for (const s of targetSeqs) {
+      localEpochBefore.set(s, invalidationEpochs.get(cacheKeyFor(wsId, channelId, s)) ?? 0);
+    }
+    const invKeys = targetSeqs.map((s) => invKeyFor(wsId, channelId, s));
+    const redisInvBeforeRaw = await deps.redis
+      .mget(...invKeys)
+      .catch(() => invKeys.map(() => null));
+    const redisInvBefore = new Map<number, string>();
+    targetSeqs.forEach((s, idx) => {
+      redisInvBefore.set(s, redisInvBeforeRaw[idx] ?? "0");
+    });
+
+    const fetchMin = Math.min(...targetSeqs);
+    const fetchMax = Math.max(...targetSeqs);
+    const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-internal-secret": internalSecret,
+      },
+      body: JSON.stringify({
+        workspaceId: wsId,
+        channelId,
+        minSeq: fetchMin,
+        maxSeq: fetchMax,
+      }),
+    });
+    if (!res.ok) return;
+
+    const data = (await res.json()) as { items: ChatMessageItem[] };
+    for (const item of data.items) {
+      const k = cacheKeyFor(wsId, channelId, item.seq);
+      const epochBefore = localEpochBefore.get(item.seq) ?? 0;
+      const localChanged = (invalidationEpochs.get(k) ?? 0) !== epochBefore;
+      // Luôn trả item về WS để không rớt chat.message gốc;
+      // chỉ chặn ghi đè vào cache 5s nếu tin đã bị xoá hoặc có mutation chen ngang trong lúc bay
+      fetched.set(item.seq, item);
+      if (localChanged || deletedCacheKeys.has(k) || item.deletedAt) {
+        if (item.deletedAt) deletedCacheKeys.add(k);
+        localMsgCache.delete(k);
+        continue;
+      }
+
+      putLocalCache(wsId, channelId, item, epochBefore);
+      const expectedRedisInv = redisInvBefore.get(item.seq) ?? "0";
+      await deps.redis
+        .eval(
+          LUA_CONDITIONAL_CACHE_PUT,
+          2,
+          k,
+          invKeyFor(wsId, channelId, item.seq),
+          expectedRedisInv,
+          JSON.stringify(item),
+          "5",
+        )
+        .catch(() => undefined);
+    }
   }
 
   async function hydrateRangeCoalesced(
@@ -236,31 +396,7 @@ export function createGatewayServer(deps: {
               });
 
               if (uncached.length > 0) {
-                const fetchMin = Math.min(...uncached);
-                const fetchMax = Math.max(...uncached);
-                const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
-                  method: "POST",
-                  headers: {
-                    "content-type": "application/json",
-                    "x-internal-secret": internalSecret,
-                  },
-                  body: JSON.stringify({
-                    workspaceId: wsId,
-                    channelId,
-                    minSeq: fetchMin,
-                    maxSeq: fetchMax,
-                  }),
-                });
-                if (res.ok) {
-                  const data = (await res.json()) as { items: ChatMessageItem[] };
-                  const pipe = deps.redis.pipeline();
-                  for (const item of data.items) {
-                    fetched.set(item.seq, item);
-                    putLocalCache(wsId, channelId, item);
-                    pipe.set(cacheKeyFor(wsId, channelId, item.seq), JSON.stringify(item), "EX", 5);
-                  }
-                  await pipe.exec().catch(() => undefined);
-                }
+                await fetchBatchAndCacheSafely(wsId, channelId, uncached, fetched);
               }
               stillMissing.length = 0;
             } finally {
@@ -294,31 +430,7 @@ export function createGatewayServer(deps: {
 
         // Fallback cuối cùng nếu giữ lock hết số lần thử mà vẫn còn seq chưa lấy được
         if (stillMissing.length > 0) {
-          const fetchMin = Math.min(...stillMissing);
-          const fetchMax = Math.max(...stillMissing);
-          const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-internal-secret": internalSecret,
-            },
-            body: JSON.stringify({
-              workspaceId: wsId,
-              channelId,
-              minSeq: fetchMin,
-              maxSeq: fetchMax,
-            }),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as { items: ChatMessageItem[] };
-            const pipe = deps.redis.pipeline();
-            for (const item of data.items) {
-              fetched.set(item.seq, item);
-              putLocalCache(wsId, channelId, item);
-              pipe.set(cacheKeyFor(wsId, channelId, item.seq), JSON.stringify(item), "EX", 5);
-            }
-            await pipe.exec().catch(() => undefined);
-          }
+          await fetchBatchAndCacheSafely(wsId, channelId, stillMissing, fetched);
         }
       }
       return fetched;
@@ -346,12 +458,9 @@ export function createGatewayServer(deps: {
     hydrateQueues.delete(qKey);
 
     const seqs = Array.from(seqSet).sort((a, b) => a - b);
-    const targets = Array.from(connections).filter(
-      (c) =>
-        c.authenticated &&
-        c.workspaceId === wsId &&
-        c.subscribedChannels.has(channelId) &&
-        c.ws.readyState === c.ws.OPEN,
+    const chKey = `${wsId}:${channelId}`;
+    const targets = Array.from(channelSubscribers.get(chKey) ?? []).filter(
+      (c) => c.authenticated && !c.slowConsumerClosed && c.ws.readyState === c.ws.OPEN,
     );
     if (targets.length === 0) return;
 
@@ -361,8 +470,213 @@ export function createGatewayServer(deps: {
       if (!fullMessage) continue;
       for (const target of targets) {
         if (!target.subscribedChannels.has(channelId)) continue;
-        sendEnvelope(target.ws, "chat.message", fullMessage as unknown as Record<string, unknown>);
+        sendSocketEnvelope(
+          target,
+          "chat.message",
+          fullMessage as unknown as Record<string, unknown>,
+        );
       }
+    }
+  }
+
+  function channelSubKey(wsId: string, channelId: string): string {
+    return `${wsId}:${channelId}`;
+  }
+
+  function channelEventsTopic(wsId: string, channelId: string): string {
+    return `ws:${wsId}:ch:${channelId}:events`;
+  }
+
+  function getChannelTargets(wsId: string, channelId: string): AuthenticatedSocketState[] {
+    const subs = channelSubscribers.get(channelSubKey(wsId, channelId));
+    if (!subs || subs.size === 0) return [];
+    return Array.from(subs).filter(
+      (c) => c.authenticated && !c.slowConsumerClosed && c.ws.readyState === c.ws.OPEN,
+    );
+  }
+
+  function clearPresenceDebounce(chKey: string): void {
+    const timer = presenceDebounceTimers.get(chKey);
+    if (timer) {
+      clearTimeout(timer);
+      presenceDebounceTimers.delete(chKey);
+    }
+  }
+
+  function removeChannelSubscriptionSync(
+    conn: AuthenticatedSocketState,
+    channelId: string,
+  ): boolean {
+    if (!conn.subscribedChannels.delete(channelId)) return false;
+    const chKey = channelSubKey(conn.workspaceId, channelId);
+    const subs = channelSubscribers.get(chKey);
+    if (!subs) return false;
+    subs.delete(conn);
+    if (subs.size === 0) {
+      channelSubscribers.delete(chKey);
+      clearPresenceDebounce(chKey);
+      return true;
+    }
+    return false;
+  }
+
+  function removeAllSubscriptionsSync(conn: AuthenticatedSocketState): string[] {
+    const emptyChannels: string[] = [];
+    for (const chId of Array.from(conn.subscribedChannels)) {
+      if (removeChannelSubscriptionSync(conn, chId)) {
+        emptyChannels.push(chId);
+      }
+    }
+    return emptyChannels;
+  }
+
+  function sendSocketEnvelope(
+    target: AuthenticatedSocketState,
+    type: string,
+    payload: Record<string, unknown>,
+  ): boolean {
+    if (target.slowConsumerClosed || target.ws.readyState !== target.ws.OPEN) {
+      return false;
+    }
+    const buffered = target.ws.bufferedAmount;
+    if (
+      buffered > maxBufferedBytes ||
+      (buffered > 0 && target.pendingSendCount >= maxPendingFrames)
+    ) {
+      target.slowConsumerClosed = true;
+      slowConsumerDisconnects += 1;
+      deps.logger.warn(
+        {
+          userId: target.userId,
+          workspaceId: target.workspaceId,
+          bufferedAmount: target.ws.bufferedAmount,
+          pendingSendCount: target.pendingSendCount,
+        },
+        "Disconnecting slow WebSocket consumer due to backpressure threshold",
+      );
+      const emptyChannels = removeAllSubscriptionsSync(target);
+      void unsubscribeChannelTopics(target.workspaceId, emptyChannels);
+      target.ws.close(4008, "SLOW_CONSUMER");
+      setTimeout(() => {
+        if (target.ws.readyState !== target.ws.CLOSED) {
+          target.ws.terminate();
+        }
+      }, 100).unref();
+      return false;
+    }
+
+    const frame = JSON.stringify({
+      v: 1,
+      type,
+      id: crypto.randomUUID(),
+      ts: new Date().toISOString(),
+      payload,
+    });
+    target.pendingSendCount += 1;
+    target.ws.send(frame, () => {
+      target.pendingSendCount = Math.max(0, target.pendingSendCount - 1);
+    });
+    return true;
+  }
+
+  async function unsubscribeChannelTopics(wsId: string, channelIds: string[]): Promise<void> {
+    for (const chId of channelIds) {
+      const topic = channelEventsTopic(wsId, chId);
+      if (subscribedTopics.delete(topic)) {
+        await deps.redisSub.unsubscribe(topic).catch(() => undefined);
+      }
+    }
+  }
+
+  function schedulePresencePushBroadcast(wsId: string, channelId: string): void {
+    const chKey = channelSubKey(wsId, channelId);
+    if (channelPresenceMode.get(chKey) !== "push") return;
+    if (presenceDebounceTimers.has(chKey)) return;
+
+    const timer = setTimeout(() => {
+      presenceDebounceTimers.delete(chKey);
+      void (async () => {
+        if (channelPresenceMode.get(chKey) !== "push") return;
+        const targets = getChannelTargets(wsId, channelId);
+        if (targets.length === 0) return;
+
+        const pKey = `presence:ch:${channelId}`;
+        const now = Date.now();
+        await deps.redis.zremrangebyscore(pKey, "-inf", now).catch(() => 0);
+        const [onlineCount, sampleUserIds] = await Promise.all([
+          deps.redis.zcard(pKey).catch(() => 0),
+          deps.redis.zrange(pKey, 0, 49).catch(() => []),
+        ]);
+        for (const t of targets) {
+          sendSocketEnvelope(t, "presence.update", {
+            channelId,
+            mode: "push",
+            onlineCount,
+            userIds: sampleUserIds,
+          });
+        }
+      })().catch(() => undefined);
+    }, presenceDebounceMs);
+    presenceDebounceTimers.set(chKey, timer);
+  }
+
+  async function touchPresence(
+    conn: AuthenticatedSocketState,
+    channelId: string,
+    mode: "push" | "pull",
+  ): Promise<void> {
+    const chKey = channelSubKey(conn.workspaceId, channelId);
+    channelPresenceMode.set(chKey, mode);
+    const pKey = `presence:ch:${channelId}`;
+    const expiresAt = Date.now() + presenceTtlSeconds * 1000;
+    await deps.redis.zadd(pKey, expiresAt, conn.userId).catch(() => 0);
+    await deps.redis.expire(pKey, presenceTtlSeconds + 15).catch(() => 0);
+    if (mode === "push") {
+      schedulePresencePushBroadcast(conn.workspaceId, channelId);
+    }
+  }
+
+  async function addChannelSubscription(
+    conn: AuthenticatedSocketState,
+    channelId: string,
+    presenceMode: "push" | "pull",
+  ): Promise<void> {
+    conn.subscribedChannels.add(channelId);
+    const chKey = channelSubKey(conn.workspaceId, channelId);
+    let subs = channelSubscribers.get(chKey);
+    const wasEmpty = !subs || subs.size === 0;
+    if (!subs) {
+      subs = new Set();
+      channelSubscribers.set(chKey, subs);
+    }
+    subs.add(conn);
+
+    if (wasEmpty) {
+      const topic = channelEventsTopic(conn.workspaceId, channelId);
+      if (!subscribedTopics.has(topic)) {
+        subscribedTopics.add(topic);
+        await deps.redisSub.subscribe(topic);
+      }
+    }
+    await touchPresence(conn, channelId, presenceMode);
+  }
+
+  async function removeChannelSubscription(
+    conn: AuthenticatedSocketState,
+    channelId: string,
+  ): Promise<void> {
+    const empty = removeChannelSubscriptionSync(conn, channelId);
+    if (empty) {
+      await unsubscribeChannelTopics(conn.workspaceId, [channelId]);
+    }
+    const chKey = channelSubKey(conn.workspaceId, channelId);
+    const subs = channelSubscribers.get(chKey);
+    const userStillHere = subs ? Array.from(subs).some((s) => s.userId === conn.userId) : false;
+    if (!userStillHere) {
+      await deps.redis.zrem(`presence:ch:${channelId}`, conn.userId).catch(() => 0);
+    }
+    if (!empty && channelPresenceMode.get(chKey) === "push") {
+      schedulePresencePushBroadcast(conn.workspaceId, channelId);
     }
   }
 
@@ -378,11 +692,24 @@ export function createGatewayServer(deps: {
   }
 
   async function ensureWorkspaceSubscribed(workspaceId: string): Promise<void> {
-    for (const topic of [`ws:${workspaceId}:ctrl`, `ws:${workspaceId}:events`]) {
-      if (!subscribedTopics.has(topic)) {
-        subscribedTopics.add(topic);
-        await deps.redisSub.subscribe(topic);
+    workspaceConnCounts.set(workspaceId, (workspaceConnCounts.get(workspaceId) ?? 0) + 1);
+    const ctrlTopic = `ws:${workspaceId}:ctrl`;
+    if (!subscribedTopics.has(ctrlTopic)) {
+      subscribedTopics.add(ctrlTopic);
+      await deps.redisSub.subscribe(ctrlTopic);
+    }
+  }
+
+  async function releaseWorkspaceSubscription(workspaceId: string): Promise<void> {
+    const next = Math.max(0, (workspaceConnCounts.get(workspaceId) ?? 1) - 1);
+    if (next === 0) {
+      workspaceConnCounts.delete(workspaceId);
+      const ctrlTopic = `ws:${workspaceId}:ctrl`;
+      if (subscribedTopics.delete(ctrlTopic)) {
+        await deps.redisSub.unsubscribe(ctrlTopic).catch(() => undefined);
       }
+    } else {
+      workspaceConnCounts.set(workspaceId, next);
     }
   }
 
@@ -415,7 +742,7 @@ export function createGatewayServer(deps: {
             if (typeof fullSeqs[ch] === "number") scoped[ch] = fullSeqs[ch];
           }
           if (Object.keys(scoped).length > 0) {
-            sendEnvelope(conn.ws, "ws.heartbeat", { channelSeqs: scoped });
+            sendSocketEnvelope(conn, "ws.heartbeat", { channelSeqs: scoped });
           }
         }
       } catch {
@@ -471,8 +798,8 @@ export function createGatewayServer(deps: {
                 continue;
               }
               if (parsed.payload.reason === "CHANNEL_ACCESS_REVOKED" && parsed.payload.channelId) {
-                conn.subscribedChannels.delete(parsed.payload.channelId);
-                if (conn.ws.readyState === conn.ws.OPEN) {
+                await removeChannelSubscription(conn, parsed.payload.channelId);
+                if (conn.ws.readyState === conn.ws.OPEN && !conn.slowConsumerClosed) {
                   conn.ws.send(JSON.stringify(parsed));
                 }
                 continue;
@@ -515,13 +842,7 @@ export function createGatewayServer(deps: {
               return;
             }
 
-            const targetsExist = Array.from(connections).some(
-              (c) =>
-                c.authenticated &&
-                c.workspaceId === wsId &&
-                c.subscribedChannels.has(channelId) &&
-                c.ws.readyState === c.ws.OPEN,
-            );
+            const targetsExist = getChannelTargets(wsId, channelId).length > 0;
             if (!targetsExist) return;
 
             const qKey = `${wsId}:${channelId}`;
@@ -553,18 +874,15 @@ export function createGatewayServer(deps: {
             dedupeCache.add(evtDedupeKey);
           }
 
-          // Vô hiệu hoá cache ngắn khi tin nhắn thay đổi
-          localMsgCache.delete(cacheKeyFor(wsId, channelId, seq));
-          await deps.redis.del(cacheKeyFor(wsId, channelId, seq)).catch(() => undefined);
-
-          const targets = Array.from(connections).filter(
-            (c) =>
-              c.authenticated &&
-              c.workspaceId === wsId &&
-              c.subscribedChannels.has(channelId) &&
-              c.ws.readyState === c.ws.OPEN,
+          // Vô hiệu hoá cache ngắn khi tin nhắn thay đổi (kèm invalidation epoch chống hydrate đang bay ghi đè)
+          await bumpCacheInvalidation(
+            wsId,
+            channelId,
+            seq,
+            evt.eventType === "chat.message_deleted",
           );
-          if (targets.length === 0) return;
+
+          const targets = getChannelTargets(wsId, channelId);
 
           if (evt.eventType === "chat.message_updated") {
             const res = await fetch(
@@ -574,9 +892,10 @@ export function createGatewayServer(deps: {
             if (!res.ok) return;
             const updatedItem = (await res.json()) as ChatMessageItem;
             putLocalCache(wsId, channelId, updatedItem);
+            if (targets.length === 0) return;
             for (const target of targets) {
-              sendEnvelope(
-                target.ws,
+              sendSocketEnvelope(
+                target,
                 "chat.message_updated",
                 updatedItem as unknown as Record<string, unknown>,
               );
@@ -584,14 +903,16 @@ export function createGatewayServer(deps: {
             return;
           }
 
+          if (targets.length === 0) return;
+
           if (
             evt.eventType === "chat.message_deleted" ||
             evt.eventType === "chat.reaction_added" ||
             evt.eventType === "chat.reaction_removed"
           ) {
             for (const target of targets) {
-              sendEnvelope(
-                target.ws,
+              sendSocketEnvelope(
+                target,
                 evt.eventType,
                 evt.payload as unknown as Record<string, unknown>,
               );
@@ -665,7 +986,7 @@ export function createGatewayServer(deps: {
     if (env.type === "channel.subscribe") {
       const subParsed = WsChannelSubscribeSchema.safeParse(env.payload);
       if (!subParsed.success) {
-        sendEnvelope(conn.ws, "ws.error", { code: "INVALID_SUBSCRIBE" });
+        sendSocketEnvelope(conn, "ws.error", { code: "INVALID_SUBSCRIBE" });
         return;
       }
       const { channelId } = subParsed.data;
@@ -675,25 +996,81 @@ export function createGatewayServer(deps: {
           { headers: { "x-internal-secret": internalSecret } },
         );
         if (!accessRes.ok) {
-          sendEnvelope(conn.ws, "ws.error", { code: "CHANNEL_ACCESS_DENIED", channelId });
+          sendSocketEnvelope(conn, "ws.error", { code: "CHANNEL_ACCESS_DENIED", channelId });
           return;
         }
         const accessJson = (await accessRes.json()) as {
           allowed: boolean;
           currentLastSeq: number;
+          memberCount?: number;
+          isLargeChannel?: boolean;
+          presenceMode?: "push" | "pull";
         };
         if (!accessJson.allowed) {
-          sendEnvelope(conn.ws, "ws.error", { code: "CHANNEL_ACCESS_DENIED", channelId });
+          sendSocketEnvelope(conn, "ws.error", { code: "CHANNEL_ACCESS_DENIED", channelId });
           return;
         }
-        conn.subscribedChannels.add(channelId);
-        sendEnvelope(conn.ws, "channel.subscribed", {
+        const presenceMode =
+          accessJson.presenceMode ?? (accessJson.isLargeChannel ? "pull" : "push");
+        await addChannelSubscription(conn, channelId, presenceMode);
+        sendSocketEnvelope(conn, "channel.subscribed", {
           channelId,
           currentLastSeq: accessJson.currentLastSeq,
+          memberCount: accessJson.memberCount ?? 0,
+          isLargeChannel: Boolean(accessJson.isLargeChannel),
+          presenceMode,
         });
       } catch {
-        sendEnvelope(conn.ws, "ws.error", { code: "SUBSCRIBE_FAILED", channelId });
+        sendSocketEnvelope(conn, "ws.error", { code: "SUBSCRIBE_FAILED", channelId });
       }
+      return;
+    }
+
+    if (env.type === "channel.unsubscribe") {
+      const unsubParsed = WsChannelUnsubscribeSchema.safeParse(env.payload);
+      if (!unsubParsed.success) {
+        sendSocketEnvelope(conn, "ws.error", { code: "INVALID_UNSUBSCRIBE" });
+        return;
+      }
+      await removeChannelSubscription(conn, unsubParsed.data.channelId);
+      sendSocketEnvelope(conn, "channel.unsubscribed", { channelId: unsubParsed.data.channelId });
+      return;
+    }
+
+    if (env.type === "presence.heartbeat") {
+      const pParsed = WsPresenceChannelSchema.safeParse(env.payload);
+      if (!pParsed.success || !conn.subscribedChannels.has(pParsed.data.channelId)) {
+        return;
+      }
+      const chKey = channelSubKey(conn.workspaceId, pParsed.data.channelId);
+      const mode = channelPresenceMode.get(chKey) ?? "push";
+      await touchPresence(conn, pParsed.data.channelId, mode);
+      return;
+    }
+
+    if (env.type === "presence.pull") {
+      const pParsed = WsPresenceChannelSchema.safeParse(env.payload);
+      if (!pParsed.success || !conn.subscribedChannels.has(pParsed.data.channelId)) {
+        sendSocketEnvelope(conn, "ws.error", { code: "CHANNEL_ACCESS_DENIED" });
+        return;
+      }
+      const { channelId } = pParsed.data;
+      const chKey = channelSubKey(conn.workspaceId, channelId);
+      const mode = channelPresenceMode.get(chKey) ?? "pull";
+      const pKey = `presence:ch:${channelId}`;
+      const now = Date.now();
+      await deps.redis.zremrangebyscore(pKey, "-inf", now).catch(() => 0);
+      const [onlineCount, sampleUserIds] = await Promise.all([
+        deps.redis.zcard(pKey).catch(() => 0),
+        deps.redis.zrange(pKey, 0, 49).catch(() => []),
+      ]);
+      sendSocketEnvelope(conn, "presence.snapshot", {
+        channelId,
+        mode,
+        onlineCount,
+        sampleUserIds,
+        truncated: onlineCount > sampleUserIds.length,
+      });
       return;
     }
 
@@ -797,6 +1174,8 @@ export function createGatewayServer(deps: {
       authenticated: false,
       earlyQueue: [],
       subscribedChannels: new Set(),
+      pendingSendCount: 0,
+      slowConsumerClosed: false,
     };
 
     // Bắt buộc gắn handler đệm frame sớm TRƯỚC khi chạy await kiểm tra ticket qua Redis (ADR-0004 / SPIKE-02)
@@ -812,6 +1191,25 @@ export function createGatewayServer(deps: {
       if (connections.delete(state)) {
         deps.metrics.wsActiveConnections.dec();
       }
+      const channels = Array.from(state.subscribedChannels);
+      const emptyChannels = removeAllSubscriptionsSync(state);
+      void (async () => {
+        await unsubscribeChannelTopics(state.workspaceId, emptyChannels);
+        for (const chId of channels) {
+          const chKey = channelSubKey(state.workspaceId, chId);
+          const subs = channelSubscribers.get(chKey);
+          const stillHere = subs ? Array.from(subs).some((s) => s.userId === state.userId) : false;
+          if (!stillHere && state.userId) {
+            await deps.redis.zrem(`presence:ch:${chId}`, state.userId).catch(() => 0);
+          }
+          if (subs && subs.size > 0 && channelPresenceMode.get(chKey) === "push") {
+            schedulePresencePushBroadcast(state.workspaceId, chId);
+          }
+        }
+        if (state.authenticated && state.workspaceId) {
+          await releaseWorkspaceSubscription(state.workspaceId);
+        }
+      })();
     });
 
     void (async () => {
@@ -931,9 +1329,9 @@ export function createGatewayServer(deps: {
           const allowed = new Set(data.allowedByUser[conn.userId] ?? []);
           for (const chId of Array.from(conn.subscribedChannels)) {
             if (!allowed.has(chId)) {
-              conn.subscribedChannels.delete(chId);
-              if (conn.ws.readyState === conn.ws.OPEN) {
-                sendEnvelope(conn.ws, "ctrl:revoke", {
+              await removeChannelSubscription(conn, chId);
+              if (conn.ws.readyState === conn.ws.OPEN && !conn.slowConsumerClosed) {
+                sendSocketEnvelope(conn, "ctrl:revoke", {
                   reason: "CHANNEL_ACCESS_REVOKED",
                   workspaceId: wsId,
                   channelId: chId,
@@ -958,6 +1356,8 @@ export function createGatewayServer(deps: {
     wss,
     triggerHeartbeatNow: () => broadcastSeqSnapshot(),
     triggerRevalidateNow: () => revalidateSubscribedChannels(),
+    getSubscribedTopics: () => Array.from(subscribedTopics),
+    getSlowConsumerDisconnects: () => slowConsumerDisconnects,
     close: async () => {
       clearInterval(expiryTimer);
       clearInterval(heartbeatTimer);
@@ -965,6 +1365,9 @@ export function createGatewayServer(deps: {
       for (const timer of hydrateTimers.values()) clearTimeout(timer);
       hydrateTimers.clear();
       hydrateQueues.clear();
+      for (const timer of presenceDebounceTimers.values()) clearTimeout(timer);
+      presenceDebounceTimers.clear();
+      channelSubscribers.clear();
       for (const client of wss.clients) {
         if (client.readyState === client.OPEN) {
           sendEnvelope(client, "ws.reconnect_hint", { reason: "GATEWAY_SHUTDOWN" });

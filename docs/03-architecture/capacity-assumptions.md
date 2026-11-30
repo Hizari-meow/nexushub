@@ -51,7 +51,9 @@
 
 | Giả định | Trạng thái |
 |---|---|
-| Bất biến O(1) query/message & p95 Store-First + Outbox Relay | **ĐÃ CHẠY** (`SPIKE-01` & Full-stack GĐ3a/GĐ3b: `O(1)` ở 50/500/5.000; kênh nóng `205,09 msg/s`, ACK `p95 = 253,61 ms`) |
-| Debounce 400ms Yjs + Compaction an toàn qua 2 Gateway | **CHƯA CHẠY** (`SPIKE-02`) |
-| Meilisearch `đ→d` & 500 `acl_tokens` p95 < 100ms | **CHƯA CHẠY** (`SPIKE-03`) |
-| Tổng RAM thực tế Docker Compose full profile trên máy dev | **CHƯA CHẠY** (GĐ2 & GĐ6) |
+| Bất biến O(1) query/message & p95 Store-First + Outbox Relay | **ĐÃ CHẠY** (`SPIKE-01` & Full-stack GĐ3a/GĐ3b/GĐ3c: `O(1)` 6 SQL ở 50/500/5.000 thành viên; kênh nóng 5 vòng: `283,81 msg/s`, ACK `p95 = 177,69 ms`) |
+| Đa mốc WS kênh lớn 5.000 TV (`100 / 300 / 500 / 800 / 1.000` WS đồng thời, mỗi mốc 3 vòng) | **ĐÃ CHẠY (GĐ3c)** | Đạt `500/500` WS (`p95 = 174,32 ms < 300 ms`, Server RSS `312,9 MiB`) và `800/800` WS (`p95 = 243,78 ms`). Tại `1.000/1.000` WS đơn node, `p95 = 328,08 ms` do bão hoà 1 core Event Loop CPU (`94,2%–98%`); chi tiết tại [load-test-report.md](../05-quality/load-test-report.md) |
+| Multi-Gateway ngang ≥ 2 node (`ha` profile) & > 1.000 WS (`k6` ngoài laptop) | **CHƯA CHẠY** | Dành cho GĐ6 (`docker-compose` `ha` + k6) để kiểm chứng scale ngang vượt ngưỡng 1 core node đơn |
+| Debounce 400ms Yjs + Compaction an toàn qua 2 Gateway | **CHƯA CHẠY** (`SPIKE-02` / GĐ4) |
+| Meilisearch `đ→d` & 500 `acl_tokens` p95 < 100ms | **CHƯA CHẠY** (`SPIKE-03` / GĐ5) |
+| Tổng RAM thực tế Docker Compose full profile trên máy dev | **CHƯA CHẠY** (GĐ6) |

@@ -159,4 +159,40 @@ describe("@nexushub/shared constants and schemas", () => {
     expect(msgs[2]?.deletedAt).toBe("2026-11-28T00:00:06.000Z");
     expect(msgs[2]?.content).toBe("");
   });
+
+  it("enforces monotonic editVersion, delete-wins-over-edit, and reactionVersion against ghost reactions", () => {
+    const buf = new ChannelReorderBuffer();
+    const baseMsg = (seq: number): ChatMessageItem => ({
+      id: `m-${seq}`,
+      workspaceId: "ws-1",
+      channelId: "ch-1",
+      seq,
+      clientMessageId: `c-${seq}`,
+      senderId: "u-1",
+      senderDisplayName: "Alice",
+      content: "orig",
+      editVersion: 0,
+      reactionVersion: 0,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    });
+
+    buf.push(baseMsg(1));
+    // Bản edit v2 tới trước bản v1 (kể cả ISO bằng nhau hoặc muộn hơn giả định) -> v2 phải thắng
+    buf.applyEdit(1, "edit v2", "2026-11-30T00:00:02.000Z", 2);
+    buf.applyEdit(1, "stale edit v1", "2026-11-30T00:00:09.000Z", 1);
+    expect(buf.getMessages()[0]?.content).toBe("edit v2");
+    expect(buf.getMessages()[0]?.editVersion).toBe(2);
+
+    // removeReaction (v2) tới TRƯỚC addReaction (v1) -> không hiện reaction ma
+    buf.applyReaction(1, "🔥", "u-2", false, 2);
+    buf.applyReaction(1, "🔥", "u-2", true, 1);
+    expect(buf.getMessages()[0]?.reactions ?? []).toEqual([]);
+
+    // Tin đã xoá thắng mọi edit đến sau (kể cả editVersion cao hơn)
+    buf.push(baseMsg(2));
+    buf.applyDelete(2, "2026-11-30T00:00:03.000Z");
+    buf.applyEdit(2, "late resurrection", "2026-11-30T00:00:10.000Z", 99);
+    expect(buf.getMessages()[1]?.deletedAt).toBe("2026-11-30T00:00:03.000Z");
+    expect(buf.getMessages()[1]?.content).toBe("");
+  });
 });

@@ -49,7 +49,10 @@ export async function processOutboxBatch(
           async (span) => {
             span.setAttribute("nexushub.workspace_id", row.workspace_id);
             span.setAttribute("nexushub.outbox_id", Number(row.id));
-            const topic = `ws:${row.workspace_id}:events`;
+            const topic =
+              row.aggregate_type === "channel"
+                ? `ws:${row.workspace_id}:ch:${row.aggregate_id}:events`
+                : `ws:${row.workspace_id}:events`;
             await redisPub.publish(
               topic,
               JSON.stringify({

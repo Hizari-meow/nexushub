@@ -308,6 +308,21 @@ export class ChatController {
     };
   }
 
+  @Get("workspaces/:wsId/channels/:channelId/presence")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async getChannelPresence(
+    @Param("wsId") wsId: string,
+    @Param("channelId") channelId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.chatService.getChannelPresencePull({
+      workspaceId: UuidSchema.parse(wsId),
+      channelId: UuidSchema.parse(channelId),
+      userId: req.auth!.sub,
+      role: req.auth!.role!,
+    });
+  }
+
   @Post("workspaces/:wsId/channels/:channelId/read")
   @HttpCode(200)
   @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")

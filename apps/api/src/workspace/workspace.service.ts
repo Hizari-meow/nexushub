@@ -10,6 +10,7 @@ import {
 import type { Redis } from "ioredis";
 import {
   ErrorCode,
+  LARGE_CHANNEL_THRESHOLD,
   MAX_WORKSPACE_MEMBERS,
   type CreateInviteInput,
   type CreateWorkspaceInput,
@@ -453,7 +454,13 @@ export class WorkspaceService {
         [input.workspaceId, channelId, input.actorUserId],
       );
     });
-    return { id: channelId, name: input.name.trim(), type: input.type };
+    return {
+      id: channelId,
+      name: input.name.trim(),
+      type: input.type,
+      memberCount: 1,
+      isLargeChannel: false,
+    };
   }
 
   async listVisibleChannels(workspaceId: string, userId: string, role: WorkspaceRole) {
@@ -466,8 +473,9 @@ export class WorkspaceService {
           type: string;
           is_member: boolean;
           last_seq: string;
+          member_count: number;
         }>(
-          `SELECT c.id, c.name, c.type, true AS is_member, COALESCE(cs.last_seq, 0)::text AS last_seq
+          `SELECT c.id, c.name, c.type, true AS is_member, COALESCE(cs.last_seq, 0)::text AS last_seq, c.member_count
            FROM guest_resource_grants g
            JOIN channels c ON c.id = g.resource_id AND c.workspace_id = g.workspace_id
            LEFT JOIN channel_sequences cs ON cs.workspace_id = c.workspace_id AND cs.channel_id = c.id
@@ -475,13 +483,18 @@ export class WorkspaceService {
            ORDER BY c.created_at ASC`,
           [workspaceId, userId],
         );
-        return res.rows.map((r) => ({
-          id: r.id,
-          name: r.name,
-          type: r.type,
-          isMember: r.is_member,
-          lastSeq: Number(r.last_seq),
-        }));
+        return res.rows.map((r) => {
+          const memberCount = Number(r.member_count ?? 0);
+          return {
+            id: r.id,
+            name: r.name,
+            type: r.type,
+            isMember: r.is_member,
+            lastSeq: Number(r.last_seq),
+            memberCount,
+            isLargeChannel: memberCount > LARGE_CHANNEL_THRESHOLD,
+          };
+        });
       }
 
       const res = await client.query<{
@@ -490,13 +503,15 @@ export class WorkspaceService {
         type: string;
         is_member: boolean;
         last_seq: string;
+        member_count: number;
       }>(
         `SELECT DISTINCT ON (c.id)
                 c.id,
                 c.name,
                 c.type,
                 (cm.user_id IS NOT NULL) AS is_member,
-                COALESCE(cs.last_seq, 0)::text AS last_seq
+                COALESCE(cs.last_seq, 0)::text AS last_seq,
+                c.member_count
          FROM channels c
          LEFT JOIN channel_members cm
            ON cm.workspace_id = c.workspace_id AND cm.channel_id = c.id AND cm.user_id = $2
@@ -506,13 +521,18 @@ export class WorkspaceService {
          ORDER BY c.id ASC`,
         [workspaceId, userId],
       );
-      return res.rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        type: r.type,
-        isMember: r.is_member,
-        lastSeq: Number(r.last_seq),
-      }));
+      return res.rows.map((r) => {
+        const memberCount = Number(r.member_count ?? 0);
+        return {
+          id: r.id,
+          name: r.name,
+          type: r.type,
+          isMember: r.is_member,
+          lastSeq: Number(r.last_seq),
+          memberCount,
+          isLargeChannel: memberCount > LARGE_CHANNEL_THRESHOLD,
+        };
+      });
     });
   }
 
@@ -524,19 +544,37 @@ export class WorkspaceService {
   ) {
     const channel = await this.dbService.withTenant(workspaceId, async ({ client }) => {
       if (role === "GUEST") {
-        const res = await client.query<{ id: string; name: string; type: string }>(
-          `SELECT c.id, c.name, c.type
+        const res = await client.query<{
+          id: string;
+          name: string;
+          type: string;
+          member_count: number;
+        }>(
+          `SELECT c.id, c.name, c.type, c.member_count
            FROM guest_resource_grants g
            JOIN channels c ON c.id = g.resource_id AND c.workspace_id = g.workspace_id
            WHERE g.workspace_id = $1 AND g.user_id = $2 AND g.resource_type = 'CHANNEL' AND c.id = $3
            LIMIT 1`,
           [workspaceId, userId, channelId],
         );
-        return res.rows[0] ?? null;
+        const r = res.rows[0];
+        if (!r) return null;
+        return {
+          id: r.id,
+          name: r.name,
+          type: r.type,
+          memberCount: Number(r.member_count ?? 0),
+          isLargeChannel: Number(r.member_count ?? 0) > LARGE_CHANNEL_THRESHOLD,
+        };
       }
 
-      const res = await client.query<{ id: string; name: string; type: string }>(
-        `SELECT c.id, c.name, c.type
+      const res = await client.query<{
+        id: string;
+        name: string;
+        type: string;
+        member_count: number;
+      }>(
+        `SELECT c.id, c.name, c.type, c.member_count
          FROM channels c
          LEFT JOIN channel_members cm
            ON cm.workspace_id = c.workspace_id AND cm.channel_id = c.id AND cm.user_id = $2
@@ -544,7 +582,15 @@ export class WorkspaceService {
          LIMIT 1`,
         [workspaceId, userId, channelId],
       );
-      return res.rows[0] ?? null;
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: r.id,
+        name: r.name,
+        type: r.type,
+        memberCount: Number(r.member_count ?? 0),
+        isLargeChannel: Number(r.member_count ?? 0) > LARGE_CHANNEL_THRESHOLD,
+      };
     });
 
     if (!channel) {

@@ -269,6 +269,75 @@ describe("CsrfGuard and RolesGuard", () => {
     expect(RateLimitService.computePairCooldownSeconds(20)).toBe(900);
   });
 
+  it("falls back to stricter bounded in-memory rate limits when Redis throws", async () => {
+    const brokenRedis = {
+      get: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      ttl: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      incr: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      expire: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      set: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      del: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    } as unknown as ConstructorParameters<typeof RateLimitService>[0];
+
+    const rl = new RateLimitService(brokenRedis);
+    for (let i = 0; i < 4; i++) {
+      expect((await rl.checkLoginAllowed("10.0.0.1", "hash-a")).allowed).toBe(true);
+      await rl.recordIpAttempt("10.0.0.1");
+      const pair = await rl.recordPairFailure("10.0.0.1", "hash-a");
+      expect(pair.cooldownSeconds).toBe(0);
+    }
+
+    // Lần sai thứ 5 trên cùng cặp (emailHash, ip) phải kích hoạt cooldown 30s ngay cả khi Redis lỗi
+    const fifth = await rl.recordPairFailure("10.0.0.1", "hash-a");
+    expect(fifth.cooldownSeconds).toBe(30);
+    const blockedPair = await rl.checkLoginAllowed("10.0.0.1", "hash-a");
+    expect(blockedPair.allowed).toBe(false);
+    expect(blockedPair.reason).toBe("pair");
+    expect(blockedPair.degraded).toBe(true);
+
+    // Ngưỡng IP dự phòng bị siết chặt còn 10 (thay vì 20)
+    for (let i = 4; i < 10; i++) {
+      await rl.recordIpAttempt("10.0.0.1");
+    }
+    const blockedIp = await rl.checkLoginAllowed("10.0.0.1", "other-hash");
+    expect(blockedIp.allowed).toBe(false);
+    expect(blockedIp.reason).toBe("ip");
+    expect(blockedIp.degraded).toBe(true);
+
+    // consumeFixedWindow dùng degradedMax (5 thay vì 10)
+    for (let i = 1; i <= 5; i++) {
+      const res = await rl.consumeFixedWindow({
+        key: "ratelimit:chat:test",
+        max: 10,
+        windowSec: 5,
+        degradedMax: 5,
+      });
+      expect(res.allowed).toBe(true);
+      expect(res.degraded).toBe(true);
+      expect(res.limit).toBe(5);
+    }
+    const throttled = await rl.consumeFixedWindow({
+      key: "ratelimit:chat:test",
+      max: 10,
+      windowSec: 5,
+      degradedMax: 5,
+    });
+    expect(throttled.allowed).toBe(false);
+    expect(throttled.degraded).toBe(true);
+  });
+
   it("uses __Host- cookie prefix with Path=/ and Secure=true in HTTPS production mode", () => {
     const prevSecure = process.env.COOKIE_SECURE;
     try {

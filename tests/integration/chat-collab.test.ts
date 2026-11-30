@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import type { INestApplication } from "@nestjs/common";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ChatService, createApiApp } from "@nexushub/api";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
@@ -728,5 +728,617 @@ describe("GD3b Collaboration Integration (Edit/Delete, Threads, Reactions, Menti
     // GĐ3b single-CTE + withTenant: BEGIN + SET LOCAL + member + idempotency + single-CTE + COMMIT = hằng số 6 ở mọi cỡ kênh
     expect(sqlCounts).toEqual([6, 6, 6]);
     expect(Math.max(...latenciesMs)).toBeLessThan(200);
+  });
+
+  it("preserves edit_version, delete-wins, and reaction_version across 50 out-of-order iterations with 2 parallel relays", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "mutation-order-50x", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    });
+
+    // Bật relay song song thứ 2 (SKIP LOCKED)
+    const workerPub2 = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const workerSub2 = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const tel2 = initTelemetry("test-collab-worker-2");
+    const relay2 = await startOutboxRelayLoop({
+      workerPool: pgEnv.workerPool,
+      redisPub: workerPub2,
+      redisSub: workerSub2,
+      tracer: tel2.tracer,
+      logger: createLogger("test-collab-worker-2"),
+      pollIntervalMs: 30,
+    });
+
+    const chatService = apiApp.get(ChatService);
+    const liveBuf = new ChannelReorderBuffer();
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: ch.id,
+    });
+    bobConn.ws.on("message", (raw) => {
+      const env = JSON.parse(raw.toString()) as { type: string; payload: Record<string, unknown> };
+      if (env.type === "chat.message") liveBuf.push(env.payload as unknown as ChatMessageItem);
+      else if (env.type === "chat.message_updated") {
+        const m = env.payload as unknown as ChatMessageItem;
+        liveBuf.applyEdit(m.seq, m.content, m.editedAt ?? "", m.editVersion);
+      } else if (env.type === "chat.message_deleted") {
+        liveBuf.applyDelete(Number(env.payload.seq), String(env.payload.deletedAt ?? ""));
+      } else if (env.type === "chat.reaction_added" || env.type === "chat.reaction_removed") {
+        liveBuf.applyReaction(
+          Number(env.payload.seq),
+          String(env.payload.emoji),
+          String(env.payload.userId),
+          env.type === "chat.reaction_added",
+          typeof env.payload.reactionVersion === "number" ? env.payload.reactionVersion : undefined,
+        );
+      }
+    });
+
+    const seqPairs: Array<{ editSeq: number; delSeq: number; idx: number }> = [];
+
+    try {
+      for (let i = 0; i < 50; i++) {
+        // 1. Tạo m1 (test sửa ngược thứ tự + reaction thêm rồi bỏ ngược thứ tự) và m2 (test sửa rồi xoá ngược thứ tự)
+        const m1 = await chatService.sendMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          senderId: ownerId,
+          senderRole: "OWNER",
+          content: `base-edit-${i}`,
+          clientMessageId: crypto.randomUUID(),
+        });
+        const m2 = await chatService.sendMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          senderId: ownerId,
+          senderRole: "OWNER",
+          content: `base-del-${i}`,
+          clientMessageId: crypto.randomUUID(),
+        });
+        seqPairs.push({ editSeq: m1.seq, delSeq: m2.seq, idx: i });
+
+        const e1 = await chatService.editMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m1.messageId,
+          actorUserId: ownerId,
+          actorRole: "OWNER",
+          content: `edited-v1-${i}`,
+        });
+        const e2 = await chatService.editMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m1.messageId,
+          actorUserId: ownerId,
+          actorRole: "OWNER",
+          content: `edited-v2-${i}`,
+        });
+        expect(e1.editVersion).toBe(1);
+        expect(e2.editVersion).toBe(2);
+
+        const rAdd = await chatService.addReaction({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m1.messageId,
+          userId: bobId,
+          role: "MEMBER",
+          emoji: "🔥",
+        });
+        const rDel = await chatService.removeReaction({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m1.messageId,
+          userId: bobId,
+          role: "MEMBER",
+          emoji: "🔥",
+        });
+        expect(rAdd.reactionVersion).toBe(1);
+        expect(rDel.reactionVersion).toBe(2);
+
+        const eDelTarget = await chatService.editMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m2.messageId,
+          actorUserId: ownerId,
+          actorRole: "OWNER",
+          content: `edited-before-del-${i}`,
+        });
+        const d2 = await chatService.deleteMessage({
+          workspaceId: wsId,
+          channelId: ch.id,
+          messageId: m2.messageId,
+          actorUserId: ownerId,
+          actorRole: "OWNER",
+        });
+
+        // Kiểm chứng hội tụ bất chấp thứ tự ngược trên ChannelReorderBuffer (giả lập 2 relay đẩy lệch)
+        const buf = new ChannelReorderBuffer();
+        // Đưa v2 trước v1; bỏ reaction v2 trước thêm reaction v1; xoá đến trước sửa trên m2
+        buf.applyEdit(m1.seq, e2.content, e2.editedAt!, e2.editVersion);
+        buf.applyEdit(m1.seq, e1.content, e1.editedAt!, e1.editVersion);
+        buf.applyReaction(m1.seq, "🔥", bobId, false, rDel.reactionVersion);
+        buf.applyReaction(m1.seq, "🔥", bobId, true, rAdd.reactionVersion);
+        buf.applyDelete(m2.seq, d2.deletedAt);
+        buf.applyEdit(m2.seq, eDelTarget.content, eDelTarget.editedAt!, eDelTarget.editVersion);
+
+        buf.push({
+          id: m1.messageId,
+          workspaceId: wsId,
+          channelId: ch.id,
+          seq: m1.seq,
+          clientMessageId: "c1",
+          senderId: ownerId,
+          senderDisplayName: "Alice",
+          content: `base-edit-${i}`,
+          editVersion: 0,
+          reactionVersion: 0,
+          createdAt: m1.createdAt,
+        });
+        buf.push({
+          id: m2.messageId,
+          workspaceId: wsId,
+          channelId: ch.id,
+          seq: m2.seq,
+          clientMessageId: "c2",
+          senderId: ownerId,
+          senderDisplayName: "Alice",
+          content: `base-del-${i}`,
+          editVersion: 0,
+          reactionVersion: 0,
+          createdAt: m2.createdAt,
+        });
+
+        const out = buf.getMessages();
+        expect(out[0]?.content).toBe(`edited-v2-${i}`);
+        expect(out[0]?.editVersion).toBe(2);
+        expect(out[0]?.reactions ?? []).toEqual([]);
+        expect(out[1]?.deletedAt).toBeTruthy();
+        expect(out[1]?.content).toBe("");
+      }
+
+      // Xác nhận cả 2 relay song song đã xử lý sạch outbox và Gateway nhận đủ events cuối
+      const outboxDeadline = Date.now() + 8000;
+      while (Date.now() < outboxDeadline) {
+        const p = await pgEnv.ownerPool.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM outbox_events WHERE workspace_id = $1 AND aggregate_id = $2 AND status = 'PENDING'`,
+          [wsId, ch.id],
+        );
+        if (Number(p.rows[0]?.cnt ?? 0) === 0 && liveBuf.getMessages().length >= 100) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      // Xác nhận trạng thái cuối trên WS thật qua 2 relay song song hội tụ 100% đúng phiên bản
+      const bySeq = new Map(liveBuf.getMessages().map((m) => [m.seq, m]));
+      for (const pair of seqPairs) {
+        const lm1 = bySeq.get(pair.editSeq);
+        const lm2 = bySeq.get(pair.delSeq);
+        expect(lm1?.content).toBe(`edited-v2-${pair.idx}`);
+        expect(lm1?.reactions ?? []).toEqual([]);
+        expect(lm2?.deletedAt).toBeTruthy();
+        expect(lm2?.content).toBe("");
+      }
+    } finally {
+      bobConn.ws.close();
+      await relay2.stop();
+      await Promise.allSettled([workerSub2.quit(), workerPub2.quit()]);
+      await tel2.shutdown();
+    }
+  });
+
+  it("prevents stale in-flight batch-range hydrate from overwriting newer edit or deleted message in 5s cache", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "hydrate-stale-race", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    });
+
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: ch.id,
+    });
+
+    const chatService = apiApp.get(ChatService);
+
+    // Dọn cache Redis cho 2 seq sắp test và cài bẫy chen ngang vào batch-range lần đầu
+    let releaseStaleBatch!: () => void;
+    const staleBatchHolding = new Promise<void>((resolve) => {
+      releaseStaleBatch = resolve;
+    });
+    let staleBatchEntered!: () => void;
+    const staleBatchStarted = new Promise<void>((resolve) => {
+      staleBatchEntered = resolve;
+    });
+
+    const origFetch = globalThis.fetch.bind(globalThis);
+    let intercepted = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (
+        !intercepted &&
+        url.includes("/internal/v1/chat/messages/batch-range") &&
+        typeof init?.body === "string" &&
+        init.body.includes(ch.id)
+      ) {
+        intercepted = true;
+        // Đọc bản cũ tại T=0 rồi giữ response lơ lửng chờ mutation chen ngang xảy ra
+        const realRes = await origFetch(input, init);
+        const bodyText = await realRes.text();
+        staleBatchEntered();
+        await staleBatchHolding;
+        return new Response(bodyText, {
+          status: realRes.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return origFetch(input, init);
+    });
+
+    try {
+      // Gửi tin seq=1 -> kích hoạt batch-range đọc bản "original-v0" tại T=0 rồi đứng chờ
+      const msg1 = await chatService.sendMessage({
+        workspaceId: wsId,
+        channelId: ch.id,
+        senderId: ownerId,
+        senderRole: "OWNER",
+        content: "original-v0-should-never-stick",
+        clientMessageId: crypto.randomUUID(),
+      });
+
+      await staleBatchStarted;
+
+      // Chen ngang ngay khi hydrate cũ đang bay: sửa thành "fresh-v1" rồi xoá hẳn
+      await chatService.editMessage({
+        workspaceId: wsId,
+        channelId: ch.id,
+        messageId: msg1.messageId,
+        actorUserId: ownerId,
+        actorRole: "OWNER",
+        content: "fresh-v1",
+      });
+
+      // Chờ Gateway xử lý xong invalidation từ chat.message_updated
+      const invKey = `inv:msg:${wsId}:${ch.id}:${msg1.seq}`;
+      const dl1 = Date.now() + 4000;
+      while (Date.now() < dl1) {
+        const invVal = await gwRedis.get(invKey);
+        if (Number(invVal ?? 0) >= 1) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(Number((await gwRedis.get(invKey)) ?? 0)).toBeGreaterThanOrEqual(1);
+
+      // Nhả batch-range cũ ("original-v0") về -> không được ghi đè Redis hay local cache
+      releaseStaleBatch();
+      await new Promise((r) => setTimeout(r, 120));
+
+      const cachedRawAfterEditRace = await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${msg1.seq}`);
+      if (cachedRawAfterEditRace !== null) {
+        const parsed = JSON.parse(cachedRawAfterEditRace) as ChatMessageItem;
+        expect(parsed.content).toBe("fresh-v1");
+        expect(parsed.content).not.toBe("original-v0-should-never-stick");
+      }
+
+      // Kiểm tra kịch bản 2: hydrate tin vừa xoá mềm không bao giờ ghi vào cache 5s
+      const msg2 = await chatService.sendMessage({
+        workspaceId: wsId,
+        channelId: ch.id,
+        senderId: ownerId,
+        senderRole: "OWNER",
+        content: "secret-to-be-deleted",
+        clientMessageId: crypto.randomUUID(),
+      });
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message" && e.payload.id === msg2.messageId,
+      );
+      await chatService.deleteMessage({
+        workspaceId: wsId,
+        channelId: ch.id,
+        messageId: msg2.messageId,
+        actorUserId: ownerId,
+        actorRole: "OWNER",
+      });
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message_deleted" && e.payload.messageId === msg2.messageId,
+      );
+      expect(await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${msg2.seq}`)).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+      bobConn.ws.close();
+    }
+  });
+
+  it("never leaks deleted message content across history, afterSeq, thread preview/replies, internal/gateway cache, unread/mentions, or channel list", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "delete-leak-audit", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    });
+
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: ch.id,
+    });
+    const internalSecret =
+      process.env.INTERNAL_API_SECRET ?? "nexushub_dev_internal_api_secret_key";
+    try {
+      // Tạo root (có @bob, @channel, reaction) + reply thread (alsoSendToChannel + @bob)
+      const root = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "TOP_SECRET_ROOT_PAYLOAD",
+            clientMessageId: crypto.randomUUID(),
+            mentionedUserIds: [bobId],
+            mentionChannel: true,
+          }),
+        })
+      ).json()) as { messageId: string; seq: number };
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message" && e.payload.id === root.messageId,
+      );
+
+      await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages/${root.messageId}/reactions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({ emoji: "🔒" }),
+        },
+      );
+
+      const reply = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "TOP_SECRET_REPLY_PAYLOAD",
+            clientMessageId: crypto.randomUUID(),
+            parentMessageId: root.messageId,
+            alsoSendToChannel: true,
+            mentionedUserIds: [bobId],
+          }),
+        })
+      ).json()) as { messageId: string; seq: number };
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message" && e.payload.id === reply.messageId,
+      );
+
+      // Xoá cả reply lẫn root
+      expect(
+        (
+          await fetch(
+            `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages/${reply.messageId}`,
+            { method: "DELETE", headers: { Authorization: `Bearer ${ownerJwt}` } },
+          )
+        ).status,
+      ).toBe(200);
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message_deleted" && e.payload.messageId === reply.messageId,
+      );
+
+      expect(
+        (
+          await fetch(
+            `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages/${root.messageId}`,
+            { method: "DELETE", headers: { Authorization: `Bearer ${ownerJwt}` } },
+          )
+        ).status,
+      ).toBe(200);
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message_deleted" && e.payload.messageId === root.messageId,
+      );
+
+      // Kiểm chứng trực tiếp trong DB: chính sách tombstone xoá sạch content & mention_channel
+      const rawRows = await pgEnv.ownerPool.query<{
+        id: string;
+        content: string;
+        mention_channel: boolean;
+        deleted_at: Date | null;
+      }>(
+        `SELECT id, content, mention_channel, deleted_at FROM messages WHERE id = ANY($1::uuid[])`,
+        [[root.messageId, reply.messageId]],
+      );
+      expect(rawRows.rows).toHaveLength(2);
+      for (const r of rawRows.rows) {
+        expect(r.deleted_at).not.toBeNull();
+        expect(r.content).toBe("");
+        expect(r.mention_channel).toBe(false);
+      }
+
+      // Phòng thủ chiều sâu: giả lập có dòng cũ/lỗi DB còn chữ trong content dù deleted_at IS NOT NULL
+      await pgEnv.ownerPool.query(
+        `UPDATE messages SET content = 'STALE_DB_SECRET_LEAK', mention_channel = true WHERE id = $1`,
+        [root.messageId],
+      );
+
+      const assertSanitizedDeleted = (item: ChatMessageItem) => {
+        expect(item.deletedAt).not.toBeNull();
+        expect(item.content).toBe("");
+        expect(item.mentionChannel).toBe(false);
+        expect(item.mentionedUserIds).toEqual([]);
+        expect(item.reactions).toEqual([]);
+      };
+
+      // 1. Đường đọc lịch sử (default / beforeSeq)
+      const histRes = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages?limit=50`, {
+          headers: { Authorization: `Bearer ${bobJwt}` },
+        })
+      ).json()) as { items: ChatMessageItem[] };
+      expect(histRes.items).toHaveLength(2);
+      histRes.items.forEach(assertSanitizedDeleted);
+
+      // 2. Đường bù tin (afterSeq=0)
+      const afterRes = (await (
+        await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages?afterSeq=0&limit=50`,
+          { headers: { Authorization: `Bearer ${bobJwt}` } },
+        )
+      ).json()) as { items: ChatMessageItem[] };
+      expect(afterRes.items).toHaveLength(2);
+      afterRes.items.forEach(assertSanitizedDeleted);
+
+      // 3. Đường xem trước thread (parent) và replies
+      const threadRes = (await (
+        await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages/${root.messageId}/replies`,
+          { headers: { Authorization: `Bearer ${bobJwt}` } },
+        )
+      ).json()) as { parent: ChatMessageItem; items: ChatMessageItem[] };
+      assertSanitizedDeleted(threadRes.parent);
+      expect(threadRes.items).toHaveLength(1);
+      threadRes.items.forEach(assertSanitizedDeleted);
+
+      // 4. Đường Internal API hydrate theo id và batch-range (Gateway)
+      const internalSingleRes = await fetch(
+        `${apiBaseUrl}/internal/v1/chat/messages/${root.messageId}?workspaceId=${wsId}`,
+        { headers: { "x-internal-secret": internalSecret } },
+      );
+      expect(internalSingleRes.status).toBe(200);
+      assertSanitizedDeleted((await internalSingleRes.json()) as ChatMessageItem);
+
+      const internalBatchRes = await fetch(`${apiBaseUrl}/internal/v1/chat/messages/batch-range`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-secret": internalSecret,
+        },
+        body: JSON.stringify({
+          workspaceId: wsId,
+          channelId: ch.id,
+          minSeq: 1,
+          maxSeq: 10,
+        }),
+      });
+      expect(internalBatchRes.status).toBe(200);
+      const batchPayload = (await internalBatchRes.json()) as { items: ChatMessageItem[] };
+      expect(batchPayload.items).toHaveLength(2);
+      batchPayload.items.forEach(assertSanitizedDeleted);
+
+      // 5. Gateway cache trên Redis không giữ bản cũ/đã xoá
+      expect(await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${root.seq}`)).toBeNull();
+      expect(await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${reply.seq}`)).toBeNull();
+
+      // 6. Unread & mention summary không đếm tin đã xoá
+      const unreadRes = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/unread-summary`, {
+          headers: { Authorization: `Bearer ${bobJwt}` },
+        })
+      ).json()) as { items: UnreadChannelSummaryItem[] };
+      const sum = unreadRes.items.find((i) => i.channelId === ch.id)!;
+      expect(sum.unreadCount).toBe(0);
+      expect(sum.mentionCount).toBe(0);
+
+      // 7. Danh sách kênh không làm lộ nội dung tin
+      const channelsRes = await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        headers: { Authorization: `Bearer ${bobJwt}` },
+      });
+      const channelsText = await channelsRes.text();
+      expect(channelsText).not.toContain("TOP_SECRET");
+      expect(channelsText).not.toContain("STALE_DB_SECRET_LEAK");
+    } finally {
+      bobConn.ws.close();
+    }
+  });
+
+  it("falls back to stricter in-memory chat rate limit during Redis outage and returns 429 cleanly", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "redis-fallback-test", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    const prevMax = process.env.CHAT_RATE_LIMIT_MAX;
+    process.env.CHAT_RATE_LIMIT_MAX = "8";
+
+    const origIncr = apiRedis.incr.bind(apiRedis);
+    const incrSpy = vi
+      .spyOn(apiRedis, "incr")
+      .mockRejectedValue(new Error("connect ECONNREFUSED 127.0.0.1:6382"));
+
+    try {
+      // degradedMax = floor(8 / 2) = 4 tin được phép trong cửa sổ 5s; tin thứ 5 bị chặn 429 sạch sẽ (không 500)
+      for (let i = 1; i <= 4; i++) {
+        const okRes = await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+            body: JSON.stringify({
+              content: `degraded-ok-${i}`,
+              clientMessageId: crypto.randomUUID(),
+            }),
+          },
+        );
+        expect(okRes.status).toBe(201);
+      }
+
+      const throttledRes = await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "degraded-should-429",
+            clientMessageId: crypto.randomUUID(),
+          }),
+        },
+      );
+      expect(throttledRes.status).toBe(429);
+      const errBody = (await throttledRes.json()) as { code: string; degraded?: boolean };
+      expect(errBody.code).toBe("RATE_LIMITED");
+      expect(errBody.degraded).toBe(true);
+
+      // Khi Redis phục hồi, gửi lại được bình thường trên Redis thật
+      incrSpy.mockImplementation(origIncr);
+      const recoveredRes = await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "redis-recovered-ok",
+            clientMessageId: crypto.randomUUID(),
+          }),
+        },
+      );
+      expect(recoveredRes.status).toBe(201);
+    } finally {
+      incrSpy.mockRestore();
+      if (prevMax === undefined) delete process.env.CHAT_RATE_LIMIT_MAX;
+      else process.env.CHAT_RATE_LIMIT_MAX = prevMax;
+    }
   });
 });

@@ -27,6 +27,7 @@ export const channels = pgTable("channels", {
   type: text("type").notNull(),
   name: text("name").notNull(),
   dmPairKey: text("dm_pair_key"),
+  memberCount: integer("member_count").notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -72,8 +73,10 @@ export const messages = pgTable(
     parentMessageId: uuid("parent_message_id"),
     alsoSendToChannel: boolean("also_send_to_channel").notNull().default(false),
     editedAt: timestamp("edited_at", { withTimezone: true }),
+    editVersion: integer("edit_version").notNull().default(0),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
     replyCount: integer("reply_count").notNull().default(0),
+    reactionVersion: integer("reaction_version").notNull().default(0),
     mentionChannel: boolean("mention_channel").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },

@@ -28,9 +28,12 @@
     "cookie-parser": "1.4.7",
     "ioredis": "^5.5.0",
     "jose": "6.2.17",
+    "lib0": "0.2.99",
     "pg": "^8.13.3",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.1"
+    "rxjs": "^7.8.1",
+    "y-protocols": "1.0.6",
+    "yjs": "13.6.24"
   },
   "devDependencies": {
     "@types/cookie-parser": "1.4.10",

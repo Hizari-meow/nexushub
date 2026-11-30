@@ -6,6 +6,7 @@ import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import {
   PRESENCE_DEBOUNCE_MS,
   PRESENCE_TTL_SECONDS,
+  UuidSchema,
   WS_HEARTBEAT_INTERVAL_MS,
   WsChannelSubscribeSchema,
   WsChannelUnsubscribeSchema,
@@ -13,9 +14,11 @@ import {
   WsEnvelopeSchema,
   WsPresenceChannelSchema,
   type ChatMessageItem,
+  type DocRole,
   type WorkspaceRole,
 } from "@nexushub/shared";
 import type { Logger, ServiceMetrics } from "@nexushub/observability";
+import { createYjsDocsManager } from "./yjs-docs.js";
 
 export interface WsTicketPayload {
   userId: string;
@@ -75,6 +78,7 @@ function sendEnvelope(ws: WebSocket, type: string, payload: Record<string, unkno
 }
 
 export function createGatewayServer(deps: {
+  gwId?: string;
   redis: Redis;
   redisSub: Redis;
   metrics: ServiceMetrics;
@@ -89,6 +93,9 @@ export function createGatewayServer(deps: {
   maxPendingSendFrames?: number;
   presenceDebounceMs?: number;
   presenceTtlSeconds?: number;
+  yjsDebounceMs?: number;
+  yjsMaxFrameBytes?: number;
+  yjsRateLimitMax?: number;
 }) {
   const secretKey = resolveJwtSecret();
   const graceSeconds = deps.expiryGraceSeconds ?? 60;
@@ -110,6 +117,19 @@ export function createGatewayServer(deps: {
   const presenceDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const workspaceConnCounts = new Map<string, number>();
   let slowConsumerDisconnects = 0;
+  const yjsDocs = createYjsDocsManager({
+    gwId: deps.gwId,
+    redis: deps.redis,
+    redisSub: deps.redisSub,
+    logger: deps.logger,
+    internalApiUrl,
+    internalSecret,
+    debounceMs: deps.yjsDebounceMs,
+    maxBufferedBytes,
+    maxPendingFrames,
+    maxFrameBytes: deps.yjsMaxFrameBytes,
+    rateLimitMax: deps.yjsRateLimitMax,
+  });
   const allowedOrigins =
     deps.allowedOrigins ??
     (process.env.ALLOWED_WS_ORIGINS ?? "http://127.0.0.1:3005,http://localhost:3005")
@@ -763,11 +783,15 @@ export function createGatewayServer(deps: {
     if (!redisSubHadDisconnect) return;
     redisSubHadDisconnect = false;
     void (async () => {
-      if (subscribedTopics.size > 0) {
-        await deps.redisSub.subscribe(...Array.from(subscribedTopics)).catch(() => undefined);
+      const allTopics = Array.from(
+        new Set([...subscribedTopics, ...yjsDocs.getSubscribedDocTopics()]),
+      );
+      if (allTopics.length > 0) {
+        await deps.redisSub.subscribe(...allTopics).catch(() => undefined);
       }
-      // Gateway tự động rà lại quyền thành viên và gửi last_seq xuống client ngay khi kết nối lại Redis
+      // Gateway tự động rà lại quyền thành viên chat + tài liệu và gửi last_seq xuống client ngay khi kết nối lại Redis
       await revalidateSubscribedChannels();
+      await yjsDocs.revalidateAllPeers();
       await broadcastSeqSnapshot();
     })();
   });
@@ -775,14 +799,22 @@ export function createGatewayServer(deps: {
   deps.redisSub.on("message", (redisChannel, message) => {
     void (async () => {
       try {
+        if (redisChannel.includes(":doc:")) {
+          yjsDocs.handleRedisDocMessage(redisChannel, message);
+          return;
+        }
+
         if (redisChannel.endsWith(":ctrl")) {
           const parsed = JSON.parse(message) as {
             type?: string;
             payload?: {
               reason?: string;
+              kind?: string;
               workspaceId?: string;
               userId?: string;
               channelId?: string;
+              docId?: string;
+              newRole?: DocRole;
             };
           };
           if (
@@ -790,6 +822,7 @@ export function createGatewayServer(deps: {
             parsed.payload?.workspaceId &&
             parsed.payload.userId
           ) {
+            yjsDocs.handleControlRevoke(parsed.payload);
             for (const conn of connections) {
               if (
                 conn.workspaceId !== parsed.payload.workspaceId ||
@@ -1149,118 +1182,196 @@ export function createGatewayServer(deps: {
     }
 
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const validPath = url.pathname === "/ws/chat" || url.pathname.startsWith("/ws/docs/");
+    const isChatPath = url.pathname === "/ws/chat";
+    let docIdMatch: string | null = null;
+    if (url.pathname.startsWith("/ws/docs/")) {
+      const candidate = url.pathname.slice("/ws/docs/".length);
+      if (UuidSchema.safeParse(candidate).success) {
+        docIdMatch = candidate;
+      }
+    }
     const ticket = url.searchParams.get("ticket");
 
-    if (!validPath || !ticket || ticket.length < 16) {
+    if ((!isChatPath && !docIdMatch) || !ticket || ticket.length < 16) {
       socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit("connection", ws, req, ticket);
+      wss.emit("connection", ws, req, ticket, docIdMatch);
     });
   });
 
-  wss.on("connection", (ws: WebSocket, _req: http.IncomingMessage, ticket: string) => {
-    const state: AuthenticatedSocketState = {
-      ws,
-      userId: "",
-      workspaceId: "",
-      role: "MEMBER",
-      sessionId: "",
-      tokenExp: 0,
-      authenticated: false,
-      earlyQueue: [],
-      subscribedChannels: new Set(),
-      pendingSendCount: 0,
-      slowConsumerClosed: false,
-    };
+  wss.on(
+    "connection",
+    (ws: WebSocket, _req: http.IncomingMessage, ticket: string, docId: string | null) => {
+      if (docId) {
+        const earlyQueue: RawData[] = [];
+        let docHandler: ((data: RawData) => void) | null = null;
+        let docWorkspaceId = "";
+        let docConnected = false;
 
-    // Bắt buộc gắn handler đệm frame sớm TRƯỚC khi chạy await kiểm tra ticket qua Redis (ADR-0004 / SPIKE-02)
-    ws.on("message", (data) => {
-      if (!state.authenticated) {
-        state.earlyQueue.push(data);
-        return;
-      }
-      void handleFrame(state, data);
-    });
-
-    ws.on("close", () => {
-      if (connections.delete(state)) {
-        deps.metrics.wsActiveConnections.dec();
-      }
-      const channels = Array.from(state.subscribedChannels);
-      const emptyChannels = removeAllSubscriptionsSync(state);
-      void (async () => {
-        await unsubscribeChannelTopics(state.workspaceId, emptyChannels);
-        for (const chId of channels) {
-          const chKey = channelSubKey(state.workspaceId, chId);
-          const subs = channelSubscribers.get(chKey);
-          const stillHere = subs ? Array.from(subs).some((s) => s.userId === state.userId) : false;
-          if (!stillHere && state.userId) {
-            await deps.redis.zrem(`presence:ch:${chId}`, state.userId).catch(() => 0);
+        // Đệm sớm binary frames trước khi await GETDEL & kiểm tra ACL/load Y.Doc
+        ws.on("message", (data) => {
+          if (docHandler) {
+            docHandler(data);
+          } else {
+            earlyQueue.push(data);
           }
-          if (subs && subs.size > 0 && channelPresenceMode.get(chKey) === "push") {
-            schedulePresencePushBroadcast(state.workspaceId, chId);
-          }
-        }
-        if (state.authenticated && state.workspaceId) {
-          await releaseWorkspaceSubscription(state.workspaceId);
-        }
-      })();
-    });
-
-    void (async () => {
-      try {
-        // Tiêu thụ one-time WS ticket nguyên tử bằng GETDEL (dùng đúng 1 lần, TTL 30s)
-        const rawTicket = await deps.redis.getdel(`ws:ticket:${ticket}`);
-        if (!rawTicket) {
-          ws.close(4001, "INVALID_OR_USED_TICKET");
-          return;
-        }
-
-        const parsed = JSON.parse(rawTicket) as WsTicketPayload;
-        const [sessRevoked, userRevoked] = await Promise.all([
-          deps.redis.get(`revoked:session:${parsed.sessionId}`),
-          deps.redis.get(`revoked:user:${parsed.workspaceId}:${parsed.userId}`),
-        ]);
-        if (sessRevoked || userRevoked) {
-          ws.close(4001, "USER_REVOKED");
-          return;
-        }
-
-        if (ws.readyState !== ws.OPEN) return;
-
-        state.userId = parsed.userId;
-        state.workspaceId = parsed.workspaceId;
-        state.role = parsed.role;
-        state.sessionId = parsed.sessionId;
-        state.tokenExp = parsed.tokenExp;
-        state.authenticated = true;
-
-        connections.add(state);
-        deps.metrics.wsActiveConnections.inc();
-        await ensureWorkspaceSubscribed(parsed.workspaceId);
-
-        sendEnvelope(ws, "ws.ready", {
-          userId: parsed.userId,
-          workspaceId: parsed.workspaceId,
-          role: parsed.role,
-          sessionId: parsed.sessionId,
         });
 
-        while (state.earlyQueue.length > 0) {
-          const queued = state.earlyQueue.shift()!;
-          await handleFrame(state, queued);
-        }
-      } catch (err) {
-        deps.logger.error({ err }, "WebSocket authentication failed");
-        ws.close(4001, "WS_AUTH_ERROR");
+        ws.on("close", () => {
+          if (docConnected) {
+            deps.metrics.wsActiveConnections.dec();
+          }
+          if (docWorkspaceId) {
+            void releaseWorkspaceSubscription(docWorkspaceId);
+          }
+        });
+
+        void (async () => {
+          try {
+            const rawTicket = await deps.redis.getdel(`ws:ticket:${ticket}`);
+            if (!rawTicket) {
+              ws.close(4001, "INVALID_OR_USED_TICKET");
+              return;
+            }
+            const parsed = JSON.parse(rawTicket) as WsTicketPayload;
+            const [sessRevoked, userRevoked] = await Promise.all([
+              deps.redis.get(`revoked:session:${parsed.sessionId}`),
+              deps.redis.get(`revoked:user:${parsed.workspaceId}:${parsed.userId}`),
+            ]);
+            if (sessRevoked || userRevoked) {
+              ws.close(4001, "USER_REVOKED");
+              return;
+            }
+            if (ws.readyState !== ws.OPEN) return;
+
+            docWorkspaceId = parsed.workspaceId;
+            docConnected = true;
+            deps.metrics.wsActiveConnections.inc();
+            await ensureWorkspaceSubscribed(parsed.workspaceId);
+
+            await yjsDocs.handleAuthenticatedConnection({
+              ws,
+              docId,
+              userId: parsed.userId,
+              workspaceId: parsed.workspaceId,
+              wsRole: parsed.role,
+              earlyQueue,
+              bindLiveHandler: (handler) => {
+                docHandler = handler;
+              },
+            });
+          } catch (err) {
+            deps.logger.error({ err, docId }, "Yjs doc WebSocket setup failed");
+            ws.close(4001, "WS_DOC_ERROR");
+          }
+        })();
+        return;
       }
-    })();
-  });
+
+      const state: AuthenticatedSocketState = {
+        ws,
+        userId: "",
+        workspaceId: "",
+        role: "MEMBER",
+        sessionId: "",
+        tokenExp: 0,
+        authenticated: false,
+        earlyQueue: [],
+        subscribedChannels: new Set(),
+        pendingSendCount: 0,
+        slowConsumerClosed: false,
+      };
+
+      // Bắt buộc gắn handler đệm frame sớm TRƯỚC khi chạy await kiểm tra ticket qua Redis (ADR-0004 / SPIKE-02)
+      ws.on("message", (data) => {
+        if (!state.authenticated) {
+          state.earlyQueue.push(data);
+          return;
+        }
+        void handleFrame(state, data);
+      });
+
+      ws.on("close", () => {
+        if (connections.delete(state)) {
+          deps.metrics.wsActiveConnections.dec();
+        }
+        const channels = Array.from(state.subscribedChannels);
+        const emptyChannels = removeAllSubscriptionsSync(state);
+        void (async () => {
+          await unsubscribeChannelTopics(state.workspaceId, emptyChannels);
+          for (const chId of channels) {
+            const chKey = channelSubKey(state.workspaceId, chId);
+            const subs = channelSubscribers.get(chKey);
+            const stillHere = subs
+              ? Array.from(subs).some((s) => s.userId === state.userId)
+              : false;
+            if (!stillHere && state.userId) {
+              await deps.redis.zrem(`presence:ch:${chId}`, state.userId).catch(() => 0);
+            }
+            if (subs && subs.size > 0 && channelPresenceMode.get(chKey) === "push") {
+              schedulePresencePushBroadcast(state.workspaceId, chId);
+            }
+          }
+          if (state.authenticated && state.workspaceId) {
+            await releaseWorkspaceSubscription(state.workspaceId);
+          }
+        })();
+      });
+
+      void (async () => {
+        try {
+          // Tiêu thụ one-time WS ticket nguyên tử bằng GETDEL (dùng đúng 1 lần, TTL 30s)
+          const rawTicket = await deps.redis.getdel(`ws:ticket:${ticket}`);
+          if (!rawTicket) {
+            ws.close(4001, "INVALID_OR_USED_TICKET");
+            return;
+          }
+
+          const parsed = JSON.parse(rawTicket) as WsTicketPayload;
+          const [sessRevoked, userRevoked] = await Promise.all([
+            deps.redis.get(`revoked:session:${parsed.sessionId}`),
+            deps.redis.get(`revoked:user:${parsed.workspaceId}:${parsed.userId}`),
+          ]);
+          if (sessRevoked || userRevoked) {
+            ws.close(4001, "USER_REVOKED");
+            return;
+          }
+
+          if (ws.readyState !== ws.OPEN) return;
+
+          state.userId = parsed.userId;
+          state.workspaceId = parsed.workspaceId;
+          state.role = parsed.role;
+          state.sessionId = parsed.sessionId;
+          state.tokenExp = parsed.tokenExp;
+          state.authenticated = true;
+
+          connections.add(state);
+          deps.metrics.wsActiveConnections.inc();
+          await ensureWorkspaceSubscribed(parsed.workspaceId);
+
+          sendEnvelope(ws, "ws.ready", {
+            userId: parsed.userId,
+            workspaceId: parsed.workspaceId,
+            role: parsed.role,
+            sessionId: parsed.sessionId,
+          });
+
+          while (state.earlyQueue.length > 0) {
+            const queued = state.earlyQueue.shift()!;
+            await handleFrame(state, queued);
+          }
+        } catch (err) {
+          deps.logger.error({ err }, "WebSocket authentication failed");
+          ws.close(4001, "WS_AUTH_ERROR");
+        }
+      })();
+    },
+  );
 
   const expiryTimer = setInterval(() => {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -1349,15 +1460,39 @@ export function createGatewayServer(deps: {
 
   const revalidateTimer = setInterval(() => {
     void revalidateSubscribedChannels();
+    void yjsDocs.revalidateAllPeers();
   }, revalidateMs);
 
   return {
     server,
     wss,
     triggerHeartbeatNow: () => broadcastSeqSnapshot(),
-    triggerRevalidateNow: () => revalidateSubscribedChannels(),
+    triggerRevalidateNow: async () => {
+      await revalidateSubscribedChannels();
+      await yjsDocs.revalidateAllPeers();
+    },
     getSubscribedTopics: () => Array.from(subscribedTopics),
+    getSubscribedDocTopics: () => yjsDocs.getSubscribedDocTopics(),
+    getDocRoomStats: (workspaceId: string, docId: string) =>
+      yjsDocs.getRoomStats(workspaceId, docId),
     getSlowConsumerDisconnects: () => slowConsumerDisconnects,
+    simulateCrashWithoutFlush: async () => {
+      clearInterval(expiryTimer);
+      clearInterval(heartbeatTimer);
+      clearInterval(revalidateTimer);
+      for (const timer of hydrateTimers.values()) clearTimeout(timer);
+      for (const timer of presenceDebounceTimers.values()) clearTimeout(timer);
+      yjsDocs.dropAllWithoutFlush();
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
     close: async () => {
       clearInterval(expiryTimer);
       clearInterval(heartbeatTimer);
@@ -1368,6 +1503,7 @@ export function createGatewayServer(deps: {
       for (const timer of presenceDebounceTimers.values()) clearTimeout(timer);
       presenceDebounceTimers.clear();
       channelSubscribers.clear();
+      await yjsDocs.flushAllAndClose();
       for (const client of wss.clients) {
         if (client.readyState === client.OPEN) {
           sendEnvelope(client, "ws.reconnect_hint", { reason: "GATEWAY_SHUTDOWN" });

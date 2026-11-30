@@ -5,6 +5,7 @@ import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/obs
 import { createWorkerPoolFromEnv } from "./worker-pool.js";
 import { ensureFuturePartitions } from "./partition-maintenance.js";
 import { cleanupExpiredIdempotencyKeys } from "./idempotency-cleanup.js";
+import { startDocCompactionLoop } from "./doc-compactor.js";
 import { startOutboxRelayLoop } from "./outbox-relay.js";
 
 const logger = createLogger("nexushub-worker");
@@ -73,6 +74,7 @@ async function bootstrap(): Promise<void> {
     tracer: telemetry.tracer,
     logger,
   });
+  const docCompactor = startDocCompactionLoop({ workerPool, logger });
 
   // Bảo trì partition & dọn TTL 30 ngày idempotency keys hàng ngày
   const partTimer = setInterval(
@@ -95,6 +97,7 @@ async function bootstrap(): Promise<void> {
 
   const shutdown = async () => {
     running = false;
+    docCompactor.stop();
     await relayLoop.stop();
     clearInterval(partTimer);
     server.close();

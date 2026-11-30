@@ -2,6 +2,7 @@ import {
   bigint,
   bigserial,
   boolean,
+  customType,
   integer,
   jsonb,
   pgTable,
@@ -11,6 +12,12 @@ import {
   timestamp,
   uuid,
 } from "drizzle-orm/pg-core";
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return "bytea";
+  },
+});
 
 export const workspaces = pgTable("workspaces", {
   id: uuid("id").primaryKey(),
@@ -301,11 +308,94 @@ export const readCursors = pgTable(
   (t) => [primaryKey({ columns: [t.workspaceId, t.channelId, t.userId] })],
 );
 
+export const documents = pgTable("documents", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  type: text("type").notNull().default("STANDALONE"),
+  ownerId: uuid("owner_id")
+    .notNull()
+    .references(() => users.id),
+  aclMode: text("acl_mode").notNull().default("WORKSPACE"),
+  defaultRole: text("default_role").notNull().default("EDITOR"),
+  snapshotVersion: integer("snapshot_version").notNull().default(0),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const docAcls = pgTable(
+  "doc_acls",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    documentId: uuid("document_id")
+      .notNull()
+      .references(() => documents.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    role: text("role").notNull(),
+    grantedBy: uuid("granted_by").references(() => users.id),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.documentId, t.userId] })],
+);
+
+export const docYjsUpdates = pgTable("doc_yjs_updates", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  workspaceId: uuid("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  documentId: uuid("document_id")
+    .notNull()
+    .references(() => documents.id, { onDelete: "cascade" }),
+  updateBlob: bytea("update_blob").notNull(),
+  createdBy: uuid("created_by").references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const docSnapshots = pgTable("doc_snapshots", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  workspaceId: uuid("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  documentId: uuid("document_id")
+    .notNull()
+    .references(() => documents.id, { onDelete: "cascade" }),
+  snapshotVersion: integer("snapshot_version").notNull(),
+  mergedUpdateCount: integer("merged_update_count").notNull().default(0),
+  stateBlob: bytea("state_blob").notNull(),
+  plainTextExtract: text("plain_text_extract").notNull().default(""),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const docNamedVersions = pgTable("doc_named_versions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  documentId: uuid("document_id")
+    .notNull()
+    .references(() => documents.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  stateBlob: bytea("state_blob").notNull(),
+  createdBy: uuid("created_by")
+    .notNull()
+    .references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const schema = {
   workspaces,
   channels,
   channelSequences,
   channelMembers,
+  channelMemberBuckets,
   messages,
   messageIdempotencyKeys,
   messageReactions,
@@ -319,5 +409,10 @@ export const schema = {
   refreshSessions,
   guestResourceGrants,
   auditLogs,
+  documents,
+  docAcls,
+  docYjsUpdates,
+  docSnapshots,
+  docNamedVersions,
 };
 export type NexusSchema = typeof schema;

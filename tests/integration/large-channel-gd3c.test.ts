@@ -315,6 +315,150 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
     }
   });
 
+  it("denies Redis topic SUBSCRIBE for non-member/guest and unsubscribes large-channel topic when sole removed viewer is revoked", async () => {
+    const privLargeCh = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "priv-large-acl-topic", type: "PRIVATE" }),
+      })
+    ).json()) as { id: string };
+    const topic = `ws:${wsId}:ch:${privLargeCh.id}:events`;
+
+    // Seed 500 thành viên DB (> LARGE_CHANNEL_THRESHOLD = 300) nhưng KHÔNG thêm nonMember hay ungrantedGuest
+    await pgEnv.ownerPool.query(
+      `INSERT INTO channel_members (workspace_id, channel_id, user_id, role)
+       SELECT $1::uuid, $2::uuid, (substr(md5(g::text || $2::text), 1, 8) || '-' ||
+                       substr(md5(g::text || $2::text), 9, 4) || '-4' ||
+                       substr(md5(g::text || $2::text), 14, 3) || '-8' ||
+                       substr(md5(g::text || $2::text), 18, 3) || '-' ||
+                       substr(md5(g::text || $2::text), 21, 12))::uuid,
+              'MEMBER'
+       FROM generate_series(1, 500) AS g`,
+      [wsId, privLargeCh.id],
+    );
+
+    const nonMember = await registerAndJoinWorkspace({
+      apiBaseUrl,
+      wsId,
+      ownerJwt,
+      email: `nonmem-${Date.now().toString(36)}@acme.local`,
+      displayName: "Non Member",
+      role: "MEMBER",
+    });
+    const ungrantedGuest = await registerAndJoinWorkspace({
+      apiBaseUrl,
+      wsId,
+      ownerJwt,
+      email: `guest-no-grant-${Date.now().toString(36)}@acme.local`,
+      displayName: "Ungranted Guest",
+      role: "GUEST",
+    });
+    const invitedMember = await registerAndJoinWorkspace({
+      apiBaseUrl,
+      wsId,
+      ownerJwt,
+      email: `priv-mem-${Date.now().toString(36)}@acme.local`,
+      displayName: "Invited Private Member",
+      role: "MEMBER",
+    });
+
+    const nonMemWs = await connectWsClient({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: nonMember.jwt,
+    });
+    const guestWs = await connectWsClient({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: ungrantedGuest.jwt,
+    });
+    const memWs = await connectWsClient({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: invitedMember.jwt,
+    });
+
+    try {
+      // 1. Non-member & ungranted Guest thử subscribe -> bị từ chối CHANNEL_ACCESS_DENIED và KHÔNG kích hoạt SUBSCRIBE topic Redis
+      nonMemWs.send("channel.subscribe", { channelId: privLargeCh.id });
+      const nmErr = await nonMemWs.waitForEvent((e) => e.type === "ws.error");
+      expect(nmErr.payload.code).toBe("CHANNEL_ACCESS_DENIED");
+      expect(gatewayHandle.getSubscribedTopics()).not.toContain(topic);
+
+      guestWs.send("channel.subscribe", { channelId: privLargeCh.id });
+      const gErr = await guestWs.waitForEvent((e) => e.type === "ws.error");
+      expect(gErr.payload.code).toBe("CHANNEL_ACCESS_DENIED");
+      expect(gatewayHandle.getSubscribedTopics()).not.toContain(topic);
+
+      // 2. Thêm invitedMember vào kênh lớn -> subscribe được (pull mode) & topic Redis được bật
+      expect(
+        (
+          await fetch(
+            `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privLargeCh.id}/members`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+              body: JSON.stringify({ userId: invitedMember.userId }),
+            },
+          )
+        ).status,
+      ).toBe(201);
+
+      memWs.send("channel.subscribe", { channelId: privLargeCh.id });
+      const okSub = await memWs.waitForEvent(
+        (e) => e.type === "channel.subscribed" && e.payload.channelId === privLargeCh.id,
+      );
+      expect(okSub.payload.presenceMode).toBe("pull");
+      expect(gatewayHandle.getSubscribedTopics()).toContain(topic);
+
+      // 3. Gỡ invitedMember -> nhận ctrl:revoke, Gateway tự UNSUBSCRIBE topic kênh lớn (do hết viewer cục bộ) & ngừng giao tin mới
+      expect(
+        (
+          await fetch(
+            `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privLargeCh.id}/members/${invitedMember.userId}`,
+            { method: "DELETE", headers: { Authorization: `Bearer ${ownerJwt}` } },
+          )
+        ).status,
+      ).toBe(200);
+      await memWs.waitForEvent(
+        (e) => e.type === "ctrl:revoke" && e.payload.channelId === privLargeCh.id,
+      );
+
+      // Đợi Gateway gỡ topic xong
+      const dl = Date.now() + 3000;
+      while (Date.now() < dl && gatewayHandle.getSubscribedTopics().includes(topic)) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(gatewayHandle.getSubscribedTopics()).not.toContain(topic);
+
+      const postRevoke = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privLargeCh.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "Post revoke secret",
+            clientMessageId: crypto.randomUUID(),
+          }),
+        })
+      ).json()) as { messageId: string };
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(
+        memWs.events.some(
+          (e) => e.type === "chat.message" && e.payload.id === postRevoke.messageId,
+        ),
+      ).toBe(false);
+    } finally {
+      nonMemWs.ws.close();
+      guestWs.ws.close();
+      memWs.ws.close();
+    }
+  });
+
   it("switches a 5,000-member channel to pull presence, maintains O(1) SQL & live fanout, enforces @channel ACL, and cuts removed member", async () => {
     const largeCh = (await (
       await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {

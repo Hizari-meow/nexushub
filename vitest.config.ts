@@ -15,6 +15,7 @@ export default defineConfig({
           name: "integration",
           include: ["tests/integration/**/*.test.ts"],
           environment: "node",
+          maxWorkers: process.env.CI ? 3 : undefined,
           testTimeout: 120_000,
           hookTimeout: 120_000,
         },

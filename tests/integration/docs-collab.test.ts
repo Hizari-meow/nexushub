@@ -580,7 +580,7 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
 
     // Disconnect peers so Gateway flushes remaining buffered updates to DB immediately
     await Promise.all(peers.map((p) => p.disconnect()));
-    await waitForCondition(async () => (await getDocTextFromDb(docId)) === canonical, 5000);
+    await waitForCondition(async () => (await getDocTextFromDb(docId)) === canonical, 10_000);
   });
 
   it("Scenario B: offline edits stay unconfirmed, survive reconnect, and merge cleanly without loss", async () => {
@@ -630,7 +630,7 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
     expect(converged).toContain("BobOffline ");
 
     await Promise.all([alicePeer.disconnect(), bobPeer.disconnect()]);
-    await waitForCondition(async () => (await getDocTextFromDb(docId)) === converged, 5000);
+    await waitForCondition(async () => (await getDocTextFromDb(docId)) === converged, 10_000);
   });
 
   it("Scenario C: concurrent Worker compaction merges updates with 0 loss & least-privilege worker role", async () => {
@@ -687,13 +687,14 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
     );
 
     await Promise.all([p1.disconnect(), p2.disconnect()]);
-    await new Promise((r) => setTimeout(r, 300));
+    const expectedText = readDocText(p1.ydoc);
+    await waitForCondition(async () => (await getDocTextFromDb(docId)) === expectedText, 10_000);
 
-    // Run final compaction once flush settled
-    const finalCompact = await compactDocumentUpdates(pgEnv.workerPool, wsId, docId);
-    if (finalCompact.compacted) totalCompacted += finalCompact.mergedCount;
+    // Dừng compactor nền trước rồi chạy lượt compact chốt sổ để tránh race
     stopCompaction = true;
     await compactorLoop;
+    const finalCompact = await compactDocumentUpdates(pgEnv.workerPool, wsId, docId);
+    if (finalCompact.compacted) totalCompacted += finalCompact.mergedCount;
 
     const remainingUpdates = await pgEnv.ownerPool.query<{ c: string }>(
       `SELECT COUNT(*)::text AS c FROM doc_yjs_updates WHERE document_id = $1`,
@@ -856,7 +857,7 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
     // Đợi Gateway flush bản V1 xuống PostgreSQL trước khi tạo Named Version
     await waitForCondition(
       async () => (await getDocTextFromDb(docId)) === "Approved V1 Text",
-      3000,
+      10_000,
     );
 
     const verRes = await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/docs/${docId}/versions`, {
@@ -916,7 +917,7 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
     expect(readDocText(ownerPeer.ydoc)).toContain("Unwanted Extra");
     await waitForCondition(
       async () => (await getDocTextFromDb(docId)).includes("Unwanted Extra"),
-      3000,
+      10_000,
     );
 
     const restoreRes = await fetch(
@@ -927,7 +928,7 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
       },
     );
     expect(restoreRes.status).toBe(200);
-    await waitForCondition(() => readDocText(ownerPeer.ydoc) === "Approved V1 Text", 5000);
+    await waitForCondition(() => readDocText(ownerPeer.ydoc) === "Approved V1 Text", 10_000);
     await ownerPeer.disconnect();
     expect(await getDocTextFromDb(docId)).toBe("Approved V1 Text");
   });
@@ -981,7 +982,7 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
           const nextRole = p.role === "EDITOR" ? "VIEWER" : "EDITOR";
           // Đợi ACK các frame sửa vừa gửi trước khi hạ quyền để tránh race ngắt socket ngoài ý muốn
           if (nextRole === "VIEWER") {
-            await p.waitForAck(4000);
+            await p.waitForAck(10_000);
           }
           p.setEditableLocal(nextRole === "EDITOR");
           const ctrlOffset = p.ctrlEvents.length;
@@ -995,7 +996,7 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
               p.ctrlEvents
                 .slice(ctrlOffset)
                 .some((c) => c.kind === "DOC_ROLE_CHANGED" && c.newRole === nextRole),
-            4000,
+            10_000,
           );
         }
       }

@@ -4,7 +4,7 @@ import type { INestApplication } from "@nestjs/common";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createApiApp } from "@nexushub/api";
+import { createApiApp, TokenService } from "@nexushub/api";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
 import { LARGE_CHANNEL_THRESHOLD } from "@nexushub/shared";
@@ -847,7 +847,7 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
       })
     ).json()) as { id: string };
 
-    // Seed sẵn 3.000 thành viên nền (kênh lớn) + tạo 250 user thật
+    // Seed sẵn 3.000 thành viên nền (kênh lớn) + 250 user thật qua SQL + TokenService (tránh 250 lần Argon2id gây nghẽn CPU CI)
     await pgEnv.ownerPool.query(
       `INSERT INTO channel_members (workspace_id, channel_id, user_id, role)
        SELECT $1::uuid, $2::uuid, (substr(md5(g::text || $2::text), 1, 8) || '-' ||
@@ -860,17 +860,35 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
       [wsId, ch.id],
     );
 
-    const stormUsers: Array<{ userId: string; jwt: string }> = [];
-    for (let i = 0; i < 250; i++) {
-      const u = await registerAndJoinWorkspace({
-        apiBaseUrl,
-        wsId,
-        ownerJwt,
-        email: `storm-u${i}-${Date.now().toString(36)}@acme.local`,
-        displayName: `Storm ${i}`,
-      });
-      stormUsers.push(u);
-    }
+    const tokenService = apiApp.get(TokenService);
+    const stormUsers: Array<{ userId: string; jwt: string }> = Array.from({ length: 250 }, () => ({
+      userId: crypto.randomUUID(),
+      jwt: "",
+    }));
+    await pgEnv.ownerPool.query(
+      `INSERT INTO users (id, email, password_hash, display_name)
+       SELECT id, 'storm-' || id::text || '@acme.local', 'non-login-storm-hash', 'Storm ' || ordinality
+       FROM UNNEST($1::uuid[]) WITH ORDINALITY AS t(id, ordinality)`,
+      [stormUsers.map((u) => u.userId)],
+    );
+    await pgEnv.ownerPool.query(
+      `INSERT INTO workspace_memberships (id, workspace_id, user_id, role, status)
+       SELECT gen_random_uuid(), $1::uuid, id, 'MEMBER', 'ACTIVE'
+       FROM UNNEST($2::uuid[]) AS t(id)`,
+      [wsId, stormUsers.map((u) => u.userId)],
+    );
+    await Promise.all(
+      stormUsers.map(async (u) => {
+        const signed = await tokenService.signAccessToken({
+          userId: u.userId,
+          sessionId: crypto.randomUUID(),
+          scope: "workspace",
+          workspaceId: wsId,
+          role: "MEMBER",
+        });
+        u.jwt = signed.token;
+      }),
+    );
 
     // 100 user đã tham gia trước để lát nữa rời song song với 150 user tham gia mới
     await Promise.all(

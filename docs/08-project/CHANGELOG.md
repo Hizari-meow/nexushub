@@ -2,6 +2,19 @@
 
 Tất cả thay đổi đáng chú ý của dự án được ghi lại tại đây theo quy ước [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.0] — Giai đoạn 4a: Vá GĐ3c & Soạn thảo Cộng tác TipTap MIT + Yjs CRDT (2026-11-30)
+### Fixed & Improved (Bước 0 GĐ3c: 5/5 Commits)
+- `[Load Test/Perf]` Tách riêng `API`, `Worker`, `Gateway` và `4` tiến trình Driver Shard trong [run-load-test-gd3c.ts](../../scripts/run-load-test-gd3c.ts), chứng minh công cụ sinh tải không nghẽn (`CPU <= 31,8%`) mà chính Gateway đơn lẻ bão hoà CPU (`77,3–87,4%`), sửa kết luận điểm gãy `p95 > 300 ms` nằm giữa `500` WS (`191,48 ms`) và `800` WS (`321,57 ms`); đo lại đủ 5 mốc dưới đúng cấu hình mặc định tại [deployment-guide.md §5](../04-operations/deployment-guide.md#5-giá-trị-cấu-hình-mặc-định-khi-triển-khai-production-defaults) (`500 WS` `p95=149,53ms`).
+- `[DB/Concurrency]` Migration `0014_channel_member_buckets.sql`: thay đếm thành viên đơn dòng bằng 16-bucket sharded counter (`channel_member_buckets`) kèm trigger giảm tranh chấp bão join/leave 250 thao tác (`p95 908,6 -> 429,8 ms`, `0` deadlock/`0` drift).
+- `[Security/SQL]` Bổ sung test chứng minh non-member/guest không kích hoạt được Redis `SUBSCRIBE` và bị cắt khi gỡ khỏi kênh lớn; xác nhận `ChatService.sendMessage` giữ đúng `6` câu SQL (`3` tx + `3` nghiệp vụ).
+
+### Added (Bước 1–3 GĐ4a: Collaborative Docs)
+- `[DB/RLS]` Migration `0015_collab_docs_gd4a.sql`: tạo `documents`, `doc_acls` (`OWNER`/`EDITOR`/`COMMENTER`/`VIEWER`), `doc_yjs_updates` (`BIGSERIAL id`, bỏ `seq`), `doc_snapshots`, `doc_named_versions` với `ENABLE + FORCE ROW LEVEL SECURITY`, phân quyền cột tối thiểu cho `worker_system_user`, `list_compaction_candidate_docs(INTEGER)` (`SECURITY DEFINER`), nâng `CI-RLS-CHECK` và test cô lập tenant (`12/12`).
+- `[API/Docs]` Xây dựng `DocsService`, `DocsController` (`/api/v1/workspaces/:wsId/docs*`) và `InternalDocsController`: CRUD tài liệu `WORKSPACE`/`RESTRICTED`, cập nhật & gỡ ACL phát `ctrl:revoke` (`DOC_ROLE_CHANGED` / `DOC_ACCESS_REVOKED`), Named Versions (lưu mốc & khôi phục bằng update Yjs mới không xoá lịch sử), và chia lô ghép `mergeUpdatesInChunks` tránh suy giảm $O(K^2)$.
+- `[Gateway/Worker]` Cài đặt phòng Yjs `/ws/docs/:docId` (`earlyQueue`, `loadingRooms`, subscribe trước đọc DB + `gw_sync_step1`, batch 400 ms + `DOC_MSG_FLUSH`, giới hạn 256 KiB/frame & 5 MiB state, rate limit per-`(doc, user)`, backpressure `4008`), kiểm ACL từng frame ghi (`decoded.structs/ds` cho `SyncStep2`), phát ACK `StateVector`, rà soát định kỳ khi mất `ctrl:revoke`; Worker `compactDocumentUpdates` khoá `pg_advisory_xact_lock` và chỉ xoá đúng `WHERE id = ANY($mergedIds)`.
+- `[Web/Security]` Tích hợp TipTap MIT 100% (`StarterKit`, `Collaboration`, `CollaborationCursor`, `Link`) + `y-indexeddb` offline/tự bù + xoá cache cục bộ khi bị thu hồi quyền, lọc XSS (`isAllowedDocLinkUrl`, `sanitizePastedDocHtml`), header CSP chặt tại `next.config.ts`, lập bảng kiểm toán 51 gói MIT tại [dependency-policy.md](../06-security/dependency-policy.md).
+- `[QA/Docs]` Bổ sung bộ integration Spike 02 A–E + **250-round multi-GW fuzz test** (`docs-collab.test.ts` `6/6`), Playwright E2E hai trình duyệt (`collab-docs.spec.ts`), benchmark GĐ4a (`1k/10k/50k`), [code-tour-GD4a.md](../09-learning/code-tour-GD4a.md), [GD4a-collab-docs-review.md](./gate-reviews/GD4a-collab-docs-review.md) và cập nhật [risk-register.md](./risk-register.md).
+
 ## [0.10.0] — Giai đoạn 3c (Thu hẹp): Vá GĐ3b, Kênh lớn > 300 Thành viên & Đo tải Đa mốc (2026-11-30)
 ### Fixed & Hardened (Bước 0: 5/5 Commit Khép GĐ3b)
 - `[Chat/Ordering]` Migration `0012_mutation_versions.sql`: bổ sung `edit_version` và `reaction_version` đơn điệu kèm `FOR UPDATE` khoá dòng khi sửa/reaction; nâng cấp `ChannelReorderBuffer` theo quy tắc **delete-wins** và chống reaction "ma" (kiểm chứng bằng 50 vòng xáo trộn thứ tự qua 2 Outbox Relay song song).

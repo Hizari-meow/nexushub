@@ -72,3 +72,28 @@ Cấu hình chi tiết chuẩn triển khai được ghi tại [deployment-guide
 |---|---|---|---|
 | **Scale ngang ≥ 2 Gateway + Nginx/HAProxy (`ha` profile) & > 1.000 WS** | **CHƯA CHẠY** | Chạy 2–4 pod Gateway riêng biệt + dùng chung chuỗi frame JSON khi broadcast cùng kênh sẽ giữ mỗi pod dưới ~400 WS, đẩy ngưỡng `p95 < 300 ms` lên vượt 1.000 WS. | Chạy cụm `docker-compose` `ha` + k6 từ máy tải ngoài laptop tại GĐ6. |
 | **Độ tin cậy `p99` dài hạn (≥ 10–15 phút tải ổn định)** | **CHƯA CHẠY** | Bài đo 3 vòng × 60 tin hiện tại chỉ đủ phản ánh xu hướng. | Chạy soak test k6 dài hạn ở GĐ6 trước khi công bố SLA `p99`. |
+
+---
+
+## 6. Kết quả Đo Hiệu năng Soạn thảo Cộng tác GĐ4a (`TipTap MIT + Yjs + Compaction`)
+
+**Kịch bản đo:** [scripts/run-benchmark-gd4a.ts](../../scripts/run-benchmark-gd4a.ts) — chạy trên cùng cấu hình phần cứng (`Intel Core i9-9880H`, `16 GiB RAM`, Node `v24.16.0`, PostgreSQL `16` + Redis `7` Docker, `5` vòng lặp đo mở tài liệu mỗi mốc, `3` vòng × `100` cập nhật cho sync latency & DB batch write).
+
+### 6.1. Độ trễ Mở Tài liệu Theo Số Lượng `doc_yjs_updates` (Chưa Nén vs Đã Nén)
+
+| Số updates chưa nén | Kích thước State | Chưa nén — Phẳng (`Y.mergeUpdates` cũ) | Chưa nén — Chia lô (`mergeUpdatesInChunks`, 250) | Thời gian Worker Compaction | **Sau Compaction (`1` snapshot)** | Mức cải thiện |
+|---|---|---|---|---|---|---|
+| **1.000** | `8.883–9.884 B` | `39,60 ms` `[32,29..53,42]` | `23,69 ms` `[21,05..37,52]` | `40,68 ms` | **`12,69 ms`** `[11,08..13,55]` | **3,1×** *(so với phẳng)* / **1,9×** *(so với chia lô)* |
+| **10.000** | `99.884 B` | **`2.365,45 ms`** `[1.708,79..2.509,21]` | `99,18 ms` `[94,84..108,49]` | `124,03 ms` | **`24,52 ms`** `[18,02..76,19]` | **96–141×** *(so với phẳng)* / **4,0×** *(so với chia lô)* |
+| **50.000** | `533.502 B` | Quá ngưỡng `> 5` phút *(nghẽn $O(K^2)$)* | `386,25 ms` `[374,30..408,49]` | `556,13 ms` | **`47,68 ms`** `[43,97..53,02]` | **8,1×** *(so với chia lô)* |
+
+> [!NOTE]
+> Phát hiện hiệu năng thật khi chạy mốc `10.000`–`50.000`: gọi `Y.mergeUpdates(parts)` phẳng trên hàng vạn `Uint8Array` nhỏ trong `yjs@13.6.24` có chi phí $O(K^2)$. Bổ sung `mergeUpdatesInChunks(..., 250)` ([doc-sanitize.ts](../../packages/shared/src/doc-sanitize.ts)) dùng chung cho cả API read lẫn Worker compaction đã giảm độ trễ ở `10.000` từ `2,36 s` xuống `99 ms` và giúp đọc/nén `50.000` updates hoàn tất dưới `0,56 s`, còn đọc sau compaction ổn định ở **`47,68 ms`**.
+
+### 6.2. Độ trễ Đồng bộ, Bộ nhớ Phòng & Thông lượng Ghi DB
+
+| Chỉ số Đo | Điều kiện Đo | Kết quả Đo Thực tế (`Median [Range]`) | Giới hạn & Ghi chú |
+|---|---|---|---|
+| **Sync latency 2 client (C2S + Gateway + S2C)** | `3` vòng × `100` update nối tiếp qua `1` Gateway (`yjsRateLimitMax = 10.000` để đo thuần tầng sync) | `p50 = 0,80 ms` `[0,76..0,92]`, `p95 = 1,39 ms` `[1,37..1,78]`, `p99 = 1,85 ms` `[1,77..2,07]` | Đo loopback trên 1 máy, không có WAN jitter và bỏ qua giới hạn rate limit thao tác người thật. |
+| **Bộ nhớ Gateway mỗi phòng mở (`RAM/room`)** | Mở đồng thời `50` phòng `Y.Doc` rỗng/nhỏ trên 1 Gateway | `heapDelta = 48,75 MiB` (**`998,44 KiB` heap/phòng**), `rssDelta = 0,77 MiB` | Không ngoại suy tuyến tính cho hàng nghìn phòng có kích thước `Y.Doc` 1–5 MiB. |
+| **Thông lượng ghi lô PostgreSQL (`POST /internal/.../yjs-updates`)** | `3` vòng × `200` HTTP batch calls với `app_rls_user` + `FORCE RLS` | **`1.283,1` batches/s** (`[1.181, 1.478, 1.283,1]`) | Mỗi batch chứa tối đa vài trăm ms gõ gom lại (1–50 updates/batch). |

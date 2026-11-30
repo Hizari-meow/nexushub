@@ -1066,4 +1066,208 @@ describe("GD3b Collaboration Integration (Edit/Delete, Threads, Reactions, Menti
       bobConn.ws.close();
     }
   });
+
+  it("never leaks deleted message content across history, afterSeq, thread preview/replies, internal/gateway cache, unread/mentions, or channel list", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "delete-leak-audit", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+    await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    });
+
+    const bobConn = await connectWsAndSubscribe({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: bobJwt,
+      channelId: ch.id,
+    });
+    const internalSecret =
+      process.env.INTERNAL_API_SECRET ?? "nexushub_dev_internal_api_secret_key";
+    try {
+      // Tạo root (có @bob, @channel, reaction) + reply thread (alsoSendToChannel + @bob)
+      const root = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "TOP_SECRET_ROOT_PAYLOAD",
+            clientMessageId: crypto.randomUUID(),
+            mentionedUserIds: [bobId],
+            mentionChannel: true,
+          }),
+        })
+      ).json()) as { messageId: string; seq: number };
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message" && e.payload.id === root.messageId,
+      );
+
+      await fetch(
+        `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages/${root.messageId}/reactions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({ emoji: "🔒" }),
+        },
+      );
+
+      const reply = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "TOP_SECRET_REPLY_PAYLOAD",
+            clientMessageId: crypto.randomUUID(),
+            parentMessageId: root.messageId,
+            alsoSendToChannel: true,
+            mentionedUserIds: [bobId],
+          }),
+        })
+      ).json()) as { messageId: string; seq: number };
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message" && e.payload.id === reply.messageId,
+      );
+
+      // Xoá cả reply lẫn root
+      expect(
+        (
+          await fetch(
+            `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages/${reply.messageId}`,
+            { method: "DELETE", headers: { Authorization: `Bearer ${ownerJwt}` } },
+          )
+        ).status,
+      ).toBe(200);
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message_deleted" && e.payload.messageId === reply.messageId,
+      );
+
+      expect(
+        (
+          await fetch(
+            `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages/${root.messageId}`,
+            { method: "DELETE", headers: { Authorization: `Bearer ${ownerJwt}` } },
+          )
+        ).status,
+      ).toBe(200);
+      await bobConn.waitForEvent(
+        (e) => e.type === "chat.message_deleted" && e.payload.messageId === root.messageId,
+      );
+
+      // Kiểm chứng trực tiếp trong DB: chính sách tombstone xoá sạch content & mention_channel
+      const rawRows = await pgEnv.ownerPool.query<{
+        id: string;
+        content: string;
+        mention_channel: boolean;
+        deleted_at: Date | null;
+      }>(
+        `SELECT id, content, mention_channel, deleted_at FROM messages WHERE id = ANY($1::uuid[])`,
+        [[root.messageId, reply.messageId]],
+      );
+      expect(rawRows.rows).toHaveLength(2);
+      for (const r of rawRows.rows) {
+        expect(r.deleted_at).not.toBeNull();
+        expect(r.content).toBe("");
+        expect(r.mention_channel).toBe(false);
+      }
+
+      // Phòng thủ chiều sâu: giả lập có dòng cũ/lỗi DB còn chữ trong content dù deleted_at IS NOT NULL
+      await pgEnv.ownerPool.query(
+        `UPDATE messages SET content = 'STALE_DB_SECRET_LEAK', mention_channel = true WHERE id = $1`,
+        [root.messageId],
+      );
+
+      const assertSanitizedDeleted = (item: ChatMessageItem) => {
+        expect(item.deletedAt).not.toBeNull();
+        expect(item.content).toBe("");
+        expect(item.mentionChannel).toBe(false);
+        expect(item.mentionedUserIds).toEqual([]);
+        expect(item.reactions).toEqual([]);
+      };
+
+      // 1. Đường đọc lịch sử (default / beforeSeq)
+      const histRes = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages?limit=50`, {
+          headers: { Authorization: `Bearer ${bobJwt}` },
+        })
+      ).json()) as { items: ChatMessageItem[] };
+      expect(histRes.items).toHaveLength(2);
+      histRes.items.forEach(assertSanitizedDeleted);
+
+      // 2. Đường bù tin (afterSeq=0)
+      const afterRes = (await (
+        await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages?afterSeq=0&limit=50`,
+          { headers: { Authorization: `Bearer ${bobJwt}` } },
+        )
+      ).json()) as { items: ChatMessageItem[] };
+      expect(afterRes.items).toHaveLength(2);
+      afterRes.items.forEach(assertSanitizedDeleted);
+
+      // 3. Đường xem trước thread (parent) và replies
+      const threadRes = (await (
+        await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/messages/${root.messageId}/replies`,
+          { headers: { Authorization: `Bearer ${bobJwt}` } },
+        )
+      ).json()) as { parent: ChatMessageItem; items: ChatMessageItem[] };
+      assertSanitizedDeleted(threadRes.parent);
+      expect(threadRes.items).toHaveLength(1);
+      threadRes.items.forEach(assertSanitizedDeleted);
+
+      // 4. Đường Internal API hydrate theo id và batch-range (Gateway)
+      const internalSingleRes = await fetch(
+        `${apiBaseUrl}/internal/v1/chat/messages/${root.messageId}?workspaceId=${wsId}`,
+        { headers: { "x-internal-secret": internalSecret } },
+      );
+      expect(internalSingleRes.status).toBe(200);
+      assertSanitizedDeleted((await internalSingleRes.json()) as ChatMessageItem);
+
+      const internalBatchRes = await fetch(`${apiBaseUrl}/internal/v1/chat/messages/batch-range`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-secret": internalSecret,
+        },
+        body: JSON.stringify({
+          workspaceId: wsId,
+          channelId: ch.id,
+          minSeq: 1,
+          maxSeq: 10,
+        }),
+      });
+      expect(internalBatchRes.status).toBe(200);
+      const batchPayload = (await internalBatchRes.json()) as { items: ChatMessageItem[] };
+      expect(batchPayload.items).toHaveLength(2);
+      batchPayload.items.forEach(assertSanitizedDeleted);
+
+      // 5. Gateway cache trên Redis không giữ bản cũ/đã xoá
+      expect(await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${root.seq}`)).toBeNull();
+      expect(await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${reply.seq}`)).toBeNull();
+
+      // 6. Unread & mention summary không đếm tin đã xoá
+      const unreadRes = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/unread-summary`, {
+          headers: { Authorization: `Bearer ${bobJwt}` },
+        })
+      ).json()) as { items: UnreadChannelSummaryItem[] };
+      const sum = unreadRes.items.find((i) => i.channelId === ch.id)!;
+      expect(sum.unreadCount).toBe(0);
+      expect(sum.mentionCount).toBe(0);
+
+      // 7. Danh sách kênh không làm lộ nội dung tin
+      const channelsRes = await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        headers: { Authorization: `Bearer ${bobJwt}` },
+      });
+      const channelsText = await channelsRes.text();
+      expect(channelsText).not.toContain("TOP_SECRET");
+      expect(channelsText).not.toContain("STALE_DB_SECRET_LEAK");
+    } finally {
+      bobConn.ws.close();
+    }
+  });
 });

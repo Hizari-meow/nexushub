@@ -144,6 +144,7 @@ export class ChatService {
             userIds,
           }))
         : [];
+      const isDeleted = Boolean(r.deleted_at);
       return {
         id: r.id,
         workspaceId: r.workspace_id,
@@ -152,13 +153,13 @@ export class ChatService {
         clientMessageId: r.client_message_id,
         senderId: r.sender_id,
         senderDisplayName: r.sender_display_name,
-        content: r.deleted_at ? "" : r.content,
+        content: isDeleted ? "" : r.content,
         parentMessageId: r.parent_message_id,
         alsoSendToChannel: r.also_send_to_channel,
         replyCount: Number(r.reply_count ?? 0),
-        mentionChannel: r.mention_channel,
-        mentionedUserIds: mentionsByMsg.get(r.id) ?? [],
-        reactions,
+        mentionChannel: isDeleted ? false : r.mention_channel,
+        mentionedUserIds: isDeleted ? [] : (mentionsByMsg.get(r.id) ?? []),
+        reactions: isDeleted ? [] : reactions,
         editedAt: r.edited_at ? r.edited_at.toISOString() : null,
         editVersion: Number(r.edit_version ?? 0),
         reactionVersion: Number(r.reaction_version ?? 0),
@@ -1118,7 +1119,7 @@ export class ChatService {
 
       const updRes = await client.query<{ seq: string; deleted_at: Date }>(
         `UPDATE messages
-         SET deleted_at = now(), content = ''
+         SET deleted_at = now(), content = '', mention_channel = false
          WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
          RETURNING seq::text AS seq, deleted_at`,
         [input.workspaceId, input.messageId],

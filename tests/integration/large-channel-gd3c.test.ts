@@ -4,7 +4,7 @@ import type { INestApplication } from "@nestjs/common";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createApiApp, DatabaseService } from "@nexushub/api";
+import { createApiApp } from "@nexushub/api";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
 import { LARGE_CHANNEL_THRESHOLD } from "@nexushub/shared";
@@ -165,6 +165,7 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
   let telemetryShutdown: () => Promise<void>;
   const allowedOrigin = "http://127.0.0.1:3005";
 
+  let apiAppPool: Pool;
   let wsId: string;
   let ownerJwt: string;
 
@@ -175,7 +176,7 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
     const pgPort = pgEnv.container.getPort();
     const pgDb = pgEnv.container.getDatabase();
 
-    const apiAppPool = new Pool({
+    apiAppPool = new Pool({
       connectionString: `postgres://app_rls_user:app_rls_dev_pass@${pgHost}:${pgPort}/${pgDb}`,
       max: 25,
     });
@@ -583,24 +584,32 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
       );
       expect(memberAtCh.status).toBe(403);
 
-      // Bắt chính xác số câu SQL của sendMessage trên kênh 5.000 thành viên
-      const dbService = apiApp.get(DatabaseService);
-      const origWithTenant = dbService.withTenant.bind(dbService);
-      let recordedSqlCount = 0;
-      dbService.withTenant = (async (targetWsId, fn) =>
-        origWithTenant(targetWsId, async (ctx) => {
-          const origQuery = ctx.client.query.bind(ctx.client);
-          let count = 0;
-          ctx.client.query = ((...args: unknown[]) => {
-            count += 1;
-            return (origQuery as (...a: unknown[]) => unknown)(...args);
-          }) as typeof ctx.client.query;
-          try {
-            return await fn(ctx);
-          } finally {
-            recordedSqlCount = count;
+      // Bắt chính xác toàn bộ 6 câu SQL (từ BEGIN -> COMMIT) của sendMessage trên kênh 5.000 thành viên
+      const origConnect = apiAppPool.connect.bind(apiAppPool);
+      const txBatches: string[][] = [];
+      apiAppPool.connect = (async () => {
+        const client = await origConnect();
+        const batch: string[] = [];
+        const origQuery = client.query.bind(client);
+        const origRelease = client.release.bind(client);
+        client.query = ((sqlOrConfig: unknown, ...rest: unknown[]) => {
+          const sql =
+            typeof sqlOrConfig === "string"
+              ? sqlOrConfig
+              : String((sqlOrConfig as { text?: string })?.text ?? "");
+          batch.push(sql);
+          return (origQuery as (...a: unknown[]) => unknown)(sqlOrConfig, ...rest);
+        }) as typeof client.query;
+        client.release = ((err?: Error | boolean) => {
+          client.query = origQuery;
+          client.release = origRelease;
+          if (batch.some((s) => s.includes("INSERT INTO outbox_events"))) {
+            txBatches.push(batch);
           }
-        })) as typeof dbService.withTenant;
+          return origRelease(err);
+        }) as typeof client.release;
+        return client;
+      }) as typeof apiAppPool.connect;
 
       let ownerBroadcastId = "";
       try {
@@ -619,10 +628,21 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
         expect(ownerSend.status).toBe(201);
         ownerBroadcastId = ((await ownerSend.json()) as { messageId: string }).messageId;
       } finally {
-        dbService.withTenant = origWithTenant;
+        apiAppPool.connect = origConnect;
       }
-      // Bất biến O(1) NFR-03: sendMessage đúng 3 câu SQL nghiệp vụ bên trong withTenant (+ 3 lệnh BEGIN/SET LOCAL/COMMIT = 6) trên kênh 5.000 TV
-      expect(recordedSqlCount).toBe(3);
+      // Bất biến O(1) NFR-03: đúng 6 câu SQL (BEGIN + set_config + channel_members + idempotency + single-CTE [seq/idem/msg/outbox] + COMMIT)
+      expect(txBatches).toHaveLength(1);
+      const sendSqls = txBatches[0]!;
+      expect(sendSqls).toHaveLength(6);
+      expect(sendSqls[0]?.trim()).toBe("BEGIN");
+      expect(sendSqls[1]).toContain("set_config('app.workspace_id'");
+      expect(sendSqls[2]).toContain("FROM channel_members");
+      expect(sendSqls[3]).toContain("FROM message_idempotency_keys");
+      expect(sendSqls[4]).toContain("UPDATE channel_sequences");
+      expect(sendSqls[4]).toContain("INSERT INTO message_idempotency_keys");
+      expect(sendSqls[4]).toContain("INSERT INTO messages");
+      expect(sendSqls[4]).toContain("INSERT INTO outbox_events");
+      expect(sendSqls[5]?.trim()).toBe("COMMIT");
 
       // Cả 20 kết nối WS đang mở đều nhận được tin live
       await Promise.all(

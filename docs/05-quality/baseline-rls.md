@@ -114,6 +114,14 @@ Mỗi lần ghi (`baseline-rls-multiscale`) thực hiện tuần tự **7 câu l
 | `markChannelRead` | `6` | `6` | `6` | — |
 | `getUnreadSummary` | `4` | `4` | `4` | — |
 
+- **Xác nhận phân rã đúng `6` câu SQL mỗi tin `sendMessage` (kiểm chứng trực tiếp tại `Pool.connect` trên kênh `5.000` TV ở `large-channel-gd3c.test.ts`):**
+  1. `BEGIN`
+  2. `SELECT set_config('app.workspace_id', $1, true)`
+  3. `SELECT cm.role, (g.resource_id IS NOT NULL) AS has_guest_grant FROM channel_members cm LEFT JOIN guest_resource_grants g ...` *(kiểm tra tư cách thành viên + quyền Guest)*
+  4. `SELECT message_id, seq::text AS seq, created_at FROM message_idempotency_keys ...` *(kiểm tra trùng `client_message_id` trước khi khoá sequence)*
+  5. **Single-CTE nguyên tử:** `WITH seq_update AS (UPDATE channel_sequences ...), idem_insert AS (INSERT INTO message_idempotency_keys ...), msg_insert AS (INSERT INTO messages ...), outbox_insert AS (INSERT INTO outbox_events ...)` *(cấp `seq` + lưu idempotency + lưu tin + ghi outbox trong 1 round-trip SQL)*
+  6. `COMMIT`
+
 ---
 
 ## 6. Bổ sung Đo Lặp Kênh Nóng Full-Stack (`5` vòng/cấu hình — GĐ3c Bước 0)

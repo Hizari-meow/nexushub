@@ -13,3 +13,36 @@ body {
   color: var(--text-primary);
   font-family: Inter, system-ui, sans-serif;
 }
+
+.ProseMirror {
+  outline: none;
+  min-height: 22rem;
+}
+
+.ProseMirror a {
+  color: #2563eb;
+  text-decoration: underline;
+}
+
+.collaboration-cursor__caret {
+  border-left: 2px solid;
+  margin-left: -1px;
+  margin-right: -1px;
+  pointer-events: none;
+  position: relative;
+  word-break: normal;
+}
+
+.collaboration-cursor__label {
+  border-radius: 3px 3px 3px 0;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  left: -1px;
+  line-height: 1.1;
+  padding: 1px 5px;
+  position: absolute;
+  top: -1.35em;
+  user-select: none;
+  white-space: nowrap;
+}

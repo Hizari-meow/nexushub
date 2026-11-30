@@ -60,3 +60,17 @@ Các endpoint `/internal/v1/*` phục vụ giao tiếp nội bộ giữa Gateway
 3. **Bí mật nội bộ `INTERNAL_API_SECRET` & Hướng nâng cấp GĐ6 (`RSK-027`):**
    - Ngoài `development`/`test`, `INTERNAL_API_SECRET` bắt buộc ≥ 16 ký tự và được kiểm tra bằng `crypto.timingSafeEqual`.
    - Bí mật tĩnh dài hạn không cung cấp danh tính từng service; ở GĐ6 Production Hardening cần xoay vòng định kỳ và nâng cấp lên **mTLS hoặc short-lived internal JWT** cấp bởi KMS/Workload Identity.
+
+---
+
+## 5. Giá trị Cấu hình Mặc định Khi Triển khai (Production Defaults)
+
+| Thành phần | Biến môi trường / Hằng số | Giá trị Mặc định | Nơi cài đặt |
+|---|---|---|---|
+| **Outbox Relay Backup Poll** | `OUTBOX_BACKUP_POLL_MS` | `75 ms` (kèm kích hoạt tức thời `outbox:wakeup`), lô `batchSize = 50` | [`packages/shared/src/index.ts`](../../packages/shared/src/index.ts), [`apps/worker/src/main.ts`](../../apps/worker/src/main.ts) |
+| **Gateway Hydrate Batch & Cache** | Hằng số nội bộ | Gom lô `15 ms` (tối đa `200` `seq`/request), Redis/local cache TTL `5 s` | [`apps/gateway/src/gateway-server.ts`](../../apps/gateway/src/gateway-server.ts) |
+| **Chat Send Rate Limit** | `CHAT_RATE_LIMIT_MAX` / `CHAT_RATE_LIMIT_WINDOW_SEC` | **`10` tin / `5 s`** mỗi `(workspaceId, channelId, userId)` (fallback bộ nhớ siết 50%: tối thiểu `3` khi Redis lỗi) | [`apps/api/src/chat/chat.service.ts`](../../apps/api/src/chat/chat.service.ts) |
+| **Login Rate Limit** | Hằng số trong `RateLimitService` | `20` lượt/`15 phút` theo IP (`10` khi Redis lỗi) + cooldown tăng dần `(emailHash, ip)` (`30s / 120s / 480s / 900s`) | [`apps/api/src/auth/rate-limit.service.ts`](../../apps/api/src/auth/rate-limit.service.ts) |
+| **WS Backpressure Threshold** | `WS_MAX_BUFFERED_BYTES` / `WS_MAX_PENDING_FRAMES` | **`262.144` bytes (`256 KiB`)** hoặc (`bufferedAmount > 0` và **`>= 200` frames** đang chờ) → ngắt `4008 SLOW_CONSUMER` | [`apps/gateway/src/gateway-server.ts`](../../apps/gateway/src/gateway-server.ts) |
+| **WS Heartbeat & Revalidation** | `WS_HEARTBEAT_INTERVAL_MS` / `WS_CHANNEL_REVALIDATE_INTERVAL_MS` | Heartbeat `25.000 ms`, rà quyền kênh định kỳ `30.000 ms` | [`packages/shared/src/index.ts`](../../packages/shared/src/index.ts), [`apps/gateway/src/gateway-server.ts`](../../apps/gateway/src/gateway-server.ts) |
+| **Chế độ Kênh Lớn & Presence** | `LARGE_CHANNEL_THRESHOLD` / `PRESENCE_TTL_SECONDS` / `PRESENCE_DEBOUNCE_MS` | Ngưỡng `> 300` thành viên (Pull); `<= 300` thành viên dùng ZSET TTL `45 s` + Push debounce `350 ms` | [`packages/shared/src/index.ts`](../../packages/shared/src/index.ts) |

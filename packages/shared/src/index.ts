@@ -13,6 +13,39 @@ export const REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
 export const WS_TICKET_TTL_SECONDS = 30;
 export const WS_HEARTBEAT_INTERVAL_MS = 25_000;
 export const YJS_BATCH_DEBOUNCE_MS = 400;
+export const MAX_YJS_FRAME_BYTES = 256 * 1024;
+export const MAX_DOC_STATE_BYTES = 5 * 1024 * 1024;
+
+export const DocRoleSchema = z.enum(["OWNER", "EDITOR", "COMMENTER", "VIEWER", "NONE"]);
+export type DocRole = z.infer<typeof DocRoleSchema>;
+
+export const DocAclModeSchema = z.enum(["WORKSPACE", "RESTRICTED", "INHERIT_SPACE"]);
+export type DocAclMode = z.infer<typeof DocAclModeSchema>;
+
+export const CreateDocumentSchema = z.object({
+  title: z.string().trim().min(1).max(160),
+  aclMode: z.enum(["WORKSPACE", "RESTRICTED"]).default("WORKSPACE"),
+  defaultRole: z.enum(["EDITOR", "COMMENTER", "VIEWER"]).default("EDITOR"),
+});
+export type CreateDocumentInput = z.infer<typeof CreateDocumentSchema>;
+
+export const SetDocAclSchema = z.object({
+  userId: z.string().uuid(),
+  role: z.enum(["OWNER", "EDITOR", "COMMENTER", "VIEWER", "NONE"]),
+});
+export type SetDocAclInput = z.infer<typeof SetDocAclSchema>;
+
+export const UpdateDocSettingsSchema = z.object({
+  title: z.string().trim().min(1).max(160).optional(),
+  aclMode: z.enum(["WORKSPACE", "RESTRICTED"]).optional(),
+  defaultRole: z.enum(["EDITOR", "COMMENTER", "VIEWER"]).optional(),
+});
+export type UpdateDocSettingsInput = z.infer<typeof UpdateDocSettingsSchema>;
+
+export const CreateNamedVersionSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+});
+export type CreateNamedVersionInput = z.infer<typeof CreateNamedVersionSchema>;
 
 /** Chính sách mật khẩu theo SRS & NIST SP 800-63B: kiểm tra độ dài, KHÔNG bắt ký tự đặc biệt */
 export const PASSWORD_MIN_LENGTH = 12;
@@ -184,3 +217,9 @@ export const ErrorCode = {
 } as const;
 
 export type ErrorCodeType = (typeof ErrorCode)[keyof typeof ErrorCode];
+
+export {
+  isAllowedDocLinkUrl,
+  mergeUpdatesInChunks,
+  sanitizePastedDocHtml,
+} from "./doc-sanitize.js";

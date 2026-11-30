@@ -86,6 +86,8 @@ export default function WorkspaceDetailPage() {
 
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelType, setNewChannelType] = useState<"PUBLIC" | "PRIVATE">("PUBLIC");
+  const [docs, setDocs] = useState<Array<{ id: string; title: string; myRole: string }>>([]);
+  const [newDocTitle, setNewDocTitle] = useState("");
   const [inviteToken, setInviteToken] = useState<string | null>(null);
   const [inviteRole, setInviteRole] = useState<"MEMBER" | "ADMIN" | "GUEST">("MEMBER");
   const [wsStatus, setWsStatus] = useState<"connecting" | "connected" | "disconnected">(
@@ -187,6 +189,17 @@ export default function WorkspaceDetailPage() {
     await loadUnreadSummary();
   }, [loadUnreadSummary, workspaceId]);
 
+  const loadDocs = useCallback(async () => {
+    try {
+      const docRes = await apiRequest<{
+        items: Array<{ id: string; title: string; myRole: string }>;
+      }>(`/api/v1/workspaces/${workspaceId}/docs`);
+      setDocs(docRes.items);
+    } catch {
+      // Guest không có docs grant vẫn tải Workspace bình thường
+    }
+  }, [workspaceId]);
+
   useEffect(() => {
     let active = true;
     async function init() {
@@ -201,7 +214,7 @@ export default function WorkspaceDetailPage() {
         });
         if (!active) return;
         setWorkspace(wsRes);
-        await loadChannels();
+        await Promise.all([loadChannels(), loadDocs()]);
         if (wsRes.myRole !== "GUEST") {
           const memRes = await apiRequest<{ members: MemberItem[] }>(
             `/api/v1/workspaces/${workspaceId}/members`,
@@ -216,7 +229,7 @@ export default function WorkspaceDetailPage() {
     return () => {
       active = false;
     };
-  }, [loadChannels, router, workspaceId]);
+  }, [loadChannels, loadDocs, router, workspaceId]);
 
   // Polling unread summary (kênh chưa mở trên màn hình vẫn hiện badge đúng ADR-0011)
   useEffect(() => {
@@ -754,6 +767,18 @@ export default function WorkspaceDetailPage() {
     setActiveChannelId(channelId);
   }
 
+  async function handleCreateDoc(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!newDocTitle.trim()) return;
+    const created = await apiRequest<{ id: string }>(`/api/v1/workspaces/${workspaceId}/docs`, {
+      method: "POST",
+      body: { title: newDocTitle.trim(), aclMode: "WORKSPACE", defaultRole: "EDITOR" },
+    });
+    setNewDocTitle("");
+    await loadDocs();
+    router.push(`/workspaces/${workspaceId}/docs/${created.id}`);
+  }
+
   async function handleStartDm(targetUserId: string) {
     const dm = await apiRequest<{ id: string }>(`/api/v1/workspaces/${workspaceId}/dms`, {
       method: "POST",
@@ -964,6 +989,42 @@ export default function WorkspaceDetailPage() {
                       Tạo kênh
                     </button>
                   </div>
+                </form>
+              </section>
+
+              <section>
+                <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Tài liệu cộng tác ({docs.length})
+                </h2>
+                <ul className="mt-2 space-y-1">
+                  {docs.map((d) => (
+                    <li key={d.id}>
+                      <Link
+                        href={`/workspaces/${workspaceId}/docs/${d.id}`}
+                        className="flex items-center justify-between rounded bg-white px-2.5 py-1.5 text-sm text-slate-800 hover:bg-slate-200"
+                      >
+                        <span className="truncate">{d.title}</span>
+                        <span className="text-[10px] text-slate-500">{d.myRole}</span>
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+                <form onSubmit={(e) => void handleCreateDoc(e)} className="mt-2 flex gap-1.5">
+                  <input
+                    data-testid="new-doc-title-input"
+                    type="text"
+                    value={newDocTitle}
+                    onChange={(e) => setNewDocTitle(e.target.value)}
+                    placeholder="Tên tài liệu mới"
+                    className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                  />
+                  <button
+                    data-testid="create-doc-btn"
+                    type="submit"
+                    className="rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700"
+                  >
+                    Tạo Doc
+                  </button>
                 </form>
               </section>
 

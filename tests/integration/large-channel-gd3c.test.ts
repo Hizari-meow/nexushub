@@ -4,7 +4,7 @@ import type { INestApplication } from "@nestjs/common";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createApiApp, DatabaseService } from "@nexushub/api";
+import { createApiApp } from "@nexushub/api";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
 import { LARGE_CHANNEL_THRESHOLD } from "@nexushub/shared";
@@ -165,6 +165,7 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
   let telemetryShutdown: () => Promise<void>;
   const allowedOrigin = "http://127.0.0.1:3005";
 
+  let apiAppPool: Pool;
   let wsId: string;
   let ownerJwt: string;
 
@@ -175,7 +176,7 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
     const pgPort = pgEnv.container.getPort();
     const pgDb = pgEnv.container.getDatabase();
 
-    const apiAppPool = new Pool({
+    apiAppPool = new Pool({
       connectionString: `postgres://app_rls_user:app_rls_dev_pass@${pgHost}:${pgPort}/${pgDb}`,
       max: 25,
     });
@@ -315,6 +316,150 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
     }
   });
 
+  it("denies Redis topic SUBSCRIBE for non-member/guest and unsubscribes large-channel topic when sole removed viewer is revoked", async () => {
+    const privLargeCh = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "priv-large-acl-topic", type: "PRIVATE" }),
+      })
+    ).json()) as { id: string };
+    const topic = `ws:${wsId}:ch:${privLargeCh.id}:events`;
+
+    // Seed 500 thành viên DB (> LARGE_CHANNEL_THRESHOLD = 300) nhưng KHÔNG thêm nonMember hay ungrantedGuest
+    await pgEnv.ownerPool.query(
+      `INSERT INTO channel_members (workspace_id, channel_id, user_id, role)
+       SELECT $1::uuid, $2::uuid, (substr(md5(g::text || $2::text), 1, 8) || '-' ||
+                       substr(md5(g::text || $2::text), 9, 4) || '-4' ||
+                       substr(md5(g::text || $2::text), 14, 3) || '-8' ||
+                       substr(md5(g::text || $2::text), 18, 3) || '-' ||
+                       substr(md5(g::text || $2::text), 21, 12))::uuid,
+              'MEMBER'
+       FROM generate_series(1, 500) AS g`,
+      [wsId, privLargeCh.id],
+    );
+
+    const nonMember = await registerAndJoinWorkspace({
+      apiBaseUrl,
+      wsId,
+      ownerJwt,
+      email: `nonmem-${Date.now().toString(36)}@acme.local`,
+      displayName: "Non Member",
+      role: "MEMBER",
+    });
+    const ungrantedGuest = await registerAndJoinWorkspace({
+      apiBaseUrl,
+      wsId,
+      ownerJwt,
+      email: `guest-no-grant-${Date.now().toString(36)}@acme.local`,
+      displayName: "Ungranted Guest",
+      role: "GUEST",
+    });
+    const invitedMember = await registerAndJoinWorkspace({
+      apiBaseUrl,
+      wsId,
+      ownerJwt,
+      email: `priv-mem-${Date.now().toString(36)}@acme.local`,
+      displayName: "Invited Private Member",
+      role: "MEMBER",
+    });
+
+    const nonMemWs = await connectWsClient({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: nonMember.jwt,
+    });
+    const guestWs = await connectWsClient({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: ungrantedGuest.jwt,
+    });
+    const memWs = await connectWsClient({
+      apiBaseUrl,
+      gwUrl,
+      allowedOrigin,
+      jwt: invitedMember.jwt,
+    });
+
+    try {
+      // 1. Non-member & ungranted Guest thử subscribe -> bị từ chối CHANNEL_ACCESS_DENIED và KHÔNG kích hoạt SUBSCRIBE topic Redis
+      nonMemWs.send("channel.subscribe", { channelId: privLargeCh.id });
+      const nmErr = await nonMemWs.waitForEvent((e) => e.type === "ws.error");
+      expect(nmErr.payload.code).toBe("CHANNEL_ACCESS_DENIED");
+      expect(gatewayHandle.getSubscribedTopics()).not.toContain(topic);
+
+      guestWs.send("channel.subscribe", { channelId: privLargeCh.id });
+      const gErr = await guestWs.waitForEvent((e) => e.type === "ws.error");
+      expect(gErr.payload.code).toBe("CHANNEL_ACCESS_DENIED");
+      expect(gatewayHandle.getSubscribedTopics()).not.toContain(topic);
+
+      // 2. Thêm invitedMember vào kênh lớn -> subscribe được (pull mode) & topic Redis được bật
+      expect(
+        (
+          await fetch(
+            `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privLargeCh.id}/members`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+              body: JSON.stringify({ userId: invitedMember.userId }),
+            },
+          )
+        ).status,
+      ).toBe(201);
+
+      memWs.send("channel.subscribe", { channelId: privLargeCh.id });
+      const okSub = await memWs.waitForEvent(
+        (e) => e.type === "channel.subscribed" && e.payload.channelId === privLargeCh.id,
+      );
+      expect(okSub.payload.presenceMode).toBe("pull");
+      expect(gatewayHandle.getSubscribedTopics()).toContain(topic);
+
+      // 3. Gỡ invitedMember -> nhận ctrl:revoke, Gateway tự UNSUBSCRIBE topic kênh lớn (do hết viewer cục bộ) & ngừng giao tin mới
+      expect(
+        (
+          await fetch(
+            `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privLargeCh.id}/members/${invitedMember.userId}`,
+            { method: "DELETE", headers: { Authorization: `Bearer ${ownerJwt}` } },
+          )
+        ).status,
+      ).toBe(200);
+      await memWs.waitForEvent(
+        (e) => e.type === "ctrl:revoke" && e.payload.channelId === privLargeCh.id,
+      );
+
+      // Đợi Gateway gỡ topic xong
+      const dl = Date.now() + 3000;
+      while (Date.now() < dl && gatewayHandle.getSubscribedTopics().includes(topic)) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(gatewayHandle.getSubscribedTopics()).not.toContain(topic);
+
+      const postRevoke = (await (
+        await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${privLargeCh.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+          body: JSON.stringify({
+            content: "Post revoke secret",
+            clientMessageId: crypto.randomUUID(),
+          }),
+        })
+      ).json()) as { messageId: string };
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(
+        memWs.events.some(
+          (e) => e.type === "chat.message" && e.payload.id === postRevoke.messageId,
+        ),
+      ).toBe(false);
+    } finally {
+      nonMemWs.ws.close();
+      guestWs.ws.close();
+      memWs.ws.close();
+    }
+  });
+
   it("switches a 5,000-member channel to pull presence, maintains O(1) SQL & live fanout, enforces @channel ACL, and cuts removed member", async () => {
     const largeCh = (await (
       await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
@@ -439,24 +584,32 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
       );
       expect(memberAtCh.status).toBe(403);
 
-      // Bắt chính xác số câu SQL của sendMessage trên kênh 5.000 thành viên
-      const dbService = apiApp.get(DatabaseService);
-      const origWithTenant = dbService.withTenant.bind(dbService);
-      let recordedSqlCount = 0;
-      dbService.withTenant = (async (targetWsId, fn) =>
-        origWithTenant(targetWsId, async (ctx) => {
-          const origQuery = ctx.client.query.bind(ctx.client);
-          let count = 0;
-          ctx.client.query = ((...args: unknown[]) => {
-            count += 1;
-            return (origQuery as (...a: unknown[]) => unknown)(...args);
-          }) as typeof ctx.client.query;
-          try {
-            return await fn(ctx);
-          } finally {
-            recordedSqlCount = count;
+      // Bắt chính xác toàn bộ 6 câu SQL (từ BEGIN -> COMMIT) của sendMessage trên kênh 5.000 thành viên
+      const origConnect = apiAppPool.connect.bind(apiAppPool);
+      const txBatches: string[][] = [];
+      apiAppPool.connect = (async () => {
+        const client = await origConnect();
+        const batch: string[] = [];
+        const origQuery = client.query.bind(client);
+        const origRelease = client.release.bind(client);
+        client.query = ((sqlOrConfig: unknown, ...rest: unknown[]) => {
+          const sql =
+            typeof sqlOrConfig === "string"
+              ? sqlOrConfig
+              : String((sqlOrConfig as { text?: string })?.text ?? "");
+          batch.push(sql);
+          return (origQuery as (...a: unknown[]) => unknown)(sqlOrConfig, ...rest);
+        }) as typeof client.query;
+        client.release = ((err?: Error | boolean) => {
+          client.query = origQuery;
+          client.release = origRelease;
+          if (batch.some((s) => s.includes("INSERT INTO outbox_events"))) {
+            txBatches.push(batch);
           }
-        })) as typeof dbService.withTenant;
+          return origRelease(err);
+        }) as typeof client.release;
+        return client;
+      }) as typeof apiAppPool.connect;
 
       let ownerBroadcastId = "";
       try {
@@ -475,10 +628,21 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
         expect(ownerSend.status).toBe(201);
         ownerBroadcastId = ((await ownerSend.json()) as { messageId: string }).messageId;
       } finally {
-        dbService.withTenant = origWithTenant;
+        apiAppPool.connect = origConnect;
       }
-      // Bất biến O(1) NFR-03: sendMessage đúng 3 câu SQL nghiệp vụ bên trong withTenant (+ 3 lệnh BEGIN/SET LOCAL/COMMIT = 6) trên kênh 5.000 TV
-      expect(recordedSqlCount).toBe(3);
+      // Bất biến O(1) NFR-03: đúng 6 câu SQL (BEGIN + set_config + channel_members + idempotency + single-CTE [seq/idem/msg/outbox] + COMMIT)
+      expect(txBatches).toHaveLength(1);
+      const sendSqls = txBatches[0]!;
+      expect(sendSqls).toHaveLength(6);
+      expect(sendSqls[0]?.trim()).toBe("BEGIN");
+      expect(sendSqls[1]).toContain("set_config('app.workspace_id'");
+      expect(sendSqls[2]).toContain("FROM channel_members");
+      expect(sendSqls[3]).toContain("FROM message_idempotency_keys");
+      expect(sendSqls[4]).toContain("UPDATE channel_sequences");
+      expect(sendSqls[4]).toContain("INSERT INTO message_idempotency_keys");
+      expect(sendSqls[4]).toContain("INSERT INTO messages");
+      expect(sendSqls[4]).toContain("INSERT INTO outbox_events");
+      expect(sendSqls[5]?.trim()).toBe("COMMIT");
 
       // Cả 20 kết nối WS đang mở đều nhận được tin live
       await Promise.all(
@@ -672,5 +836,101 @@ describe("GD3c Large Channels (>300), Hybrid Presence, Dynamic Topic Subscribe &
       await bpGw.close();
       await Promise.allSettled([bpGwRedisSub.quit(), bpGwRedis.quit()]);
     }
+  });
+
+  it("handles concurrent join/leave storm (250 parallel ops) on a large channel without deadlocks or member_count drift", async () => {
+    const ch = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify({ name: "join-leave-storm", type: "PUBLIC" }),
+      })
+    ).json()) as { id: string };
+
+    // Seed sẵn 3.000 thành viên nền (kênh lớn) + tạo 250 user thật
+    await pgEnv.ownerPool.query(
+      `INSERT INTO channel_members (workspace_id, channel_id, user_id, role)
+       SELECT $1::uuid, $2::uuid, (substr(md5(g::text || $2::text), 1, 8) || '-' ||
+                       substr(md5(g::text || $2::text), 9, 4) || '-4' ||
+                       substr(md5(g::text || $2::text), 14, 3) || '-8' ||
+                       substr(md5(g::text || $2::text), 18, 3) || '-' ||
+                       substr(md5(g::text || $2::text), 21, 12))::uuid,
+              'MEMBER'
+       FROM generate_series(1, 3000) AS g`,
+      [wsId, ch.id],
+    );
+
+    const stormUsers: Array<{ userId: string; jwt: string }> = [];
+    for (let i = 0; i < 250; i++) {
+      const u = await registerAndJoinWorkspace({
+        apiBaseUrl,
+        wsId,
+        ownerJwt,
+        email: `storm-u${i}-${Date.now().toString(36)}@acme.local`,
+        displayName: `Storm ${i}`,
+      });
+      stormUsers.push(u);
+    }
+
+    // 100 user đã tham gia trước để lát nữa rời song song với 150 user tham gia mới
+    await Promise.all(
+      stormUsers.slice(0, 100).map((u) =>
+        fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${u.jwt}` },
+        }),
+      ),
+    );
+
+    const latenciesMs: number[] = [];
+    const results = await Promise.all([
+      ...stormUsers.slice(100).map(async (u) => {
+        const t0 = performance.now();
+        const res = await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/join`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${u.jwt}` },
+        });
+        latenciesMs.push(performance.now() - t0);
+        return res.status;
+      }),
+      ...stormUsers.slice(0, 100).map(async (u) => {
+        const t0 = performance.now();
+        const res = await fetch(
+          `${apiBaseUrl}/api/v1/workspaces/${wsId}/channels/${ch.id}/members/${u.userId}`,
+          { method: "DELETE", headers: { Authorization: `Bearer ${ownerJwt}` } },
+        );
+        latenciesMs.push(performance.now() - t0);
+        return res.status;
+      }),
+    ]);
+
+    expect(results.every((s) => s === 200)).toBe(true);
+
+    const sorted = [...latenciesMs].sort((a, b) => a - b);
+    const p50 = sorted[Math.floor(sorted.length * 0.5)]!;
+    const p95 = sorted[Math.floor(sorted.length * 0.95)]!;
+    const max = sorted[sorted.length - 1]!;
+    console.log(
+      JSON.stringify({
+        stormOps: results.length,
+        p50Ms: Number(p50.toFixed(1)),
+        p95Ms: Number(p95.toFixed(1)),
+        maxMs: Number(max.toFixed(1)),
+      }),
+    );
+
+    // Kiểm chứng không sai lệch bucket member_count so với COUNT(*) thật: 1 (owner) + 3000 + 150 = 3151
+    const verifyRes = await pgEnv.ownerPool.query<{
+      cached_count: number;
+      actual_count: string;
+    }>(
+      `SELECT COALESCE((SELECT SUM(b.member_count)::int FROM channel_member_buckets b WHERE b.workspace_id = c.workspace_id AND b.channel_id = c.id), 0) AS cached_count,
+              (SELECT count(*)::text FROM channel_members cm WHERE cm.workspace_id = c.workspace_id AND cm.channel_id = c.id) AS actual_count
+       FROM channels c
+       WHERE c.workspace_id = $1 AND c.id = $2`,
+      [wsId, ch.id],
+    );
+    expect(verifyRes.rows[0]?.cached_count).toBe(3151);
+    expect(Number(verifyRes.rows[0]?.actual_count)).toBe(3151);
   });
 });

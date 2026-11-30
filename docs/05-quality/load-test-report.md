@@ -1,66 +1,99 @@
-# Báo cáo Đo Tải Thật Đa Mốc WebSocket & Kênh Lớn 5.000 Thành viên — NexusHub (GĐ3c)
+# Báo cáo Đo Tải Thật Đa Mốc WebSocket & Kênh Lớn 5.000 Thành viên — NexusHub (GĐ3c + Vá GĐ3c Bước 0)
 
 **Người thực hiện:** `[VAI: Performance / QA Engineer & Backend Engineer]`  
-**Ngày đo:** 2026-11-30  
-**Trạng thái:** **ĐÃ CHẠY THẬT CỤC BỘ** trên hệ thống đầy đủ (2 tiến trình Node.js tách biệt cho Server và Load Driver + PostgreSQL `16` Docker + Redis `7` Docker).  
+**Ngày cập nhật:** 2026-11-30  
+**Trạng thái:** **ĐÃ CHẠY THẬT CỤC BỘ** trên hệ thống tách tiến trình (`1 API + 1 Worker + 1 Gateway + 4 Client Shards`) + PostgreSQL `16` Docker + Redis `7` Docker.  
 **Kịch bản đo:** [scripts/run-load-test-gd3c.ts](../../scripts/run-load-test-gd3c.ts)
+
+> [!NOTE]
+> **Giới hạn thống kê bắt buộc:** Mỗi mốc kết nối WebSocket chỉ chạy **`3` vòng × `60` tin nhắn** (`180` tin nguồn/mốc). Vì cỡ mẫu ngắn hạn nhỏ, toàn bộ số đo `p50/p95/p99` dưới đây **chỉ là chỉ báo xu hướng (trend indicator)** để phát hiện sớm nút thắt cổ chai, **không** dùng để kết luận thống kê dài hạn cho `p99` ở môi trường production.
 
 ---
 
-## 1. Cấu hình Máy & Topology Đo Thật
+## 1. Cấu hình Máy & Kiến trúc Tách Tiến trình Đo Thật
 
 - **Hệ điều hành:** macOS `Darwin 24.6.0` (`x64`)
 - **CPU:** `Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz` (`16` logical CPUs)
 - **RAM:** `16 GiB`
 - **Runtime:** Node.js `v24.16.0`
 - **Giới hạn OS File Descriptor (`ulimit -n`):** `1.048.575`
-- **Database & Broker:** PostgreSQL `16` (`nexushub_pg` trên `127.0.0.1:5436`, role `app_rls_user` + `FORCE RLS` + `SET LOCAL`), Redis `7` (`nexushub_redis` trên `127.0.0.1:6382`)
-- **Công cụ & Topology tải:**
-  - Kịch bản Node.js (`WsClient` `ws` + HTTP `fetch`) chạy thành **2 tiến trình tách biệt** trên cùng máy laptop:
-    1. **Tiến trình Server:** chạy API (`NestJS/Fastify`) + Outbox Relay Worker (`pollIntervalMs = 40`, `batchSize = 100`) + WebSocket Gateway đơn lẻ (`hydrateBatch = 15 ms`, channel topic subscription động `ws:{wsId}:ch:{chId}:events`, presence pull cho kênh lớn).
-    2. **Tiến trình Driver:** mở đồng thời các kết nối WebSocket thật qua `/api/v1/ws-ticket` (`GETDEL` 1 lần) + `channel.subscribe`, gọi `10` lượt HTTP `GET /presence`, rồi phát `6` đợt × `10` tin nhắn song song = `60` tin nhắn broadcast cho toàn bộ kết nối đang mở.
-  - **Kênh mục tiêu:** `memberCount = 5.000` trong bảng `channel_members` (`> LARGE_CHANNEL_THRESHOLD = 300`, `isLargeChannel = true`, `presenceMode = "pull"`).
-  - **Cấu hình Rate Limit khi đo:** đặt `CHAT_RATE_LIMIT_MAX=100000` (nới trần burst của kênh để đo khả năng fan-out của Gateway chứ không để `429` chặn 60 tin burst từ 50 user chia xoay vòng).
+- **Database & Broker:** PostgreSQL `16` (`nexushub_pg` trên `127.0.0.1:5436`, `app_rls_user` + `FORCE RLS` + `SET LOCAL`), Redis `7` (`nexushub_redis` trên `127.0.0.1:6382`)
+- **Tách bạch Tiến trình để Quy kết Đúng Cổ chai CPU:**
+  1. `API` (`LOAD_ROLE=api`), `Outbox Relay Worker` (`LOAD_ROLE=worker`), và `WS Gateway` (`LOAD_ROLE=gateway`) chạy ở **3 tiến trình OS riêng biệt**, tự đo `cpuPercent`, `eventLoopP95Ms`/`MaxMs` (`monitorEventLoopDelay`), và `rssMiB`.
+  2. **Công cụ sinh tải được chia làm `4` tiến trình con (`driver shards`)**: mỗi shard giữ tối đa `250` socket tại mốc `1.000` WS để chắc chắn công cụ sinh tải không tự nghẽn Event Loop.
+  3. Độ trễ WS đầu-cuối (`send -> receive`) dùng đồng hồ đơn điệu dùng chung toàn kernel OS (`process.hrtime.bigint()`) giữa tiến trình gửi và `4` shard nhận.
+- **Kênh mục tiêu:** `memberCount = 5.000` trong DB (`> LARGE_CHANNEL_THRESHOLD = 300`, `presenceMode = "pull"`).
 
 ---
 
-## 2. Kết quả Đo Thật Đa Mốc (`100` → `1.000` WS, mỗi mốc lặp `3` lần)
+## 2. Kết quả Đo Đa Mốc Tách Tiến trình & Chia `4` Shards Sinh Tải (`poll=40ms`, `MAX=100000`)
 
-Mỗi bảng trình bày **trung vị (`median`)** và **khoảng dao động (`[min .. max]`)** qua `3` lần chạy lặp lại ở từng mốc kết nối WebSocket đồng thời (`60` tin/lần chạy ⇒ từ `6.000` đến `60.000` lượt giao gói WS mỗi lần chạy, tổng `486.000` lượt giao gói WS trong toàn bài test).
-
-| Mốc WS mục tiêu | WS đạt được (`achieved/target`) | Lỗi bắt tay | Tỷ lệ nhận đủ (%) | Thời gian nối & subscribe (ms) | WS E2E `p50` (ms) | WS E2E `p95` (ms) | WS E2E `p99` (ms) | Pull Presence `p95` (ms) | Server RSS (MiB) | Server CPU (%) | Event Loop `p95` (ms) |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| **100 WS** | **`100 / 100`** | `0` | **`100%`** | `267,6` `[250,5 .. 500,1]` | `71,72` `[66,24 .. 103,75]` | **`129,60`** `[110,46 .. 210,70]` | `144,96` `[126,17 .. 222,36]` | `11,59` `[9,45 .. 12,75]` | `304,2` `[303,4 .. 304,8]` | `67,0%` `[64,3 .. 96,7]` | `15,60` `[13,30 .. 18,24]` |
-| **300 WS** | **`300 / 300`** | `0` | **`100%`** | `719,5` `[693,4 .. 720,2]` | `102,13` `[89,27 .. 106,72]` | **`165,72`** `[140,70 .. 258,50]` | `176,46` `[161,81 .. 271,23]` | `7,98` `[7,48 .. 9,98]` | `304,7` `[303,9 .. 305,3]` | `85,7%` `[80,8 .. 97,5]` | `32,15` `[26,18 .. 32,87]` |
-| **500 WS** *(Mốc `NFR-03`)* | **`500 / 500`** | `0` | **`100%`** | `1008,8` `[929,7 .. 1180,0]` | `116,26` `[112,30 .. 124,45]` | **`174,32`** `[167,83 .. 267,32]` | `193,77` `[188,65 .. 304,96]` | `7,81` `[7,79 .. 9,15]` | `312,9` `[306,1 .. 323,8]` | `90,6%` `[88,4 .. 92,5]` | `34,77` `[32,59 .. 37,55]` |
-| **800 WS** | **`800 / 800`** | `0` | **`100%`** | `1584,6` `[1557,6 .. 1644,0]` | `169,77` `[162,85 .. 174,99]` | **`243,78`** `[238,56 .. 256,02]` | `258,51` `[255,05 .. 272,87]` | `8,27` `[7,67 .. 9,23]` | `357,0` `[340,7 .. 374,1]` | `94,6%` `[92,9 .. 95,3]` | `33,82` `[31,83 .. 34,47]` |
-| **1.000 WS** | **`1000 / 1000`** | `0` | **`100%`** | `2008,9` `[1931,3 .. 2081,3]` | `219,54` `[214,49 .. 223,58]` | **`328,08`** `[319,26 .. 333,63]` | `343,68` `[337,72 .. 361,25]` | `7,97` `[7,06 .. 8,61]` | `387,6` `[387,6 .. 387,8]` | `94,2%` `[92,2 .. 98,0]` | `40,14` `[26,82 .. 40,50]` |
-
-- **Bộ nhớ tiến trình Driver:** RSS đỉnh `352,4 MiB` tại mốc giữ 1.000 socket đồng thời.
-- **Độ ổn định Pull Presence (`GET /presence`):** `p95` giữ phẳng trong khoảng **`7,81 – 11,59 ms`** từ `100` lên `1.000` WS đang mở trong kênh `5.000` thành viên (nhờ đọc Redis ZSET `ZCARD` + `ZRANGE 0 49` và `channels.member_count` với `O(1)` SQL, không quét bảng thành viên và không phát bão `presence.update`).
+| Mốc WS | WS đạt được (`achieved`) | Giao đủ (%) | WS E2E `p50` (ms) | WS E2E `p95` (ms) | WS E2E `p99` *(chỉ báo)* (ms) | Pull Presence `p95` (ms) | **Gateway CPU / EL `p95` / RSS** | API CPU (%) | Worker CPU (%) | **Driver Max Shard CPU / EL `p95`** |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **100 WS** | `100` `[100..100]` | **`100%`** | `69,21` `[62,03..71,15]` | **`115,90`** `[94,02..139,29]` | `121,93` | `8,57` | `36,4%` / `17,32ms` / `253,1 MiB` | `36,9%` | `6,9%` | `12,7%` / `11,08ms` |
+| **300 WS** | `300` `[300..300]` | **`100%`** | `76,51` `[70,29..79,43]` | **`112,47`** `[101,57..116,51]` | `121,69` | `10,92` | `57,7%` / `36,44ms` / `275,6 MiB` | `55,4%` | `4,6%` | `28,0%` / `11,08ms` |
+| **500 WS** *(Mốc `NFR-03`)* | **`500`** `[500..500]` | **`100%`** | `122,26` `[94,93..129,07]` | **`191,48`** `[148,14..197,17]` | `205,31` | `10,15` | `71,6%` / `48,96ms` / `274,7 MiB` | `55,4%` | `4,2%` | `31,8%` / `11,06ms` |
+| **800 WS** | `800` `[800..800]` | **`100%`** | `218,32` `[206,14..220,42]` | **`321,57`** `[309,64..337,87]` | `347,85` | `8,96` | `77,3%` / `12,28ms` / `297,3 MiB` | `58,3%` | `3,5%` | `31,3%` / `11,02ms` |
+| **1.000 WS** | `1000` `[998..1000]` | `100%` `[80,16..100%]` | `363,58` `[320,84..394,43]` | **`553,15`** `[435,75..587,49]` | `591,54` | `6,87` | **`85,6%`** `[6,8..87,4]` *(EL max `237–354ms`)* / `250,9 MiB` | `53,7%` | `2,8%` | `24,9%` / `11,13ms` |
 
 ---
 
-## 3. Phân tích Điểm Nghẽn Thật Quan sát được
+## 3. Đo lại Với Đúng Cấu hình Mặc định Triển khai (`poll=75ms`, `batch=50`, `rateLimit=10/5s`, `backpressure=256 KiB/200`)
 
-1. **Mốc `500 WS` (`NFR-03`) & `800 WS` đạt toàn phần:**
-   - Mở `500 / 500` và `800 / 800` kết nối thật với `0%` rớt gói (`100%` delivery ratio), độ trễ WS đầu-cuối `p95` lần lượt **`174,32 ms`** và **`243,78 ms`** (vẫn nằm dưới ngưỡng `< 300 ms`).
-2. **Điểm gãy (Latency Knee) thực tế nằm giữa `800` và `1.000` WS trên 1 Gateway node đơn lẻ:**
-   - Tại **`1.000` WS**, tỷ lệ nhận vẫn đạt `100%` (`60.000/60.000` gói/lần chạy), nhưng **WS E2E `p95` vọt lên `328,08 ms`** (vượt ngưỡng `300 ms`), và `p99` đạt `343,68 ms`.
-   - **Nguyên nhân thật từ telemetry (không phải đoán):**
-     - **Nút thắt chính là CPU đơn luồng Node.js Event Loop (`gwCpuPercent = 92,2%–98,0%`, `eventLoopP95 = 40,14 ms`, `eventLoopMax = 145–160,7 ms`)**: trong phép đo này, Server chạy chung 1 event loop cho API + Outbox Worker + 1 Gateway, và hàm `sendSocketEnvelope` đang tuần tự gọi `JSON.stringify` + `crypto.randomUUID()` cho từng trong số 1.000 kết nối trên mỗi tin nhắn (`60 × 1.000 = 60.000` lần cấp phát JSON/UUID mỗi vòng).
-     - **KHÔNG phải nghẽn RAM:** Server RSS tối đa mới **`387,8 MiB`** (trên tổng `16 GiB` RAM máy).
-     - **KHÔNG phải nghẽn File Descriptor:** macOS có `ulimit -n = 1.048.575`, 1.000 socket không tiệm cận trần FD.
-     - **KHÔNG phải nghẽn PostgreSQL / Redis `O(1)`:** `GET /presence` vẫn chỉ mất `7,97 ms` (`p95`) ở mốc `1.000` WS.
+Cấu hình chi tiết chuẩn triển khai được ghi tại [deployment-guide.md §5](../04-operations/deployment-guide.md#5-giá-trị-cấu-hình-mặc-định-khi-triển-khai-production-defaults). Kết quả chạy lại toàn bộ 5 mốc (`3` vòng × `60` tin, `50` user gửi xen kẽ dưới trần `10 tin/5s` không chạm `429`):
+
+| Mốc WS | WS đạt được | Giao đủ (%) | WS E2E `p50` (ms) | WS E2E `p95` (ms) | WS E2E `p99` *(chỉ báo)* (ms) | Pull Presence `p95` (ms) | **Gateway CPU / EL `p95` / RSS** | Driver Max Shard CPU / EL `p95` |
+|---|---|---|---|---|---|---|---|---|
+| **100 WS** | `100` `[100..100]` | **`100%`** | `75,62` `[75,15..89,15]` | **`109,11`** `[103,79..152,19]` | `124,54` | `9,46` | `41,1%` / `16,61ms` / `190,6 MiB` | `13,8%` / `11,28ms` |
+| **300 WS** | `300` `[300..300]` | **`100%`** | `79,80` `[70,92..93,85]` | **`134,73`** `[109,63..153,83]` | `147,38` | `9,76` | `59,8%` / `26,90ms` / `240,7 MiB` | `26,6%` / `11,36ms` |
+| **500 WS** *(Mốc `NFR-03`)* | **`500`** `[500..500]` | **`100%`** | `93,56` `[91,76..105,17]` | **`149,53`** `[143,63..163,72]` | `174,08` | `7,79` | `70,1%` / `39,45ms` / `284,1 MiB` | `32,9%` / `11,15ms` |
+| **800 WS** | `800` `[800..800]` | **`100%`** | `215,28` `[210,55..241,74]` | **`313,17`** `[300,41..319,44]` | `360,42` | `7,43` | `75,8%` / `31,51ms` / `331,4 MiB` | `27,5%` / `11,17ms` |
+| **1.000 WS** | **`1000`** `[1000..1000]` | **`100%`** | `329,97` `[289,56..346,57]` | **`468,25`** `[422,28..496,88]` | `493,45` | `7,38` | `78,8%` / `11,62ms` / `344,9 MiB` | `29,5%` / `11,05ms` |
+
+*(Nhận xét: vì Worker có đánh thức tức thì `outbox:wakeup`, tăng `pollIntervalMs` từ `40 ms` lên mặc định `75 ms` giảm bớt tranh chấp DB idle và đạt `1.000/1.000` WS thành công cả 3/3 vòng, trong khi điểm gãy `p95 > 300 ms` vẫn nhất quán nằm giữa `500` WS (`149,53 ms`) và `800` WS (`313,17 ms`).)*
 
 ---
 
-## 4. Phạm vi CHƯA ĐO & Giả thuyết / Cách Kiểm chứng Ở GĐ6
+## 4. Kết luận Đã Sửa Sau Khi Tách CPU Gateway vs Driver Shards
 
-> [!IMPORTANT]
-> Tuân thủ quy tắc trung thực tuyệt đối: không ngoại suy số liệu cho các quy mô chưa chạy thật ở GĐ3c.
+1. **Công cụ sinh tải KHÔNG phải cổ chai:** Khi chia ra `4` tiến trình Driver Shard (tối đa `250` WS/shard), CPU tối đa của từng shard chỉ ở mức **`24,9%–31,8%`** và Event Loop `p95` cực kỳ ổn định **`11,02–11,13 ms`**.
+2. **Tiến trình bão hoà CPU & tăng độ trễ chính là `Gateway` đơn lẻ:**
+   - CPU của **Gateway** tăng tuyến tính theo số kết nối đang mở và tần suất tuần tự `JSON.stringify` + `ws.send()`: `36,4%` (`100`) → `57,7%` (`300`) → `71,6%` (`500`) → `77,3%` (`800`) → **`85,6%–87,4%`** ở `1.000` WS (với Event Loop Max giật lên **`236,85 – 354,42 ms`** khi 1.000 socket bắt tay & nhận burst đồng thời; vòng 1 ở `1.000` WS thậm chí bị timeout bắt tay 2/1.000 socket `connectSubscribeMs = 15,8s` dẫn tới chỉ nhận `80,16%`).
+   - **Worker** chỉ tiêu tốn **`2,8%–6,9%`** CPU; **API** tiêu tốn **`36,9%–58,3%`** CPU; **RAM** của Gateway tối đa **`297,3 MiB`** (`ulimit -n = 1.048.575`).
+3. **Sửa kết luận về "điểm gãy" so với lần đo GĐ3c gộp tiến trình trước đó:**
+   - Phép đo gộp 1 Server process cũ trước đây từng thấy `p95 = 243,78 ms` ở `800` WS và vượt `300 ms` tại `1.000` WS (`328,08 ms`).
+   - Sau khi tách đúng 7 tiến trình OS thực tế trên cùng máy (`API` + `Worker` + `Gateway` + `4` Driver Shards + PG + Redis), **mốc `500/500` WS (`NFR-03`) vẫn đạt tốt (`p95 = 191,48 ms < 300 ms`, giao đủ `100%`)**, nhưng **ngưỡng vượt `300 ms` của 1 Gateway đơn lẻ xảy ra sớm hơn — nằm giữa `500` và `800` WS (`321,57 ms` tại `800` WS)** do áp lực CPU fan-out trên 1 Gateway và cạnh tranh lịch trình OS khi chạy đủ dịch vụ tách biệt trên 1 laptop.
+
+---
+
+## 5. Phạm vi CHƯA ĐO & Giả thuyết / Cách Kiểm chứng Ở GĐ6
 
 | Hạng mục chưa đo | Trạng thái | Giả thuyết kỹ thuật | Cách kiểm chứng ở GĐ6 |
 |---|---|---|---|
-| **Scale ngang ≥ 2 Gateway + Nginx/HAProxy (`ha` profile) & mốc > 1.000 → 2.500+ WS** | **CHƯA CHẠY** | Tách API, Outbox Worker, và 2–4 Gateway container riêng biệt (cùng tối ưu dùng chung chuỗi JSON frame theo tin khi broadcast) sẽ hạ CPU mỗi Gateway và đưa ngưỡng `p95 < 300 ms` vượt quá `1.000` WS đồng thời. | Chạy cụm Docker Compose `ha` với ≥ 2 node Gateway (hoặc máy tải k6 riêng ngoài laptop) tại GĐ6 và ghi lại bảng đo mới. |
-| **Tải hỗn hợp dài hạn (soạn thảo Yjs CRDT + Chat + Search cùng lúc trong ≥ 10 phút)** | **CHƯA CHẠY** | Cần đo thêm áp lực GC, compaction Yjs và Meilisearch index lag khi đồng thời nhiều workspace hoạt động. | Thực hiện kịch bản k6 hỗn hợp GĐ6 (`NFR-01/03`) trên môi trường full stack trước bàn giao. |
+| **Scale ngang ≥ 2 Gateway + Nginx/HAProxy (`ha` profile) & > 1.000 WS** | **CHƯA CHẠY** | Chạy 2–4 pod Gateway riêng biệt + dùng chung chuỗi frame JSON khi broadcast cùng kênh sẽ giữ mỗi pod dưới ~400 WS, đẩy ngưỡng `p95 < 300 ms` lên vượt 1.000 WS. | Chạy cụm `docker-compose` `ha` + k6 từ máy tải ngoài laptop tại GĐ6. |
+| **Độ tin cậy `p99` dài hạn (≥ 10–15 phút tải ổn định)** | **CHƯA CHẠY** | Bài đo 3 vòng × 60 tin hiện tại chỉ đủ phản ánh xu hướng. | Chạy soak test k6 dài hạn ở GĐ6 trước khi công bố SLA `p99`. |
+
+---
+
+## 6. Kết quả Đo Hiệu năng Soạn thảo Cộng tác GĐ4a (`TipTap MIT + Yjs + Compaction`)
+
+**Kịch bản đo:** [scripts/run-benchmark-gd4a.ts](../../scripts/run-benchmark-gd4a.ts) — chạy trên cùng cấu hình phần cứng (`Intel Core i9-9880H`, `16 GiB RAM`, Node `v24.16.0`, PostgreSQL `16` + Redis `7` Docker, `5` vòng lặp đo mở tài liệu mỗi mốc, `3` vòng × `100` cập nhật cho sync latency & DB batch write).
+
+### 6.1. Độ trễ Mở Tài liệu Theo Số Lượng `doc_yjs_updates` (Chưa Nén vs Đã Nén)
+
+| Số updates chưa nén | Kích thước State | Chưa nén — Phẳng (`Y.mergeUpdates` cũ) | Chưa nén — Chia lô (`mergeUpdatesInChunks`, 250) | Thời gian Worker Compaction | **Sau Compaction (`1` snapshot)** | Mức cải thiện |
+|---|---|---|---|---|---|---|
+| **1.000** | `8.883–9.884 B` | `39,60 ms` `[32,29..53,42]` | `23,69 ms` `[21,05..37,52]` | `40,68 ms` | **`12,69 ms`** `[11,08..13,55]` | **3,1×** *(so với phẳng)* / **1,9×** *(so với chia lô)* |
+| **10.000** | `99.884 B` | **`2.365,45 ms`** `[1.708,79..2.509,21]` | `99,18 ms` `[94,84..108,49]` | `124,03 ms` | **`24,52 ms`** `[18,02..76,19]` | **96–141×** *(so với phẳng)* / **4,0×** *(so với chia lô)* |
+| **50.000** | `533.502 B` | Quá ngưỡng `> 5` phút *(nghẽn $O(K^2)$)* | `386,25 ms` `[374,30..408,49]` | `556,13 ms` | **`47,68 ms`** `[43,97..53,02]` | **8,1×** *(so với chia lô)* |
+
+> [!NOTE]
+> Phát hiện hiệu năng thật khi chạy mốc `10.000`–`50.000`: gọi `Y.mergeUpdates(parts)` phẳng trên hàng vạn `Uint8Array` nhỏ trong `yjs@13.6.24` có chi phí $O(K^2)$. Bổ sung `mergeUpdatesInChunks(..., 250)` ([doc-sanitize.ts](../../packages/shared/src/doc-sanitize.ts)) dùng chung cho cả API read lẫn Worker compaction đã giảm độ trễ ở `10.000` từ `2,36 s` xuống `99 ms` và giúp đọc/nén `50.000` updates hoàn tất dưới `0,56 s`, còn đọc sau compaction ổn định ở **`47,68 ms`**.
+
+### 6.2. Độ trễ Đồng bộ, Bộ nhớ Phòng & Thông lượng Ghi DB
+
+| Chỉ số Đo | Điều kiện Đo | Kết quả Đo Thực tế (`Median [Range]`) | Giới hạn & Ghi chú |
+|---|---|---|---|
+| **Sync latency 2 client (C2S + Gateway + S2C)** | `3` vòng × `100` update nối tiếp qua `1` Gateway (`yjsRateLimitMax = 10.000` để đo thuần tầng sync) | `p50 = 0,80 ms` `[0,76..0,92]`, `p95 = 1,39 ms` `[1,37..1,78]`, `p99 = 1,85 ms` `[1,77..2,07]` | Đo loopback trên 1 máy, không có WAN jitter và bỏ qua giới hạn rate limit thao tác người thật. |
+| **Bộ nhớ Gateway mỗi phòng mở (`RAM/room`)** | Mở đồng thời `50` phòng `Y.Doc` rỗng/nhỏ trên 1 Gateway | `heapDelta = 48,75 MiB` (**`998,44 KiB` heap/phòng**), `rssDelta = 0,77 MiB` | Không ngoại suy tuyến tính cho hàng nghìn phòng có kích thước `Y.Doc` 1–5 MiB. |
+| **Thông lượng ghi lô PostgreSQL (`POST /internal/.../yjs-updates`)** | `3` vòng × `200` HTTP batch calls với `app_rls_user` + `FORCE RLS` | **`1.283,1` batches/s** (`[1.181, 1.478, 1.283,1]`) | Mỗi batch chứa tối đa vài trăm ms gõ gom lại (1–50 updates/batch). |

@@ -7,6 +7,11 @@ import {
   channels,
   channelMembers,
   channelSequences,
+  docAcls,
+  docNamedVersions,
+  docSnapshots,
+  docYjsUpdates,
+  documents,
   guestResourceGrants,
   messageIdempotencyKeys,
   messageMentions,
@@ -498,5 +503,83 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
        WHERE p.proname = 'auth_verify_user_lookup'`,
     );
     expect(fnRes.rows[0]).toEqual({ rolname: "nexushub_schema_owner", rolsuper: false });
+  });
+
+  it("isolates GD4a collab doc tables across tenants and enforces column-level worker least privilege", async () => {
+    const docA = randomUUID();
+    const docOwnerA = randomUUID();
+    await env.ownerPool.query(
+      `INSERT INTO users (id, email, password_hash, display_name) VALUES ($1, $2, 'hash-placeholder', 'Doc Tenant Owner')`,
+      [docOwnerA, `doc-owner-${docOwnerA}@acme.local`],
+    );
+
+    await withTenantTx(env.appPool, wsA, async ({ db }) => {
+      await db.insert(documents).values({
+        id: docA,
+        workspaceId: wsA,
+        title: "Secret Workspace A Doc",
+        ownerId: docOwnerA,
+        aclMode: "RESTRICTED",
+        defaultRole: "VIEWER",
+      });
+      await db.insert(docAcls).values({
+        workspaceId: wsA,
+        documentId: docA,
+        userId: docOwnerA,
+        role: "OWNER",
+        grantedBy: docOwnerA,
+      });
+      await db.insert(docYjsUpdates).values({
+        workspaceId: wsA,
+        documentId: docA,
+        updateBlob: Buffer.from([1, 2, 3]),
+        createdBy: docOwnerA,
+      });
+      await db.insert(docSnapshots).values({
+        workspaceId: wsA,
+        documentId: docA,
+        snapshotVersion: 1,
+        mergedUpdateCount: 1,
+        stateBlob: Buffer.from([4, 5, 6]),
+        plainTextExtract: "Workspace A secret content",
+      });
+      await db.insert(docNamedVersions).values({
+        workspaceId: wsA,
+        documentId: docA,
+        name: "v1.0-secret",
+        stateBlob: Buffer.from([4, 5, 6]),
+        createdBy: docOwnerA,
+      });
+    });
+
+    // Tenant B hoàn toàn không thấy dữ liệu 5 bảng tài liệu của Tenant A
+    await withTenantTx(env.appPool, wsB, async ({ db }) => {
+      expect(await db.select().from(documents).where(eq(documents.workspaceId, wsA))).toHaveLength(
+        0,
+      );
+      expect(await db.select().from(docAcls).where(eq(docAcls.workspaceId, wsA))).toHaveLength(0);
+      expect(
+        await db.select().from(docYjsUpdates).where(eq(docYjsUpdates.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(docSnapshots).where(eq(docSnapshots.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(docNamedVersions).where(eq(docNamedVersions.workspaceId, wsA)),
+      ).toHaveLength(0);
+    });
+
+    // worker_system_user bị cấm đọc doc_acls/doc_named_versions và cấm sửa title trên documents
+    await expect(env.workerPool.query(`SELECT * FROM doc_acls LIMIT 1`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(env.workerPool.query(`SELECT * FROM doc_named_versions LIMIT 1`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(
+      withTenantTx(env.workerPool, wsA, async ({ client }) => {
+        await client.query(`UPDATE documents SET title = 'Hacked' WHERE id = $1`, [docA]);
+      }),
+    ).rejects.toThrow(/permission denied/);
   });
 });

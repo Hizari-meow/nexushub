@@ -114,6 +114,14 @@ Mỗi lần ghi (`baseline-rls-multiscale`) thực hiện tuần tự **7 câu l
 | `markChannelRead` | `6` | `6` | `6` | — |
 | `getUnreadSummary` | `4` | `4` | `4` | — |
 
+- **Xác nhận phân rã đúng `6` câu SQL mỗi tin `sendMessage` (kiểm chứng trực tiếp tại `Pool.connect` trên kênh `5.000` TV ở `large-channel-gd3c.test.ts`):**
+  1. `BEGIN`
+  2. `SELECT set_config('app.workspace_id', $1, true)`
+  3. `SELECT cm.role, (g.resource_id IS NOT NULL) AS has_guest_grant FROM channel_members cm LEFT JOIN guest_resource_grants g ...` *(kiểm tra tư cách thành viên + quyền Guest)*
+  4. `SELECT message_id, seq::text AS seq, created_at FROM message_idempotency_keys ...` *(kiểm tra trùng `client_message_id` trước khi khoá sequence)*
+  5. **Single-CTE nguyên tử:** `WITH seq_update AS (UPDATE channel_sequences ...), idem_insert AS (INSERT INTO message_idempotency_keys ...), msg_insert AS (INSERT INTO messages ...), outbox_insert AS (INSERT INTO outbox_events ...)` *(cấp `seq` + lưu idempotency + lưu tin + ghi outbox trong 1 round-trip SQL)*
+  6. `COMMIT`
+
 ---
 
 ## 6. Bổ sung Đo Lặp Kênh Nóng Full-Stack (`5` vòng/cấu hình — GĐ3c Bước 0)
@@ -128,3 +136,16 @@ Mỗi lần ghi (`baseline-rls-multiscale`) thực hiện tuần tự **7 câu l
 | **Bật rate limit chuẩn** (`MAX=10`, `WIN=5s`) | Kiểm chứng chặn burst 20 senders × 25 lượt/vòng tại Redis trước khi chạm DB | `200 / 300` (`min=max`) | **`208,94`** `[168,91 .. 217,36]` | `50,83` `[43,46..55,25]` / `169,80` `[147,11..232,42]` / `270,60` `[185,86..403,64]` (`429`: `16,28 / 23,75 ms`) | `156,98` `[139,87..197,51]` / `273,10` `[250,07..378,65]` / `393,68` `[298,09..543,73]` | `94,79` `[73,01..138,40]` / `167,07` `[151,03..180,89]` |
 
 - **Kết luận trung thực về WS E2E:** Dù single-CTE giúp ACK giảm rõ rệt (`82,57 -> 50,16 ms`), độ trễ WS E2E (`114 -> 158 ms` ở đơn vòng GĐ3b, `152,00 ms` trung vị 5 vòng) **không** cải thiện tương ứng vì chặng **Post-ACK Delivery** (`~89 ms` ở `p50`) nằm ở Outbox Worker polling (`40 ms`) + Gateway hydrate batch (`15 ms`) + Internal API round-trip và tranh chấp 1 event loop khi chạy gộp tiến trình. Rate limit `10 tin/5s` chặn chính xác `300/500` lượt vượt ngưỡng với `429` phản hồi ở `16,28 ms` (`p50`) mà không làm tăng tải khoá DB.
+
+---
+
+## 7. Bổ sung Đo Bão Join/Leave Song song (`250` thao tác) Cho `member_count` (Vá GĐ3c Bước 0.3)
+
+- **Bối cảnh:** Khi trigger `0013` cập nhật trực tiếp 1 dòng `channels.member_count` và `joinPublicChannel` gọi `SELECT count(*) FROM channel_members`, bão `250` thao tác đồng thời (`150` `POST /join` + `100` `DELETE /members/:uid`) trên kênh `3.000` thành viên gặp tranh chấp khoá hàng trên dòng `channels.id`.
+- **Giải pháp thử nghiệm ([0014_channel_member_buckets.sql](../../packages/db/migrations/0014_channel_member_buckets.sql)):** Tách đếm thành viên sang **16 bucket độc lập** `channel_member_buckets(workspace_id, channel_id, bucket 0..15)` (bật `ENABLE + FORCE RLS`) phân bố theo `(abs(hashtext(user_id::text)) % 16)` kèm `ORDER BY` cố định để triệt tiêu deadlock khi cập nhật nhiều bucket, và bỏ `COUNT(*)` trên `channel_members`.
+- **Kết quả đo (`tests/integration/large-channel-gd3c.test.ts` — 250 ops song song, 0 deadlock, sai lệch đếm `= 0` (`3151 == 3151`)):**
+
+| Phương án | Deadlocks / Lỗi | Sai lệch `member_count` | `p50` (ms) | `p95` (ms) | `max` (ms) |
+|---|---|---|---|---|---|
+| **Trước (`0013` — 1 dòng `channels` + `COUNT(*)`)** | `0` | `0` | `464,3` | `908,6` | `973,4` |
+| **Sau (`0014` — 16 bucket RLS + `SUM` O(1))** | `0` | `0` | **`275,4` (`-40,7%`)** | **`429,8` (`-52,7%`)** | **`438,7` (`-54,9%`)** |

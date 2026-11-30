@@ -5,6 +5,7 @@ import {
   createWsHeartbeatWatchdog,
   CreateChannelSchema,
   CreateInviteSchema,
+  isAllowedDocLinkUrl,
   LARGE_CHANNEL_THRESHOLD,
   MAX_CHANNEL_MEMBERS,
   MAX_WORKSPACE_MEMBERS,
@@ -12,6 +13,7 @@ import {
   PASSWORD_MIN_LENGTH,
   PasswordSchema,
   RegisterSchema,
+  sanitizePastedDocHtml,
   WorkspaceRoleSchema,
   WsEnvelopeSchema,
   type ChatMessageItem,
@@ -194,5 +196,31 @@ describe("@nexushub/shared constants and schemas", () => {
     buf.applyEdit(2, "late resurrection", "2026-11-30T00:00:10.000Z", 99);
     expect(buf.getMessages()[1]?.deletedAt).toBe("2026-11-30T00:00:03.000Z");
     expect(buf.getMessages()[1]?.content).toBe("");
+  });
+
+  it("blocks javascript:/data:/vbscript: links and neutralizes XSS HTML in pasted doc content", () => {
+    expect(isAllowedDocLinkUrl("https://nexushub.local/docs/1")).toBe(true);
+    expect(isAllowedDocLinkUrl("http://127.0.0.1:3000/workspaces")).toBe(true);
+    expect(isAllowedDocLinkUrl("mailto:team@nexushub.local")).toBe(true);
+    expect(isAllowedDocLinkUrl("/workspaces/123")).toBe(true);
+
+    expect(isAllowedDocLinkUrl("javascript:alert(1)")).toBe(false);
+    expect(isAllowedDocLinkUrl("  JaVa\nScRiPt:alert(document.cookie)")).toBe(false);
+    expect(isAllowedDocLinkUrl("data:text/html,<script>alert(1)</script>")).toBe(false);
+    expect(isAllowedDocLinkUrl("vbscript:msgbox(1)")).toBe(false);
+    expect(isAllowedDocLinkUrl("//evil.example.com/phish")).toBe(false);
+
+    const dirtyHtml =
+      '<p onclick="alert(1)">Hello <a href="javascript:alert(1)">bad</a> ' +
+      '<a href="https://example.com" onmouseover="steal()">good</a></p>' +
+      '<img src="x" onerror="alert(2)">' +
+      '<svg onload="alert(3)"><script>alert(4)</script></svg>';
+    const clean = sanitizePastedDocHtml(dirtyHtml);
+
+    expect(clean).not.toMatch(/javascript:/i);
+    expect(clean).not.toMatch(/onerror|onclick|onload|onmouseover/i);
+    expect(clean).not.toMatch(/<script|<svg|<img/i);
+    expect(clean).toContain('href="https://example.com"');
+    expect(clean).toContain("Hello");
   });
 });

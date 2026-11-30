@@ -20,7 +20,10 @@ import {
 } from "./database/database.service.js";
 import { API_METRICS, API_REDIS } from "./health/health.constants.js";
 import { HealthController } from "./health/health.controller.js";
-import { API_TRACER, OutboxService } from "./outbox/outbox.service.js";
+import { OutboxService, API_TRACER } from "./outbox/outbox.service.js";
+import { DocsController } from "./docs/docs.controller.js";
+import { DocsService } from "./docs/docs.service.js";
+import { InternalDocsController } from "./docs/internal-docs.controller.js";
 import { WorkspaceController } from "./workspace/workspace.controller.js";
 import { WorkspaceService } from "./workspace/workspace.service.js";
 
@@ -37,6 +40,8 @@ export interface AppModuleOptions {
     WorkspaceController,
     ChatController,
     InternalChatController,
+    DocsController,
+    InternalDocsController,
   ],
   providers: [
     {
@@ -74,6 +79,7 @@ export interface AppModuleOptions {
     CsrfGuard,
     WorkspaceService,
     ChatService,
+    DocsService,
   ],
   exports: [
     DatabaseService,
@@ -81,6 +87,7 @@ export interface AppModuleOptions {
     AuthService,
     WorkspaceService,
     ChatService,
+    DocsService,
     TokenService,
     PasswordService,
   ],
@@ -95,6 +102,8 @@ export class AppModule {
         WorkspaceController,
         ChatController,
         InternalChatController,
+        DocsController,
+        InternalDocsController,
       ],
       providers: [
         options.appPool
@@ -132,6 +141,7 @@ export class AppModule {
         CsrfGuard,
         WorkspaceService,
         ChatService,
+        DocsService,
       ],
       exports: [
         DatabaseService,
@@ -139,6 +149,7 @@ export class AppModule {
         AuthService,
         WorkspaceService,
         ChatService,
+        DocsService,
         TokenService,
         PasswordService,
       ],

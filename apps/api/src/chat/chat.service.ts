@@ -657,7 +657,9 @@ export class ChatService {
       }
 
       const cntRes = await client.query<{ cnt: string }>(
-        `SELECT count(*)::text AS cnt FROM channel_members WHERE workspace_id = $1 AND channel_id = $2`,
+        `SELECT COALESCE(SUM(member_count), 0)::text AS cnt
+         FROM channel_member_buckets
+         WHERE workspace_id = $1 AND channel_id = $2`,
         [input.workspaceId, input.channelId],
       );
       if (Number(cntRes.rows[0]?.cnt ?? 0) >= MAX_CHANNEL_MEMBERS) {
@@ -864,7 +866,12 @@ export class ChatService {
       }>(
         `SELECT (g.resource_id IS NOT NULL) AS has_guest_grant,
                 cs.last_seq::text AS last_seq,
-                c.member_count
+                COALESCE(
+                  (SELECT SUM(b.member_count)::int
+                   FROM channel_member_buckets b
+                   WHERE b.workspace_id = cm.workspace_id AND b.channel_id = cm.channel_id),
+                  c.member_count
+                ) AS member_count
          FROM channel_members cm
          JOIN channels c
            ON c.workspace_id = cm.workspace_id AND c.id = cm.channel_id
@@ -930,7 +937,13 @@ export class ChatService {
           input.role,
         );
         const res = await client.query<{ member_count: number }>(
-          `SELECT member_count FROM channels WHERE workspace_id = $1 AND id = $2 LIMIT 1`,
+          `SELECT COALESCE(
+                    (SELECT SUM(b.member_count)::int
+                     FROM channel_member_buckets b
+                     WHERE b.workspace_id = c.workspace_id AND b.channel_id = c.id),
+                    c.member_count
+                  ) AS member_count
+           FROM channels c WHERE c.workspace_id = $1 AND c.id = $2 LIMIT 1`,
           [input.workspaceId, input.channelId],
         );
         return { memberCount: Number(res.rows[0]?.member_count ?? 0) };

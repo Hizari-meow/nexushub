@@ -54,6 +54,79 @@ export const CreateNamedVersionSchema = z.object({
 });
 export type CreateNamedVersionInput = z.infer<typeof CreateNamedVersionSchema>;
 
+export const WikiSpaceAclModeSchema = z.enum(["WORKSPACE", "RESTRICTED"]);
+export type WikiSpaceAclMode = z.infer<typeof WikiSpaceAclModeSchema>;
+
+export const WikiSpaceRoleSchema = z.enum(["ADMIN", "EDITOR", "VIEWER"]);
+export type WikiSpaceRole = z.infer<typeof WikiSpaceRoleSchema>;
+
+export const WikiPageStatusSchema = z.enum(["DRAFT", "PUBLISHED", "ARCHIVED"]);
+export type WikiPageStatus = z.infer<typeof WikiPageStatusSchema>;
+
+export const CreateWikiSpaceSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  slug: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z0-9-]{2,48}$/)
+    .optional(),
+  description: z.string().trim().max(500).default(""),
+  aclMode: WikiSpaceAclModeSchema.default("WORKSPACE"),
+  verifyIntervalDays: z.number().int().min(1).max(3650).default(90),
+});
+export type CreateWikiSpaceInput = z.infer<typeof CreateWikiSpaceSchema>;
+
+export const UpdateWikiSpaceSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(500).optional(),
+  aclMode: WikiSpaceAclModeSchema.optional(),
+  verifyIntervalDays: z.number().int().min(1).max(3650).optional(),
+});
+export type UpdateWikiSpaceInput = z.infer<typeof UpdateWikiSpaceSchema>;
+
+export const SetWikiSpaceMemberSchema = z.object({
+  userId: z.string().uuid(),
+  role: WikiSpaceRoleSchema,
+});
+export type SetWikiSpaceMemberInput = z.infer<typeof SetWikiSpaceMemberSchema>;
+
+export const CreateWikiPageSchema = z.object({
+  spaceId: z.string().uuid(),
+  title: z.string().trim().min(1).max(160),
+  parentDocumentId: z.string().uuid().nullable().optional(),
+  status: z.enum(["DRAFT", "PUBLISHED"]).default("DRAFT"),
+  ownerId: z.string().uuid().optional(),
+});
+export type CreateWikiPageInput = z.infer<typeof CreateWikiPageSchema>;
+
+export const MoveWikiPageSchema = z.object({
+  parentDocumentId: z.string().uuid().nullable(),
+  sortOrder: z.number().int().min(0).max(100_000).optional(),
+  spaceId: z.string().uuid().optional(),
+});
+export type MoveWikiPageInput = z.infer<typeof MoveWikiPageSchema>;
+
+export const UpdateWikiPageSchema = z.object({
+  title: z.string().trim().min(1).max(160).optional(),
+  ownerId: z.string().uuid().optional(),
+  aclMode: z.enum(["INHERIT_SPACE", "RESTRICTED", "WORKSPACE"]).optional(),
+  defaultRole: z.enum(["EDITOR", "COMMENTER", "VIEWER"]).optional(),
+});
+export type UpdateWikiPageInput = z.infer<typeof UpdateWikiPageSchema>;
+
+export const TransferWikiOwnershipSchema = z.object({
+  fromUserId: z.string().uuid(),
+  toUserId: z.string().uuid(),
+  pageIds: z.array(z.string().uuid()).max(1000).optional(),
+});
+export type TransferWikiOwnershipInput = z.infer<typeof TransferWikiOwnershipSchema>;
+
+export const SetWikiLinksSchema = z.object({
+  targetDocumentIds: z.array(z.string().uuid()).max(200),
+});
+export type SetWikiLinksInput = z.infer<typeof SetWikiLinksSchema>;
+
 /** Chính sách mật khẩu theo SRS & NIST SP 800-63B: kiểm tra độ dài, KHÔNG bắt ký tự đặc biệt */
 export const PASSWORD_MIN_LENGTH = 12;
 export const PASSWORD_MAX_LENGTH = 128;
@@ -229,6 +302,7 @@ export {
   ALLOWED_DOC_ELEMENT_ATTRS,
   ALLOWED_DOC_TEXT_FORMAT_KEYS,
   ALLOWED_DOC_XML_NODE_NAMES,
+  extractWikiLinkTargetIdsFromString,
   findUnsafeYjsUpdateReason,
   isAllowedDocLinkUrl,
   mergeUpdatesInChunks,

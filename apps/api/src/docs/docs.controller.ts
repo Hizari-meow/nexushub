@@ -152,6 +152,23 @@ export class DocsController {
     };
   }
 
+  @Get("workspaces/:wsId/docs/:docId/versions/:versionId")
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async getNamedVersionPreview(
+    @Param("wsId") wsId: string,
+    @Param("docId") docId: string,
+    @Param("versionId") versionId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.docsService.getNamedVersionPreview({
+      workspaceId: UuidSchema.parse(wsId),
+      docId: UuidSchema.parse(docId),
+      versionId: UuidSchema.parse(versionId),
+      userId: req.auth!.sub,
+      wsRole: req.auth!.role!,
+    });
+  }
+
   @Post("workspaces/:wsId/docs/:docId/versions")
   @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
   async createNamedVersion(

@@ -179,3 +179,21 @@ export function mergeUpdatesInChunks(
   }
   return current.length === 1 ? current[0]! : mergeBatch(current);
 }
+
+const WIKI_LINK_HREF_RE =
+  /(?:\/wiki\/(?:pages\/)?|wiki:\/\/|\[\[)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+
+/** Trích danh sách `document_id` trang wiki đích từ URL link hoặc văn bản `[[uuid]]` / `/wiki/<uuid>`. */
+export function extractWikiLinkTargetIdsFromString(input: string, selfDocId?: string): string[] {
+  if (!input) return [];
+  const found = new Set<string>();
+  const re = new RegExp(WIKI_LINK_HREF_RE.source, "gi");
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(input)) !== null) {
+    const id = match[1]!.toLowerCase();
+    if (!selfDocId || id !== selfDocId.toLowerCase()) {
+      found.add(id);
+    }
+  }
+  return Array.from(found);
+}

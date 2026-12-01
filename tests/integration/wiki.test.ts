@@ -1,0 +1,755 @@
+import crypto from "node:crypto";
+import type { AddressInfo } from "node:net";
+import type { INestApplication } from "@nestjs/common";
+import { Redis } from "ioredis";
+import { Pool } from "pg";
+import * as Y from "yjs";
+import * as syncProtocol from "y-protocols/sync";
+import * as encoding from "lib0/encoding";
+import * as decoding from "lib0/decoding";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createApiApp, resolveInternalApiSecret } from "@nexushub/api";
+import {
+  createGatewayServer,
+  DOC_MSG_ACK,
+  DOC_MSG_CTRL,
+  DOC_MSG_SYNC,
+  WsClient,
+} from "@nexushub/gateway";
+import { createLogger, createServiceMetrics } from "@nexushub/observability";
+import type { DocRole } from "@nexushub/shared";
+import { markStaleWikiPages } from "@nexushub/worker";
+import {
+  startPostgresTestEnv,
+  startRedisTestContainer,
+  type PostgresTestEnv,
+} from "./helpers/containers.js";
+
+async function waitForCondition(fn: () => boolean | Promise<boolean>, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backlinks ACL & Atomic Ownership Transfer", () => {
+  let pgEnv: PostgresTestEnv;
+  let redisEnv: Awaited<ReturnType<typeof startRedisTestContainer>>;
+  let apiAppPool: Pool;
+  let apiRedis: Redis;
+  let gwRedis: Redis;
+  let gwRedisSub: Redis;
+  let apiApp: INestApplication;
+  let apiBaseUrl: string;
+  let gw: ReturnType<typeof createGatewayServer>;
+  let gwUrl: string;
+  const allowedOrigin = "http://127.0.0.1:3005";
+
+  let wsId: string;
+  let ownerId: string;
+  let ownerJwt: string;
+
+  async function apiJson<T = Record<string, unknown>>(
+    jwt: string,
+    method: string,
+    urlPath: string,
+    body?: unknown,
+  ): Promise<{ status: number; data: T }> {
+    const res = await fetch(`${apiBaseUrl}${urlPath}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        Authorization: `Bearer ${jwt}`,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return {
+      status: res.status,
+      data: (text ? JSON.parse(text) : {}) as T,
+    };
+  }
+
+  async function registerAndJoin(
+    email: string,
+    displayName: string,
+    role: "ADMIN" | "MEMBER" | "GUEST" = "MEMBER",
+    docIds: string[] = [],
+  ): Promise<{ userId: string; jwt: string }> {
+    const reg = (await (
+      await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email,
+          password: "wiki test strong passphrase",
+          displayName,
+        }),
+      })
+    ).json()) as { accessToken: string; user: { id: string } };
+
+    const inv = (await (
+      await fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}/invites`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${ownerJwt}` },
+        body: JSON.stringify(
+          role === "GUEST"
+            ? { role: "GUEST", scopedResourceGrants: { channelIds: [], docIds, wikiSpaceIds: [] } }
+            : { role },
+        ),
+      })
+    ).json()) as { token: string };
+
+    await fetch(`${apiBaseUrl}/api/v1/invites/accept`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${reg.accessToken}` },
+      body: JSON.stringify({ token: inv.token }),
+    });
+
+    const sel = (await (
+      await fetch(`${apiBaseUrl}/api/v1/auth/select-workspace`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${reg.accessToken}` },
+        body: JSON.stringify({ workspaceId: wsId }),
+      })
+    ).json()) as { accessToken: string };
+
+    return { userId: reg.user.id, jwt: sel.accessToken };
+  }
+
+  beforeAll(async () => {
+    [pgEnv, redisEnv] = await Promise.all([startPostgresTestEnv(), startRedisTestContainer()]);
+    const pgHost = pgEnv.container.getHost();
+    const pgPort = pgEnv.container.getPort();
+    const pgDb = pgEnv.container.getDatabase();
+
+    apiAppPool = new Pool({
+      connectionString: `postgres://app_rls_user:app_rls_dev_pass@${pgHost}:${pgPort}/${pgDb}`,
+      max: 20,
+    });
+    const apiAuthPool = new Pool({
+      connectionString: `postgres://auth_lookup_user:auth_lookup_dev_pass@${pgHost}:${pgPort}/${pgDb}`,
+      max: 10,
+    });
+    const redisOpts = { host: redisEnv.host, port: redisEnv.port };
+    apiRedis = new Redis(redisOpts);
+    gwRedis = new Redis(redisOpts);
+    gwRedisSub = new Redis(redisOpts);
+
+    apiApp = await createApiApp({
+      authPool: apiAuthPool,
+      appPool: apiAppPool,
+      redis: apiRedis,
+      allowedOrigins: [allowedOrigin],
+    });
+    await apiApp.listen(0, "127.0.0.1");
+    apiBaseUrl = `http://127.0.0.1:${(apiApp.getHttpServer().address() as AddressInfo).port}`;
+
+    gw = createGatewayServer({
+      gwId: "gw-wiki-test",
+      redis: gwRedis,
+      redisSub: gwRedisSub,
+      metrics: createServiceMetrics("test-gd4b-gw"),
+      logger: createLogger("test-gd4b-gw"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+      yjsDebounceMs: 80,
+    });
+    await new Promise<void>((r) => gw.server.listen(0, "127.0.0.1", r));
+    gwUrl = `ws://127.0.0.1:${(gw.server.address() as AddressInfo).port}`;
+
+    const reg = (await (
+      await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "wiki-owner@acme.local",
+          password: "wiki owner strong passphrase",
+          displayName: "Wiki Owner",
+        }),
+      })
+    ).json()) as { accessToken: string; user: { id: string } };
+    ownerId = reg.user.id;
+
+    const wsCreateRes = await fetch(`${apiBaseUrl}/api/v1/workspaces`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${reg.accessToken}` },
+      body: JSON.stringify({ name: "Wiki Test WS" }),
+    });
+    expect(wsCreateRes.status).toBe(201);
+    const wsRes = (await wsCreateRes.json()) as {
+      workspace: { id: string };
+      accessToken: string;
+    };
+    wsId = wsRes.workspace.id;
+    ownerJwt = wsRes.accessToken;
+  }, 120_000);
+
+  afterAll(async () => {
+    await gw?.close();
+    await apiApp?.close();
+    await Promise.allSettled([gwRedis?.quit(), gwRedisSub?.quit(), apiRedis?.quit()]);
+    await Promise.allSettled([redisEnv?.stop(), pgEnv?.stop()]);
+  });
+
+  it("enforces DRAFT -> PUBLISHED -> ARCHIVED lifecycle, hides DRAFT/ARCHIVED appropriately, and preserves Version Preview & Restore", async () => {
+    const member = await registerAndJoin("wiki-lifecycle-member@acme.local", "Lifecycle Member");
+
+    const spRes = await apiJson<{ id: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/spaces`,
+      {
+        name: "Engineering Docs",
+        aclMode: "WORKSPACE",
+        verifyIntervalDays: 30,
+      },
+    );
+    expect(spRes.status).toBe(201);
+    const spaceId = spRes.data.id;
+
+    // 1. Tạo trang DRAFT thuộc tác giả Owner
+    const draftRes = await apiJson<{ id: string; status: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/pages`,
+      {
+        spaceId,
+        title: "Secret Architecture Draft",
+        status: "DRAFT",
+      },
+    );
+    expect(draftRes.status).toBe(201);
+    const pageId = draftRes.data.id;
+
+    // Member thường KHÔNG được thấy DRAFT trong cây hay đọc trực tiếp (404)
+    const memberDraftRead = await apiJson(
+      member.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${pageId}`,
+    );
+    expect(memberDraftRead.status).toBe(404);
+    const memberTreeDraft = await apiJson<{ pages: Array<{ id: string }> }>(
+      member.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/tree`,
+    );
+    expect(memberTreeDraft.data.pages.map((p) => p.id)).not.toContain(pageId);
+
+    // 2. Publish trang -> Member thấy ngay, có thể live-edit (không có nhánh draft song song)
+    const pubRes = await apiJson<{ status: string; verifyDueAt: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${pageId}/publish`,
+    );
+    expect(pubRes.status).toBe(200);
+    expect(pubRes.data.status).toBe("PUBLISHED");
+    expect(pubRes.data.verifyDueAt).toBeTruthy();
+
+    const memberPubRead = await apiJson<{ myRole: DocRole }>(
+      member.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${pageId}`,
+    );
+    expect(memberPubRead.status).toBe(200);
+    expect(memberPubRead.data.myRole).toBe("EDITOR");
+
+    // Chèn nội dung qua internal update + tạo Named Version + Preview trước khi restore
+    const ydoc = new Y.Doc();
+    const frag = ydoc.getXmlFragment("default");
+    const p = new Y.XmlElement("paragraph");
+    p.insert(0, [new Y.XmlText("Initial Published Content v1")]);
+    frag.insert(0, [p]);
+    const updRes = await fetch(`${apiBaseUrl}/internal/v1/docs/${pageId}/yjs-updates`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-internal-secret": resolveInternalApiSecret(),
+      },
+      body: JSON.stringify({
+        workspaceId: wsId,
+        updateBase64: Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64"),
+        userId: ownerId,
+      }),
+    });
+    expect(updRes.status).toBe(200);
+
+    const verCreate = await apiJson<{ id: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/docs/${pageId}/versions`,
+      { name: "Milestone 1" },
+    );
+    expect(verCreate.status).toBe(201);
+
+    const preview = await apiJson<{ id: string; name: string; plainText: string }>(
+      member.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/docs/${pageId}/versions/${verCreate.data.id}`,
+    );
+    expect(preview.status).toBe(200);
+    expect(preview.data.name).toBe("Milestone 1");
+    expect(preview.data.plainText).toContain("Initial Published Content v1");
+
+    // 3. Archive trang -> ẩn khỏi danh sách mặc định, hiện khi includeArchived=true,
+    // quyền bị hạ về VIEWER (chỉ đọc) nhưng vẫn xem được lịch sử phiên bản
+    const archRes = await apiJson<{ status: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${pageId}/archive`,
+    );
+    expect(archRes.status).toBe(200);
+    expect(archRes.data.status).toBe("ARCHIVED");
+
+    const treeDefault = await apiJson<{ pages: Array<{ id: string }> }>(
+      member.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/tree`,
+    );
+    expect(treeDefault.data.pages.map((p) => p.id)).not.toContain(pageId);
+
+    const treeWithArchived = await apiJson<{ pages: Array<{ id: string; status: string }> }>(
+      member.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/tree?includeArchived=true`,
+    );
+    expect(treeWithArchived.data.pages.find((p) => p.id === pageId)?.status).toBe("ARCHIVED");
+
+    const archivedRead = await apiJson<{ myRole: DocRole }>(
+      member.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${pageId}`,
+    );
+    expect(archivedRead.status).toBe(200);
+    expect(archivedRead.data.myRole).toBe("VIEWER");
+
+    const archivedVersions = await apiJson<{ items: Array<{ id: string }> }>(
+      member.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/docs/${pageId}/versions`,
+    );
+    expect(archivedVersions.status).toBe(200);
+    expect(archivedVersions.data.items).toHaveLength(1);
+  });
+
+  it("marks overdue published pages stale via simulated Worker clock and renews on owner verify", async () => {
+    const spRes = await apiJson<{ id: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/spaces`,
+      {
+        name: "Runbooks Verify",
+        aclMode: "WORKSPACE",
+        verifyIntervalDays: 7,
+      },
+    );
+    const spaceId = spRes.data.id;
+
+    const p1 = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId,
+        title: "Incident Playbook",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+
+    // Dùng đồng hồ giả lập (+8 ngày > verifyIntervalDays=7) để worker_system_user đánh dấu stale
+    const futureNow = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000);
+    const staleScan = await markStaleWikiPages(pgEnv.workerPool, futureNow);
+    expect(staleScan.pages.map((p) => p.documentId)).toContain(p1);
+
+    const qRes = await apiJson<{ items: Array<{ id: string; isStale: boolean }> }>(
+      ownerJwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/verification-queue`,
+    );
+    expect(qRes.status).toBe(200);
+    expect(qRes.data.items.find((x) => x.id === p1)?.isStale).toBe(true);
+
+    // Owner đóng dấu xác minh lại -> xoá cờ isStale và gia hạn verify_due_at về tương lai
+    const verifyRes = await apiJson<{ isStale: boolean; verifyDueAt: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${p1}/verify`,
+    );
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.data.isStale).toBe(false);
+    expect(new Date(verifyRes.data.verifyDueAt).getTime()).toBeGreaterThan(
+      Date.now() + 5 * 24 * 3600_000,
+    );
+
+    // Chạy quét lại ở hiện tại -> trang không bị đánh dấu stale nữa
+    const scanAfterVerify = await markStaleWikiPages(pgEnv.workerPool, new Date());
+    expect(scanAfterVerify.pages.map((p) => p.documentId)).not.toContain(p1);
+  });
+
+  it("enforces strict backlinks ACL so Guests and non-members see neither Restricted source titles nor restricted counts", async () => {
+    const outsiderMember = await registerAndJoin("wiki-outsider@acme.local", "Outsider Member");
+
+    const publicSpaceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Public Knowledge",
+        aclMode: "WORKSPACE",
+        verifyIntervalDays: 90,
+      })
+    ).data.id;
+
+    const restrictedSpaceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Executive Confidential",
+        aclMode: "RESTRICTED",
+        verifyIntervalDays: 30,
+      })
+    ).data.id;
+
+    const targetPageId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: publicSpaceId,
+        title: "Shared Glossary",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+
+    const publicSourceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: publicSpaceId,
+        title: "Public Handbook Referrer",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+
+    const restrictedSourceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: restrictedSpaceId,
+        title: "Secret M&A Memo Referrer",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+
+    // Cả trang Public và trang trong Space RESTRICTED đều gắn link tới Shared Glossary
+    await apiJson(
+      ownerJwt,
+      "PUT",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${publicSourceId}/links`,
+      {
+        targetDocumentIds: [targetPageId],
+      },
+    );
+    await apiJson(
+      ownerJwt,
+      "PUT",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${restrictedSourceId}/links`,
+      {
+        targetDocumentIds: [targetPageId],
+      },
+    );
+
+    // Owner thấy đủ cả 2 backlink (count = 2)
+    const ownerBacklinks = await apiJson<{
+      visibleCount: number;
+      backlinks: Array<{ sourceDocumentId: string; sourceTitle: string }>;
+    }>(ownerJwt, "GET", `/api/v1/workspaces/${wsId}/wiki/pages/${targetPageId}/backlinks`);
+    expect(ownerBacklinks.status).toBe(200);
+    expect(ownerBacklinks.data.visibleCount).toBe(2);
+    expect(ownerBacklinks.data.backlinks.map((b) => b.sourceTitle)).toEqual(
+      expect.arrayContaining(["Public Handbook Referrer", "Secret M&A Memo Referrer"]),
+    );
+
+    // Thành viên ngoài Restricted Space CHỈ thấy 1 backlink (cả title lẫn count không rò rỉ Secret M&A)
+    const memberBacklinks = await apiJson<{
+      visibleCount: number;
+      backlinks: Array<{ sourceDocumentId: string; sourceTitle: string }>;
+    }>(
+      outsiderMember.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${targetPageId}/backlinks`,
+    );
+    expect(memberBacklinks.status).toBe(200);
+    expect(memberBacklinks.data.visibleCount).toBe(1);
+    expect(memberBacklinks.data.backlinks.map((b) => b.sourceTitle)).toEqual([
+      "Public Handbook Referrer",
+    ]);
+
+    // Guest chỉ được cấp quyền đọc Shared Glossary (không cấp Secret M&A Memo hay Public Handbook nếu chưa grant)
+    const guest = await registerAndJoin("wiki-guest@acme.local", "Scoped Guest", "GUEST", [
+      targetPageId,
+    ]);
+    const guestBacklinks = await apiJson<{
+      visibleCount: number;
+      backlinks: Array<{ sourceTitle: string }>;
+    }>(guest.jwt, "GET", `/api/v1/workspaces/${wsId}/wiki/pages/${targetPageId}/backlinks`);
+    expect(guestBacklinks.status).toBe(200);
+    expect(guestBacklinks.data.visibleCount).toBe(0);
+    expect(guestBacklinks.data.backlinks).toEqual([]);
+
+    // Guest hỏi thẳng backlinks của trang mật trả 404 (chống suy đoán)
+    const guestRestrictedBacklinks = await apiJson(
+      guest.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${restrictedSourceId}/backlinks`,
+    );
+    expect(guestRestrictedBacklinks.status).toBe(404);
+  });
+
+  it("atomically transfers ownership of 210+ published wiki pages on transfer-ownership and member revocation (zero orphaned pages)", async () => {
+    const departingUser = await registerAndJoin("wiki-departing@acme.local", "Departing Author");
+    const replacementUser = await registerAndJoin(
+      "wiki-replacement@acme.local",
+      "Replacement Owner",
+    );
+
+    const spRes = await apiJson<{ id: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/spaces`,
+      {
+        name: "Bulk Ownership Space",
+        aclMode: "WORKSPACE",
+        verifyIntervalDays: 60,
+      },
+    );
+    const spaceId = spRes.data.id;
+
+    // Tạo nhanh 210 trang PUBLISHED do departingUser sở hữu
+    const client = await pgEnv.appPool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT set_config('app.workspace_id', $1, true)`, [wsId]);
+      const bulkCount = 210;
+      const ids = Array.from({ length: bulkCount }, () => crypto.randomUUID());
+      await client.query(
+        `INSERT INTO documents (id, workspace_id, title, type, owner_id, acl_mode, default_role)
+         SELECT x.id, $1, 'Bulk Page ' || x.ord, 'WIKI_PAGE', $2, 'INHERIT_SPACE', 'EDITOR'
+         FROM UNNEST($3::uuid[]) WITH ORDINALITY AS x(id, ord)`,
+        [wsId, departingUser.userId, ids],
+      );
+      await client.query(
+        `INSERT INTO wiki_pages (document_id, workspace_id, space_id, sort_order, status, published_at, verified_at, verified_by, verify_due_at)
+         SELECT x.id, $1, $2, x.ord, 'PUBLISHED', now(), now(), $3, now() + interval '60 days'
+         FROM UNNEST($4::uuid[]) WITH ORDINALITY AS x(id, ord)`,
+        [wsId, spaceId, departingUser.userId, ids],
+      );
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+    }
+
+    const suggestRes = await apiJson<{
+      ownedPageCount: number;
+      candidates: Array<{ userId: string }>;
+    }>(
+      ownerJwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/owner-transfer-suggestions?fromUserId=${departingUser.userId}`,
+    );
+    expect(suggestRes.status).toBe(200);
+    expect(suggestRes.data.ownedPageCount).toBe(210);
+    expect(suggestRes.data.candidates.some((c) => c.userId === replacementUser.userId)).toBe(true);
+
+    // Chuyển nửa đầu qua transfer-ownership và nửa sau tự động qua revokeMember (cả 2 giữ 0 trang mồ côi)
+    const first100 = (
+      await pgEnv.ownerPool.query<{ id: string }>(
+        `SELECT id FROM documents WHERE workspace_id = $1 AND owner_id = $2 AND type = 'WIKI_PAGE' LIMIT 100`,
+        [wsId, departingUser.userId],
+      )
+    ).rows.map((r) => r.id);
+
+    const bulkTransferRes = await apiJson<{ transferredCount: number }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/transfer-ownership`,
+      {
+        fromUserId: departingUser.userId,
+        toUserId: replacementUser.userId,
+        pageIds: first100,
+      },
+    );
+    expect(bulkTransferRes.status).toBe(200);
+    expect(bulkTransferRes.data.transferredCount).toBe(100);
+
+    // Thu hồi departingUser -> 110 trang còn lại tự động chuyển nguyên tử trong cùng transaction
+    const revokeRes = await apiJson<{ transferredWikiPageCount: number }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/members/${departingUser.userId}/revoke`,
+      { transferOwnerToUserId: replacementUser.userId },
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(revokeRes.data.transferredWikiPageCount).toBe(110);
+
+    // Xác minh 0 trang PUBLISHED nào còn owner bị vô hiệu hoá
+    const orphanCheck = await pgEnv.ownerPool.query<{ c: string }>(
+      `SELECT count(*)::text AS c
+       FROM wiki_pages wp
+       JOIN documents d ON d.id = wp.document_id
+       LEFT JOIN workspace_memberships wm
+         ON wm.workspace_id = d.workspace_id AND wm.user_id = d.owner_id AND wm.status = 'ACTIVE'
+       WHERE wp.workspace_id = $1 AND wp.status = 'PUBLISHED' AND wm.user_id IS NULL`,
+      [wsId],
+    );
+    expect(Number(orphanCheck.rows[0]!.c)).toBe(0);
+  });
+
+  it("moves deep parent hierarchy safely without cycles and reparents children cleanly on delete", async () => {
+    const spId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Deep Tree Space",
+        aclMode: "WORKSPACE",
+      })
+    ).data.id;
+
+    const p1 = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: spId,
+        title: "Level 1",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+    const p2 = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: spId,
+        title: "Level 2",
+        parentDocumentId: p1,
+        status: "PUBLISHED",
+      })
+    ).data.id;
+    const p3 = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: spId,
+        title: "Level 3",
+        parentDocumentId: p2,
+        status: "PUBLISHED",
+      })
+    ).data.id;
+    const p4 = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: spId,
+        title: "Level 4",
+        parentDocumentId: p3,
+        status: "PUBLISHED",
+      })
+    ).data.id;
+
+    // Không thể dời tổ tiên Level 1 xuống dưới Level 4 (chống vòng lặp)
+    const cycleRes = await apiJson(
+      ownerJwt,
+      "PATCH",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${p1}/move`,
+      {
+        parentDocumentId: p4,
+      },
+    );
+    expect(cycleRes.status).toBe(400);
+
+    // Xoá cha Level 2 với reparentChildren=false bị chặn
+    const blockDel = await apiJson(
+      ownerJwt,
+      "DELETE",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${p2}?reparentChildren=false`,
+    );
+    expect(blockDel.status).toBe(400);
+
+    // Xoá cha Level 2 với reparentChildren=true tự nâng Level 3 lên con trực tiếp của Level 1 (0 mồ côi)
+    const safeDel = await apiJson<{ reparentedChildCount: number }>(
+      ownerJwt,
+      "DELETE",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${p2}?reparentChildren=true`,
+    );
+    expect(safeDel.status).toBe(200);
+    expect(safeDel.data.reparentedChildCount).toBe(1);
+
+    const p4Detail = await apiJson<{ breadcrumbs: Array<{ id: string }> }>(
+      ownerJwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${p4}`,
+    );
+    expect(p4Detail.status).toBe(200);
+    expect(p4Detail.data.breadcrumbs.map((b) => b.id)).toEqual([p1, p3, p4]);
+  });
+
+  it("downgrades and revokes active Yjs WebSocket session within <= 2s when Wiki Space ACL changes", async () => {
+    const bob = await registerAndJoin("wiki-live-bob@acme.local", "Live Wiki Bob");
+
+    const spaceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Live ACL Space",
+        aclMode: "RESTRICTED",
+      })
+    ).data.id;
+
+    await apiJson(ownerJwt, "PUT", `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/members`, {
+      userId: bob.userId,
+      role: "EDITOR",
+    });
+
+    const pageId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId,
+        title: "Live Space ACL Page",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+
+    const tk = (await apiJson<{ ticket: string }>(bob.jwt, "POST", `/api/v1/ws-ticket`)).data
+      .ticket;
+
+    const ws = new WsClient(`${gwUrl}/ws/docs/${pageId}?ticket=${encodeURIComponent(tk)}`, {
+      headers: { Origin: allowedOrigin },
+    });
+
+    const ctrls: Array<{ kind: string; newRole?: DocRole }> = [];
+    const closePromise = new Promise<{ code: number }>((resolve) => {
+      ws.on("close", (code) => resolve({ code }));
+    });
+    const syncedPromise = new Promise<void>((resolve, reject) => {
+      const yd = new Y.Doc();
+      ws.on("error", reject);
+      ws.on("message", (raw) => {
+        const dec = decoding.createDecoder(new Uint8Array(Buffer.from(raw as Buffer)));
+        const t = decoding.readVarUint(dec);
+        if (t === DOC_MSG_SYNC) {
+          const enc = encoding.createEncoder();
+          encoding.writeVarUint(enc, DOC_MSG_SYNC);
+          syncProtocol.readSyncMessage(dec, enc, yd, "gw");
+          if (encoding.length(enc) > 1) ws.send(encoding.toUint8Array(enc));
+          resolve();
+        } else if (t === DOC_MSG_CTRL) {
+          ctrls.push(
+            JSON.parse(decoding.readVarString(dec)) as { kind: string; newRole?: DocRole },
+          );
+        } else if (t === DOC_MSG_ACK) {
+          // ack ignored
+        }
+      });
+    });
+
+    await syncedPromise;
+
+    // 1. Hạ quyền thành viên trên Space xuống VIEWER -> WS nhận ctrl:revoke <= 2s
+    const t0 = Date.now();
+    await apiJson(ownerJwt, "PUT", `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/members`, {
+      userId: bob.userId,
+      role: "VIEWER",
+    });
+    await waitForCondition(
+      () => ctrls.some((c) => c.kind === "DOC_ROLE_CHANGED" && c.newRole === "VIEWER"),
+      2000,
+    );
+    expect(Date.now() - t0).toBeLessThanOrEqual(2000);
+
+    // 2. Gỡ hẳn Bob khỏi Space RESTRICTED -> WS bị ngắt kết nối 4003 DOC_ACCESS_REVOKED <= 2s
+    await apiJson(
+      ownerJwt,
+      "DELETE",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/members/${bob.userId}`,
+    );
+    const closed = await Promise.race([
+      closePromise,
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("Close timeout > 2s")), 2000)),
+    ]);
+    expect(closed.code).toBe(4003);
+  });
+});

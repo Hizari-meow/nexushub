@@ -104,3 +104,17 @@ Cấu hình chi tiết chuẩn triển khai được ghi tại [deployment-guide
 | **Nội tiến trình (`Y.Doc` / Gateway V8 Heap)** | **Bộ nhớ Gateway mỗi phòng mở (`RAM/room`)** | Mở đồng thời `50` phòng `Y.Doc` rỗng/nhỏ trên 1 Gateway | `heapDelta = 48,75 MiB` (**`998,44 KiB` heap/phòng**), `rssDelta = 0,77 MiB` | **Ước tính RAM cho `N` phòng mở:** `N × (~1 MiB + trung bình Y.Doc/room)`. Với ngưỡng trần `MAX_DOC_ROOMS_PER_GATEWAY = 1.000` phòng nhỏ: ~`0,95 GiB` V8 heap (hoặc tối đa ~`5–6 GiB` nếu cả 1.000 phòng đều chạm trần `5 MiB` `YJS_MAX_DOC_BYTES`). Thực tế `YJS_ROOM_IDLE_TTL_MS = 300.000 ms` (`5 phút`) tự flush & thu hồi phòng vắng người. |
 | **Qua Gateway + HTTP Nội bộ + PostgreSQL thật** | **Thông lượng ghi lô DB (`POST /internal/.../yjs-updates`)** | `3` vòng × `200` HTTP batch calls với `app_rls_user` + `FORCE RLS` | **`1.283,1` batches/s** (`[1.181, 1.478, 1.283,1]`) | Đo xuyên HTTP/API/PostgreSQL thật (mỗi batch gom vài trăm ms gõ: `1–50` updates/batch). |
 | **Mạng thật / Multi-host Browser Sync** | **Độ trễ đồng bộ end-to-end qua Internet/WAN** | Trình duyệt TipTap + TLS + Redis đa node | **CHƯA CHẠY** | Độ trễ thực tế sẽ bằng chi phí Gateway (`~0,8–1,8 ms`) + WAN RTT C2S/S2C + TipTap DOM paint. |
+
+---
+
+## 7. Kết quả Đo Hiệu năng GĐ4b Wiki (`1k / 10k` Cây Trang, Backlinks ACL & Stale Worker)
+
+**Kịch bản đo:** [scripts/run-benchmark-gd4b.ts](../../scripts/run-benchmark-gd4b.ts) — chạy trên **Intel Core i9-9880H (16 logical CPUs), 16 GiB RAM, macOS Darwin 24.6.0, Node `v24.16.0`**, PostgreSQL `16` (`app_rls_user` + `FORCE RLS` & `worker_system_user`) + Redis `7` Docker, lặp **`5` vòng** cho tree/backlinks và **`3` vòng** cho Worker stale scan.
+
+| Tác vụ Đo | Quy mô Dữ liệu | Trước Tối ưu Join (`Nested Loop RLS`) | **Sau Tối ưu Batch (`Median [Range]`)** | Mức cải thiện / Ghi chú |
+|---|---|---|---|---|
+| **Tải cây Wiki phân cấp (`getSpaceTree`)** | **`1.000` trang** (3 tầng) | `93,06 ms` `[81,98..108,78]` | **`47,47 ms`** `[36,80..57,09]` | **2,0×** nhanh hơn |
+| **Tải cây Wiki phân cấp (`getSpaceTree`)** | **`10.000` trang** (3 tầng) | **`7.208,68 ms`** `[7.087,06..7.228,42]` *(bão hoà RLS join 5 bảng)* | **`161,93 ms`** `[156,70..179,19]` | **44,5× nhanh hơn** sau khi tách truy vấn `doc_acls`/`guest_resource_grants`/`users` theo lô và short-circuit `ensureSpaceVisibleTx`. |
+| **Truy vấn Backlinks (`OWNER`)** | `1.000` inbound links (`500` Public + `500` Restricted) | — | **`50,75 ms`** `[49,47..72,46]` | Trả đủ `1.000` link hợp lệ theo quyền Owner. |
+| **Truy vấn Backlinks (`GUEST` bị lọc)** | `1.000` inbound links (`500` Public + `500` Restricted) | — | **`53,16 ms`** `[49,54..54,87]` | Trả `visibleCount = 0`, `0` rò rỉ title/count trang mật. |
+| **Worker Stale Scan (`markStaleWikiPages`)** | **`10.000` trang** (`5.000` quá hạn `verify_due_at <= now`) | — | **`85,30 ms`** `[67,42..97,50]` | Chạy dưới `worker_system_user` quyền tối thiểu theo cột + partial index `idx_wiki_pages_stale_scan`. |

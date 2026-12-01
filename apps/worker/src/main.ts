@@ -7,6 +7,7 @@ import { ensureFuturePartitions } from "./partition-maintenance.js";
 import { cleanupExpiredIdempotencyKeys } from "./idempotency-cleanup.js";
 import { startDocCompactionLoop } from "./doc-compactor.js";
 import { startOutboxRelayLoop } from "./outbox-relay.js";
+import { startWikiStaleLoop } from "./wiki-stale.js";
 
 const logger = createLogger("nexushub-worker");
 const telemetry = initTelemetry("nexushub-worker");
@@ -75,6 +76,7 @@ async function bootstrap(): Promise<void> {
     logger,
   });
   const docCompactor = startDocCompactionLoop({ workerPool, logger, metrics });
+  const wikiStaleLoop = startWikiStaleLoop({ workerPool, logger });
 
   // Bảo trì partition & dọn TTL 30 ngày idempotency keys hàng ngày
   const partTimer = setInterval(
@@ -98,6 +100,7 @@ async function bootstrap(): Promise<void> {
   const shutdown = async () => {
     running = false;
     docCompactor.stop();
+    wikiStaleLoop.stop();
     await relayLoop.stop();
     clearInterval(partTimer);
     server.close();

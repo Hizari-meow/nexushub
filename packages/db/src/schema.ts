@@ -390,6 +390,85 @@ export const docNamedVersions = pgTable("doc_named_versions", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const wikiSpaces = pgTable("wiki_spaces", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  slug: text("slug").notNull(),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  aclMode: text("acl_mode").notNull().default("WORKSPACE"),
+  verifyIntervalDays: integer("verify_interval_days").notNull().default(90),
+  createdBy: uuid("created_by")
+    .notNull()
+    .references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const wikiSpaceMembers = pgTable(
+  "wiki_space_members",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    spaceId: uuid("space_id")
+      .notNull()
+      .references(() => wikiSpaces.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    role: text("role").notNull(),
+    grantedBy: uuid("granted_by").references(() => users.id),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.spaceId, t.userId] })],
+);
+
+export const wikiPages = pgTable("wiki_pages", {
+  documentId: uuid("document_id")
+    .primaryKey()
+    .references(() => documents.id, { onDelete: "cascade" }),
+  workspaceId: uuid("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  spaceId: uuid("space_id")
+    .notNull()
+    .references(() => wikiSpaces.id, { onDelete: "cascade" }),
+  parentDocumentId: uuid("parent_document_id").references(() => documents.id, {
+    onDelete: "restrict",
+  }),
+  sortOrder: integer("sort_order").notNull().default(0),
+  status: text("status").notNull().default("DRAFT"),
+  publishedAt: timestamp("published_at", { withTimezone: true }),
+  verifiedAt: timestamp("verified_at", { withTimezone: true }),
+  verifiedBy: uuid("verified_by").references(() => users.id),
+  verifyDueAt: timestamp("verify_due_at", { withTimezone: true }),
+  isStale: boolean("is_stale").notNull().default(false),
+  archivedAt: timestamp("archived_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const wikiPageLinks = pgTable(
+  "wiki_page_links",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    sourceDocumentId: uuid("source_document_id")
+      .notNull()
+      .references(() => documents.id, { onDelete: "cascade" }),
+    targetDocumentId: uuid("target_document_id")
+      .notNull()
+      .references(() => documents.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.sourceDocumentId, t.targetDocumentId] })],
+);
+
 export const schema = {
   workspaces,
   channels,
@@ -414,5 +493,9 @@ export const schema = {
   docYjsUpdates,
   docSnapshots,
   docNamedVersions,
+  wikiSpaces,
+  wikiSpaceMembers,
+  wikiPages,
+  wikiPageLinks,
 };
 export type NexusSchema = typeof schema;

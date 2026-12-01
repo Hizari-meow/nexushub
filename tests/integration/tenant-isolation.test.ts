@@ -20,6 +20,10 @@ import {
   outboxEvents,
   readCursors,
   refreshSessions,
+  wikiPageLinks,
+  wikiPages,
+  wikiSpaceMembers,
+  wikiSpaces,
   withTenantTx,
   workspaceInvites,
   workspaceMemberships,
@@ -581,5 +585,147 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
         await client.query(`UPDATE documents SET title = 'Hacked' WHERE id = $1`, [docA]);
       }),
     ).rejects.toThrow(/permission denied/);
+  });
+
+  it("isolates GD4b wiki tables across tenants, enforces worker column least privilege on wiki_pages, and rejects orphaned published owners at DB", async () => {
+    const wikiOwnerA = randomUUID();
+    const spaceA = randomUUID();
+    const pageDoc1 = randomUUID();
+    const pageDoc2 = randomUUID();
+    await env.ownerPool.query(
+      `INSERT INTO users (id, email, password_hash, display_name) VALUES ($1, $2, 'hash-placeholder', 'Wiki Owner A')`,
+      [wikiOwnerA, `wiki-owner-${wikiOwnerA}@acme.local`],
+    );
+
+    const now = new Date();
+    const duePast = new Date(now.getTime() - 3600_000);
+    await withTenantTx(env.appPool, wsA, async ({ db }) => {
+      await db.insert(workspaceMemberships).values({
+        id: randomUUID(),
+        workspaceId: wsA,
+        userId: wikiOwnerA,
+        role: "OWNER",
+        status: "ACTIVE",
+      });
+      await db.insert(wikiSpaces).values({
+        id: spaceA,
+        workspaceId: wsA,
+        slug: "eng-handbook",
+        name: "Engineering Handbook",
+        aclMode: "RESTRICTED",
+        verifyIntervalDays: 30,
+        createdBy: wikiOwnerA,
+      });
+      await db.insert(wikiSpaceMembers).values({
+        workspaceId: wsA,
+        spaceId: spaceA,
+        userId: wikiOwnerA,
+        role: "ADMIN",
+        grantedBy: wikiOwnerA,
+      });
+      await db.insert(documents).values([
+        {
+          id: pageDoc1,
+          workspaceId: wsA,
+          title: "Wiki Root A",
+          type: "WIKI_PAGE",
+          ownerId: wikiOwnerA,
+          aclMode: "INHERIT_SPACE",
+          defaultRole: "EDITOR",
+        },
+        {
+          id: pageDoc2,
+          workspaceId: wsA,
+          title: "Wiki Child A",
+          type: "WIKI_PAGE",
+          ownerId: wikiOwnerA,
+          aclMode: "INHERIT_SPACE",
+          defaultRole: "EDITOR",
+        },
+      ]);
+      await db.insert(wikiPages).values([
+        {
+          documentId: pageDoc1,
+          workspaceId: wsA,
+          spaceId: spaceA,
+          parentDocumentId: null,
+          sortOrder: 0,
+          status: "PUBLISHED",
+          publishedAt: now,
+          verifiedAt: duePast,
+          verifiedBy: wikiOwnerA,
+          verifyDueAt: duePast,
+          isStale: false,
+        },
+        {
+          documentId: pageDoc2,
+          workspaceId: wsA,
+          spaceId: spaceA,
+          parentDocumentId: pageDoc1,
+          sortOrder: 1,
+          status: "DRAFT",
+        },
+      ]);
+      await db.insert(wikiPageLinks).values({
+        workspaceId: wsA,
+        sourceDocumentId: pageDoc2,
+        targetDocumentId: pageDoc1,
+      });
+    });
+
+    // Tenant B hoàn toàn bị chặn đọc dữ liệu wiki của Tenant A
+    await withTenantTx(env.appPool, wsB, async ({ db }) => {
+      expect(
+        await db.select().from(wikiSpaces).where(eq(wikiSpaces.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(wikiSpaceMembers).where(eq(wikiSpaceMembers.workspaceId, wsA)),
+      ).toHaveLength(0);
+      expect(await db.select().from(wikiPages).where(eq(wikiPages.workspaceId, wsA))).toHaveLength(
+        0,
+      );
+      expect(
+        await db.select().from(wikiPageLinks).where(eq(wikiPageLinks.workspaceId, wsA)),
+      ).toHaveLength(0);
+    });
+
+    // DB trigger cấm thu hồi/vô hiệu hoá member nếu vẫn đang sở hữu trang wiki PUBLISHED
+    await expect(
+      withTenantTx(env.appPool, wsA, async ({ client }) => {
+        await client.query(
+          `UPDATE workspace_memberships SET status = 'DISABLED' WHERE workspace_id = $1 AND user_id = $2`,
+          [wsA, wikiOwnerA],
+        );
+      }),
+    ).rejects.toThrow(/CANNOT_REVOKE_OWNER_OF_PUBLISHED_WIKI_PAGES/);
+
+    // DB trigger chống vòng lặp cha-con (pageDoc1 -> pageDoc2 đã tồn tại, gán ngược lại bị từ chối)
+    await expect(
+      withTenantTx(env.appPool, wsA, async ({ client }) => {
+        await client.query(`UPDATE wiki_pages SET parent_document_id = $2 WHERE document_id = $1`, [
+          pageDoc1,
+          pageDoc2,
+        ]);
+      }),
+    ).rejects.toThrow(/WIKI_PARENT_CYCLE_DETECTED/);
+
+    // worker_system_user bị cấm đọc wiki_spaces/wiki_space_members/wiki_page_links hoặc SELECT * FROM wiki_pages
+    await expect(env.workerPool.query(`SELECT * FROM wiki_spaces LIMIT 1`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(env.workerPool.query(`SELECT * FROM wiki_page_links LIMIT 1`)).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(env.workerPool.query(`SELECT * FROM wiki_pages LIMIT 1`)).rejects.toThrow(
+      /permission denied/,
+    );
+
+    // Worker được phép UPDATE is_stale trên các trang PUBLISHED quá hạn (ẩn hoàn toàn DRAFT)
+    const staleRes = await env.workerPool.query<{ document_id: string }>(
+      `UPDATE wiki_pages SET is_stale = TRUE, updated_at = now()
+       WHERE status = 'PUBLISHED' AND is_stale = FALSE AND verify_due_at <= now()
+       RETURNING document_id`,
+    );
+    expect(staleRes.rows.map((r) => r.document_id)).toContain(pageDoc1);
   });
 });

@@ -19,3 +19,5 @@ export * from "./health/health.controller.js";
 export * from "./outbox/outbox.service.js";
 export * from "./workspace/workspace.controller.js";
 export * from "./workspace/workspace.service.js";
+export * from "./wiki/wiki.controller.js";
+export * from "./wiki/wiki.service.js";

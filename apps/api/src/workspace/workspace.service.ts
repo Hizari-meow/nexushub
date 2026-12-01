@@ -366,8 +366,9 @@ export class WorkspaceService {
     workspaceId: string;
     actorUserId: string;
     targetUserId: string;
+    transferOwnerToUserId?: string;
     ipAddress: string;
-  }): Promise<void> {
+  }): Promise<{ transferredWikiPageCount: number }> {
     if (input.actorUserId === input.targetUserId) {
       throw new BadRequestException({
         code: ErrorCode.VALIDATION_ERROR,
@@ -375,9 +376,92 @@ export class WorkspaceService {
       });
     }
 
-    const revokedSessionIds = await this.dbService.withTenant(
+    const { revokedSessionIds, transferredWikiPageCount } = await this.dbService.withTenant(
       input.workspaceId,
       async ({ client }) => {
+        const ownedWikiRes = await client.query<{ id: string }>(
+          `SELECT id
+           FROM documents
+           WHERE workspace_id = $1
+             AND type = 'WIKI_PAGE'
+             AND owner_id = $2
+             AND deleted_at IS NULL`,
+          [input.workspaceId, input.targetUserId],
+        );
+
+        let transferredCount = 0;
+        if (ownedWikiRes.rows.length > 0) {
+          let replacementOwnerId: string | null;
+          if (input.transferOwnerToUserId && input.transferOwnerToUserId !== input.targetUserId) {
+            const explicitTarget = await client.query<{ user_id: string }>(
+              `SELECT user_id
+               FROM workspace_memberships
+               WHERE workspace_id = $1 AND user_id = $2 AND status = 'ACTIVE' AND role <> 'GUEST'
+               LIMIT 1`,
+              [input.workspaceId, input.transferOwnerToUserId],
+            );
+            replacementOwnerId = explicitTarget.rows[0]?.user_id ?? null;
+            if (!replacementOwnerId) {
+              throw new BadRequestException({
+                code: ErrorCode.VALIDATION_ERROR,
+                message: "Người nhận chuyển quyền sở hữu wiki không hợp lệ hoặc không hoạt động",
+              });
+            }
+          } else {
+            const suggested = await client.query<{ user_id: string }>(
+              `SELECT user_id
+               FROM workspace_memberships
+               WHERE workspace_id = $1
+                 AND user_id <> $2
+                 AND status = 'ACTIVE'
+                 AND role IN ('OWNER', 'ADMIN', 'MEMBER')
+               ORDER BY
+                 CASE WHEN user_id = $3 THEN 0 ELSE 1 END,
+                 CASE role WHEN 'OWNER' THEN 0 WHEN 'ADMIN' THEN 1 ELSE 2 END,
+                 joined_at ASC
+               LIMIT 1`,
+              [input.workspaceId, input.targetUserId, input.actorUserId],
+            );
+            replacementOwnerId = suggested.rows[0]?.user_id ?? null;
+          }
+
+          if (!replacementOwnerId) {
+            throw new BadRequestException({
+              code: ErrorCode.VALIDATION_ERROR,
+              message:
+                "Cần chuyển quyền sở hữu các trang wiki đang xuất bản cho một thành viên hoạt động khác trước khi thu hồi",
+            });
+          }
+
+          const transferred = await client.query<{ id: string }>(
+            `UPDATE documents
+             SET owner_id = $3, updated_at = now()
+             WHERE workspace_id = $1
+               AND owner_id = $2
+               AND type = 'WIKI_PAGE'
+               AND deleted_at IS NULL
+             RETURNING id`,
+            [input.workspaceId, input.targetUserId, replacementOwnerId],
+          );
+          transferredCount = transferred.rows.length;
+
+          await client.query(
+            `INSERT INTO audit_logs (workspace_id, actor_user_id, action, resource_type, resource_id, metadata, ip_address)
+             VALUES ($1, $2, 'WIKI_OWNERSHIP_AUTO_TRANSFERRED', 'user', $3, $4::jsonb, $5)`,
+            [
+              input.workspaceId,
+              input.actorUserId,
+              input.targetUserId,
+              JSON.stringify({
+                fromUserId: input.targetUserId,
+                toUserId: replacementOwnerId,
+                transferredCount,
+              }),
+              input.ipAddress,
+            ],
+          );
+        }
+
         const upd = await client.query<{ role: WorkspaceRole }>(
           `UPDATE workspace_memberships
            SET status = 'DISABLED'
@@ -405,7 +489,10 @@ export class WorkspaceService {
            VALUES ($1, $2, 'MEMBER_REVOKED', 'user', $3, $4)`,
           [input.workspaceId, input.actorUserId, input.targetUserId, input.ipAddress],
         );
-        return sessRes.rows.map((r) => r.id);
+        return {
+          revokedSessionIds: sessRes.rows.map((r) => r.id),
+          transferredWikiPageCount: transferredCount,
+        };
       },
     );
 
@@ -428,9 +515,12 @@ export class WorkspaceService {
           reason: "USER_REVOKED",
           workspaceId: input.workspaceId,
           userId: input.targetUserId,
+          revokedAtMs: Date.now(),
         },
       }),
     );
+
+    return { transferredWikiPageCount };
   }
 
   async createChannel(input: {
@@ -642,59 +732,5 @@ export class WorkspaceService {
       items: matched.map((c) => ({ resourceType: "CHANNEL", id: c.id, title: c.name })),
       returnedCount: matched.length,
     };
-  }
-
-  /**
-   * Placeholder Backlinks cho GĐ2b: chỉ trả các liên kết mà người gọi có quyền đọc nguồn
-   * (Guest bị lọc theo guest_resource_grants để không lộ tiêu đề/ID kênh hoặc tài liệu mật).
-   */
-  async backlinksPlaceholder(
-    workspaceId: string,
-    userId: string,
-    role: WorkspaceRole,
-    targetId: string,
-  ) {
-    const grants = await this.dbService.withTenant(workspaceId, async ({ client }) => {
-      if (role !== "GUEST") {
-        const res = await client.query<{ id: string; name: string }>(
-          `SELECT c.id, c.name
-           FROM channels c
-           LEFT JOIN channel_members cm
-             ON cm.workspace_id = c.workspace_id AND cm.channel_id = c.id AND cm.user_id = $2
-           WHERE c.workspace_id = $1 AND c.id != $3 AND (c.type = 'PUBLIC' OR cm.user_id IS NOT NULL)
-           LIMIT 20`,
-          [workspaceId, userId, targetId],
-        );
-        return res.rows.map((r) => ({ sourceType: "CHANNEL", sourceId: r.id, title: r.name }));
-      }
-      const targetGrantRes = await client.query<{ resource_id: string }>(
-        `SELECT resource_id
-         FROM guest_resource_grants
-         WHERE workspace_id = $1 AND user_id = $2 AND resource_id = $3
-         LIMIT 1`,
-        [workspaceId, userId, targetId],
-      );
-      if (targetGrantRes.rows.length === 0) {
-        return null;
-      }
-      const res = await client.query<{ resource_type: string; resource_id: string }>(
-        `SELECT resource_type, resource_id
-         FROM guest_resource_grants
-         WHERE workspace_id = $1 AND user_id = $2 AND resource_id != $3`,
-        [workspaceId, userId, targetId],
-      );
-      return res.rows.map((r) => ({
-        sourceType: r.resource_type,
-        sourceId: r.resource_id,
-        title: "[Granted Resource]",
-      }));
-    });
-    if (grants === null) {
-      throw new NotFoundException({
-        code: ErrorCode.NOT_FOUND,
-        message: "Không tìm thấy tài nguyên",
-      });
-    }
-    return { targetId, backlinks: grants };
   }
 }

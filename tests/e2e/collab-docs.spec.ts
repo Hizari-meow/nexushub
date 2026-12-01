@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
 import * as encoding from "lib0/encoding";
-import WebSocket from "ws";
+import { WsClient } from "@nexushub/gateway";
 
 test("two-browser collaborative TipTap editing, awareness, offline y-indexeddb merge, live downgrade, versions & XSS/CSP defense", async ({
   browser,
@@ -204,7 +204,7 @@ test("two-browser collaborative TipTap editing, awareness, offline y-indexeddb m
 
     const rogueWsCloseCode = await new Promise<number>((resolve, reject) => {
       const originUrl = new URL(docUrl).origin;
-      const sock = new WebSocket(
+      const sock = new WsClient(
         `${rogueStatus.wsUrl}/ws/docs/${rogueStatus.docId}?ticket=${encodeURIComponent(rogueStatus.ticket)}`,
         { headers: { Origin: originUrl } },
       );

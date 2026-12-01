@@ -36,12 +36,17 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
       ORDER BY c.relname;
     `);
 
-    expect(res.rows.length).toBeGreaterThanOrEqual(14);
+    expect(res.rows.length).toBeGreaterThanOrEqual(22);
     const tableNames = res.rows.map((r) => r.table_name);
     expect(tableNames).toContain("message_idempotency_keys");
     expect(tableNames).toContain("message_reactions");
     expect(tableNames).toContain("message_mentions");
     expect(tableNames).toContain("read_cursors");
+    expect(tableNames).toContain("documents");
+    expect(tableNames).toContain("wiki_spaces");
+    expect(tableNames).toContain("wiki_space_members");
+    expect(tableNames).toContain("wiki_pages");
+    expect(tableNames).toContain("wiki_page_links");
     for (const row of res.rows) {
       expect(row.relrowsecurity, `Table ${row.table_name} missing ENABLE ROW LEVEL SECURITY`).toBe(
         true,

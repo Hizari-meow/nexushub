@@ -13,9 +13,13 @@ import type { Redis } from "ioredis";
 import * as Y from "yjs";
 import {
   ErrorCode,
+  extractWikiLinkTargetIdsFromString,
   MAX_DOC_STATE_BYTES,
   mergeUpdatesInChunks,
   type DocRole,
+  type WikiPageStatus,
+  type WikiSpaceAclMode,
+  type WikiSpaceRole,
   type WorkspaceRole,
 } from "@nexushub/shared";
 import { DatabaseService } from "../database/database.service.js";
@@ -78,6 +82,124 @@ export function extractPlainTextFromYDoc(ydoc: Y.Doc): string {
   return walk(frag).slice(0, 8000);
 }
 
+/**
+ * Quét toàn bộ link mark (`attrs.link.href`) và văn bản Yjs để rút trích target `document_id`
+ * phục vụ cập nhật bảng hai chiều `wiki_page_links`.
+ */
+export function extractWikiLinkTargetsFromYDoc(ydoc: Y.Doc, selfDocId: string): string[] {
+  const targets = new Set<string>();
+  const collect = (text: string) => {
+    for (const id of extractWikiLinkTargetIdsFromString(text, selfDocId)) {
+      targets.add(id);
+    }
+  };
+
+  const frag = ydoc.getXmlFragment("default");
+  const walk = (node: Y.XmlFragment | Y.XmlElement | Y.XmlText | Y.XmlHook) => {
+    if (node instanceof Y.XmlHook) return;
+    if (node instanceof Y.XmlText) {
+      collect(String(node.toString()));
+      const delta = node.toDelta() as Array<{
+        insert?: unknown;
+        attributes?: Record<string, unknown>;
+      }>;
+      for (const op of delta) {
+        const linkAttr = op.attributes?.link as { href?: unknown } | undefined;
+        if (linkAttr && typeof linkAttr.href === "string") {
+          collect(linkAttr.href);
+        }
+      }
+      return;
+    }
+    if (node instanceof Y.XmlElement) {
+      const attrs = node.getAttributes() as Record<string, unknown>;
+      if (typeof attrs.href === "string") {
+        collect(attrs.href);
+      }
+    }
+    for (const child of node.toArray()) {
+      walk(child);
+    }
+  };
+  walk(frag);
+  return Array.from(targets);
+}
+
+export function computeEffectiveDocRoleFromRow(input: {
+  userId: string;
+  wsRole: WorkspaceRole;
+  ownerId: string;
+  aclMode: "WORKSPACE" | "RESTRICTED" | "INHERIT_SPACE";
+  defaultRole: "EDITOR" | "COMMENTER" | "VIEWER";
+  explicitRole: DocRole | null;
+  hasGuestGrant: boolean;
+  wikiStatus: WikiPageStatus | null;
+  spaceAclMode: WikiSpaceAclMode | null;
+  spaceMemberRole: WikiSpaceRole | null;
+  hasSpaceGuestGrant: boolean;
+}): DocRole {
+  const mapSpaceRole = (r: WikiSpaceRole | null): DocRole => {
+    if (r === "ADMIN") return "OWNER";
+    if (r === "EDITOR") return "EDITOR";
+    if (r === "VIEWER") return "VIEWER";
+    return "NONE";
+  };
+
+  if (input.wikiStatus) {
+    if (input.wikiStatus === "DRAFT") {
+      if (input.wsRole === "GUEST") return "NONE";
+      if (input.ownerId === input.userId) return "OWNER";
+      if (input.explicitRole) return input.explicitRole;
+      if (input.spaceMemberRole === "ADMIN") return "OWNER";
+      if (input.wsRole === "OWNER" || input.wsRole === "ADMIN") return "OWNER";
+      return "NONE";
+    }
+
+    let baseRole: DocRole;
+    if (input.wsRole === "GUEST") {
+      if (input.hasGuestGrant) {
+        baseRole = input.explicitRole ?? "VIEWER";
+      } else if (input.hasSpaceGuestGrant && input.spaceAclMode === "WORKSPACE") {
+        baseRole = "VIEWER";
+      } else {
+        baseRole = "NONE";
+      }
+    } else if (input.ownerId === input.userId) {
+      baseRole = "OWNER";
+    } else if (input.explicitRole) {
+      baseRole = input.explicitRole;
+    } else if (input.aclMode === "RESTRICTED") {
+      baseRole = "NONE";
+    } else if (input.spaceAclMode === "RESTRICTED") {
+      baseRole = mapSpaceRole(input.spaceMemberRole);
+    } else if (input.spaceMemberRole) {
+      baseRole = mapSpaceRole(input.spaceMemberRole);
+    } else if (input.wsRole === "OWNER" || input.wsRole === "ADMIN") {
+      baseRole = "OWNER";
+    } else {
+      baseRole = input.defaultRole;
+    }
+
+    if (input.wikiStatus === "ARCHIVED" && (baseRole === "OWNER" || baseRole === "EDITOR")) {
+      return "VIEWER";
+    }
+    return baseRole;
+  }
+
+  if (input.wsRole === "GUEST") {
+    if (!input.hasGuestGrant || !input.explicitRole) {
+      return "NONE";
+    }
+    return input.explicitRole;
+  }
+
+  if (input.ownerId === input.userId) return "OWNER";
+  if (input.explicitRole) return input.explicitRole;
+  if (input.aclMode === "RESTRICTED") return "NONE";
+  if (input.wsRole === "OWNER" || input.wsRole === "ADMIN") return "OWNER";
+  return input.defaultRole;
+}
+
 export interface DocListItem {
   id: string;
   workspaceId: string;
@@ -117,6 +239,9 @@ export class DocsService {
       defaultRole: "EDITOR" | "COMMENTER" | "VIEWER";
       snapshotVersion: number;
       updatedAt: Date;
+      wikiSpaceId?: string | null;
+      wikiStatus?: WikiPageStatus | null;
+      spaceMemberRole?: WikiSpaceRole | null;
     } | null;
   }> {
     const res = await client.query<{
@@ -130,10 +255,20 @@ export class DocsService {
       updated_at: Date;
       explicit_role: DocRole | null;
       has_guest_grant: boolean;
+      wiki_space_id: string | null;
+      wiki_status: WikiPageStatus | null;
+      space_acl_mode: WikiSpaceAclMode | null;
+      space_member_role: WikiSpaceRole | null;
+      has_space_guest_grant: boolean;
     }>(
       `SELECT d.id, d.title, d.type, d.owner_id, d.acl_mode, d.default_role, d.snapshot_version, d.updated_at,
               a.role AS explicit_role,
-              (g.resource_id IS NOT NULL) AS has_guest_grant
+              (g.resource_id IS NOT NULL) AS has_guest_grant,
+              wp.space_id AS wiki_space_id,
+              wp.status AS wiki_status,
+              sp.acl_mode AS space_acl_mode,
+              wsm.role AS space_member_role,
+              (sg.resource_id IS NOT NULL) AS has_space_guest_grant
        FROM documents d
        LEFT JOIN doc_acls a
          ON a.workspace_id = d.workspace_id AND a.document_id = d.id AND a.user_id = $3
@@ -142,6 +277,17 @@ export class DocsService {
         AND g.user_id = $3
         AND g.resource_type = 'DOC'
         AND g.resource_id = d.id
+       LEFT JOIN wiki_pages wp
+         ON wp.workspace_id = d.workspace_id AND wp.document_id = d.id
+       LEFT JOIN wiki_spaces sp
+         ON sp.workspace_id = wp.workspace_id AND sp.id = wp.space_id
+       LEFT JOIN wiki_space_members wsm
+         ON wsm.workspace_id = sp.workspace_id AND wsm.space_id = sp.id AND wsm.user_id = $3
+       LEFT JOIN guest_resource_grants sg
+         ON sg.workspace_id = d.workspace_id
+        AND sg.user_id = $3
+        AND sg.resource_type = 'WIKI_SPACE'
+        AND sg.resource_id = sp.id
        WHERE d.workspace_id = $1 AND d.id = $2 AND d.deleted_at IS NULL
        LIMIT 1`,
       [input.workspaceId, input.docId, input.userId],
@@ -159,32 +305,55 @@ export class DocsService {
       defaultRole: row.default_role,
       snapshotVersion: Number(row.snapshot_version ?? 0),
       updatedAt: row.updated_at,
+      wikiSpaceId: row.wiki_space_id,
+      wikiStatus: row.wiki_status,
+      spaceMemberRole: row.space_member_role,
     };
 
-    if (input.wsRole === "GUEST") {
-      if (!row.has_guest_grant || !row.explicit_role) {
-        return { role: "NONE", doc };
-      }
-      return { role: row.explicit_role, doc };
-    }
+    const role = computeEffectiveDocRoleFromRow({
+      userId: input.userId,
+      wsRole: input.wsRole,
+      ownerId: row.owner_id,
+      aclMode: row.acl_mode,
+      defaultRole: row.default_role,
+      explicitRole: row.explicit_role,
+      hasGuestGrant: row.has_guest_grant,
+      wikiStatus: row.wiki_status,
+      spaceAclMode: row.space_acl_mode,
+      spaceMemberRole: row.space_member_role,
+      hasSpaceGuestGrant: row.has_space_guest_grant,
+    });
 
-    if (row.owner_id === input.userId) {
-      return { role: "OWNER", doc };
-    }
+    return { role, doc };
+  }
 
-    if (row.explicit_role) {
-      return { role: row.explicit_role, doc };
-    }
+  async syncWikiLinksTx(
+    client: PoolClient,
+    workspaceId: string,
+    sourceDocId: string,
+    ydoc: Y.Doc,
+  ): Promise<string[]> {
+    const candidateTargets = extractWikiLinkTargetsFromYDoc(ydoc, sourceDocId);
+    await client.query(
+      `DELETE FROM wiki_page_links WHERE workspace_id = $1 AND source_document_id = $2`,
+      [workspaceId, sourceDocId],
+    );
+    if (candidateTargets.length === 0) return [];
 
-    if (row.acl_mode === "RESTRICTED") {
-      return { role: "NONE", doc };
-    }
-
-    if (input.wsRole === "OWNER" || input.wsRole === "ADMIN") {
-      return { role: "OWNER", doc };
-    }
-
-    return { role: row.default_role, doc };
+    const inserted = await client.query<{ target_document_id: string }>(
+      `INSERT INTO wiki_page_links (workspace_id, source_document_id, target_document_id)
+       SELECT $1, $2, wp.document_id
+       FROM wiki_pages wp
+       JOIN documents d ON d.id = wp.document_id AND d.workspace_id = wp.workspace_id
+       WHERE wp.workspace_id = $1
+         AND wp.document_id = ANY($3::uuid[])
+         AND wp.document_id <> $2
+         AND d.deleted_at IS NULL
+       ON CONFLICT DO NOTHING
+       RETURNING target_document_id`,
+      [workspaceId, sourceDocId, candidateTargets],
+    );
+    return inserted.rows.map((r) => r.target_document_id);
   }
 
   private async loadMergedStateBufferTx(
@@ -244,10 +413,18 @@ export class DocsService {
         updated_at: Date;
         explicit_role: DocRole | null;
         has_guest_grant: boolean;
+        wiki_status: WikiPageStatus | null;
+        space_acl_mode: WikiSpaceAclMode | null;
+        space_member_role: WikiSpaceRole | null;
+        has_space_guest_grant: boolean;
       }>(
         `SELECT d.id, d.workspace_id, d.title, d.type, d.owner_id, d.acl_mode, d.default_role, d.snapshot_version, d.updated_at,
                 a.role AS explicit_role,
-                (g.resource_id IS NOT NULL) AS has_guest_grant
+                (g.resource_id IS NOT NULL) AS has_guest_grant,
+                wp.status AS wiki_status,
+                sp.acl_mode AS space_acl_mode,
+                wsm.role AS space_member_role,
+                (sg.resource_id IS NOT NULL) AS has_space_guest_grant
          FROM documents d
          LEFT JOIN doc_acls a
            ON a.workspace_id = d.workspace_id AND a.document_id = d.id AND a.user_id = $2
@@ -256,6 +433,17 @@ export class DocsService {
           AND g.user_id = $2
           AND g.resource_type = 'DOC'
           AND g.resource_id = d.id
+         LEFT JOIN wiki_pages wp
+           ON wp.workspace_id = d.workspace_id AND wp.document_id = d.id
+         LEFT JOIN wiki_spaces sp
+           ON sp.workspace_id = wp.workspace_id AND sp.id = wp.space_id
+         LEFT JOIN wiki_space_members wsm
+           ON wsm.workspace_id = sp.workspace_id AND wsm.space_id = sp.id AND wsm.user_id = $2
+         LEFT JOIN guest_resource_grants sg
+           ON sg.workspace_id = d.workspace_id
+          AND sg.user_id = $2
+          AND sg.resource_type = 'WIKI_SPACE'
+          AND sg.resource_id = sp.id
          WHERE d.workspace_id = $1 AND d.deleted_at IS NULL
          ORDER BY d.updated_at DESC`,
         [input.workspaceId, input.userId],
@@ -263,17 +451,19 @@ export class DocsService {
 
       const items: DocListItem[] = [];
       for (const r of res.rows) {
-        let myRole: DocRole = "NONE";
-        if (input.wsRole === "GUEST") {
-          if (r.has_guest_grant && r.explicit_role) myRole = r.explicit_role;
-        } else if (r.owner_id === input.userId) {
-          myRole = "OWNER";
-        } else if (r.explicit_role) {
-          myRole = r.explicit_role;
-        } else if (r.acl_mode === "WORKSPACE") {
-          myRole =
-            input.wsRole === "OWNER" || input.wsRole === "ADMIN" ? "OWNER" : r.default_role;
-        }
+        const myRole = computeEffectiveDocRoleFromRow({
+          userId: input.userId,
+          wsRole: input.wsRole,
+          ownerId: r.owner_id,
+          aclMode: r.acl_mode,
+          defaultRole: r.default_role,
+          explicitRole: r.explicit_role,
+          hasGuestGrant: r.has_guest_grant,
+          wikiStatus: r.wiki_status,
+          spaceAclMode: r.space_acl_mode,
+          spaceMemberRole: r.space_member_role,
+          hasSpaceGuestGrant: r.has_space_guest_grant,
+        });
         if (myRole === "NONE") continue;
         items.push({
           id: r.id,
@@ -663,6 +853,73 @@ export class DocsService {
     });
   }
 
+  async getNamedVersionPreview(input: {
+    workspaceId: string;
+    docId: string;
+    versionId: string;
+    userId: string;
+    wsRole: WorkspaceRole;
+  }): Promise<{
+    id: string;
+    name: string;
+    createdBy: string;
+    createdByName: string;
+    createdAt: string;
+    stateBase64: string;
+    plainText: string;
+  }> {
+    return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
+      const { role, doc } = await this.resolveEffectiveDocRoleTx(client, {
+        workspaceId: input.workspaceId,
+        docId: input.docId,
+        userId: input.userId,
+        wsRole: input.wsRole,
+      });
+      if (!doc || role === "NONE") {
+        throw new NotFoundException({
+          code: ErrorCode.NOT_FOUND,
+          message: "Không tìm thấy tài liệu",
+        });
+      }
+      const res = await client.query<{
+        id: string;
+        name: string;
+        created_by: string;
+        display_name: string;
+        created_at: Date;
+        state_blob: Buffer;
+      }>(
+        `SELECT v.id, v.name, v.created_by, COALESCE(u.display_name, 'Thành viên') AS display_name,
+                v.created_at, v.state_blob
+         FROM doc_named_versions v
+         LEFT JOIN users u ON u.id = v.created_by
+         WHERE v.workspace_id = $1 AND v.document_id = $2 AND v.id = $3
+         LIMIT 1`,
+        [input.workspaceId, input.docId, input.versionId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        throw new NotFoundException({
+          code: ErrorCode.NOT_FOUND,
+          message: "Không tìm thấy phiên bản đã lưu",
+        });
+      }
+      const yd = new Y.Doc();
+      if (row.state_blob.length > 0) {
+        Y.applyUpdate(yd, new Uint8Array(row.state_blob), "preview");
+      }
+      return {
+        id: row.id,
+        name: row.name,
+        createdBy: row.created_by,
+        createdByName: row.display_name,
+        createdAt: row.created_at.toISOString(),
+        stateBase64: row.state_blob.toString("base64"),
+        plainText: extractPlainTextFromYDoc(yd),
+      };
+    });
+  }
+
   /**
    * Khôi phục named version bằng cách tạo BẢN CẬP NHẬT YJS MỚI (tuyệt đối không xoá lịch sử).
    */
@@ -766,6 +1023,9 @@ export class DocsService {
             `UPDATE documents SET updated_at = now() WHERE workspace_id = $1 AND id = $2`,
             [input.workspaceId, input.docId],
           );
+          if (doc.type === "WIKI_PAGE") {
+            await this.syncWikiLinksTx(client, input.workspaceId, input.docId, currentDoc);
+          }
         }
 
         return {
@@ -794,19 +1054,25 @@ export class DocsService {
     docId: string;
     userId: string;
     wsRole?: WorkspaceRole;
-  }): Promise<{ role: DocRole; snapshotVersion: number }> {
+  }): Promise<{ role: DocRole; snapshotVersion: number; displayName: string }> {
     return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
-      let wsRole = input.wsRole;
-      if (!wsRole) {
-        const mRes = await client.query<{ role: WorkspaceRole; status: string }>(
-          `SELECT role, status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
-          [input.workspaceId, input.userId],
-        );
-        if (!mRes.rows[0] || mRes.rows[0].status !== "ACTIVE") {
-          return { role: "NONE", snapshotVersion: 0 };
-        }
-        wsRole = mRes.rows[0].role;
+      const mRes = await client.query<{
+        role: WorkspaceRole;
+        status: string;
+        display_name: string;
+      }>(
+        `SELECT m.role, m.status, u.display_name
+         FROM workspace_memberships m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.workspace_id = $1 AND m.user_id = $2
+         LIMIT 1`,
+        [input.workspaceId, input.userId],
+      );
+      const member = mRes.rows[0];
+      if (!member || member.status !== "ACTIVE") {
+        return { role: "NONE", snapshotVersion: 0, displayName: "" };
       }
+      const wsRole = input.wsRole ?? member.role;
 
       const { role, doc } = await this.resolveEffectiveDocRoleTx(client, {
         workspaceId: input.workspaceId,
@@ -814,7 +1080,11 @@ export class DocsService {
         userId: input.userId,
         wsRole,
       });
-      return { role, snapshotVersion: doc?.snapshotVersion ?? 0 };
+      return {
+        role,
+        snapshotVersion: doc?.snapshotVersion ?? 0,
+        displayName: member.display_name,
+      };
     });
   }
 
@@ -865,10 +1135,22 @@ export class DocsService {
          RETURNING id::text AS id`,
         [input.workspaceId, input.docId, raw, input.userId ?? null],
       );
-      await client.query(
-        `UPDATE documents SET updated_at = now() WHERE workspace_id = $1 AND id = $2`,
+      const docRes = await client.query<{ type: "STANDALONE" | "WIKI_PAGE" }>(
+        `UPDATE documents SET updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING type`,
         [input.workspaceId, input.docId],
       );
+      if (docRes.rows[0]?.type === "WIKI_PAGE") {
+        const { stateBuf } = await this.loadMergedStateBufferTx(
+          client,
+          input.workspaceId,
+          input.docId,
+        );
+        const mergedDoc = new Y.Doc();
+        if (stateBuf.length > 0) {
+          Y.applyUpdate(mergedDoc, new Uint8Array(stateBuf), "link_scan");
+        }
+        await this.syncWikiLinksTx(client, input.workspaceId, input.docId, mergedDoc);
+      }
       return { id: Number(ins.rows[0]!.id) };
     });
   }

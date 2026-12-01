@@ -130,15 +130,20 @@ export class WorkspaceController {
   async revokeMember(
     @Param("wsId") wsId: string,
     @Param("userId") targetUserId: string,
+    @Body() body: { transferOwnerToUserId?: string } | undefined,
     @Req() req: AuthenticatedRequest,
   ) {
-    await this.workspaceService.revokeMember({
+    const transferTo = body?.transferOwnerToUserId
+      ? UuidSchema.parse(body.transferOwnerToUserId)
+      : undefined;
+    const res = await this.workspaceService.revokeMember({
       workspaceId: UuidSchema.parse(wsId),
       actorUserId: req.auth!.sub,
       targetUserId: UuidSchema.parse(targetUserId),
+      transferOwnerToUserId: transferTo,
       ipAddress: extractClientIp(req),
     });
-    return { status: "revoked" };
+    return { status: "revoked", transferredWikiPageCount: res.transferredWikiPageCount };
   }
 
   @Post("workspaces/:wsId/channels")
@@ -203,21 +208,6 @@ export class WorkspaceController {
       req.auth!.sub,
       req.auth!.role!,
       q ?? "",
-    );
-  }
-
-  @Get("workspaces/:wsId/wiki/pages/:pageId/backlinks")
-  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
-  async backlinksPlaceholder(
-    @Param("wsId") wsId: string,
-    @Param("pageId") pageId: string,
-    @Req() req: AuthenticatedRequest,
-  ) {
-    return this.workspaceService.backlinksPlaceholder(
-      UuidSchema.parse(wsId),
-      req.auth!.sub,
-      req.auth!.role!,
-      UuidSchema.parse(pageId),
     );
   }
 }

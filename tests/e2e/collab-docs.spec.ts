@@ -1,4 +1,8 @@
 import { expect, test } from "@playwright/test";
+import * as Y from "yjs";
+import * as syncProtocol from "y-protocols/sync";
+import * as encoding from "lib0/encoding";
+import { WsClient } from "@nexushub/gateway";
 
 test("two-browser collaborative TipTap editing, awareness, offline y-indexeddb merge, live downgrade, versions & XSS/CSP defense", async ({
   browser,
@@ -168,6 +172,68 @@ test("two-browser collaborative TipTap editing, awareness, offline y-indexeddb m
     await expect(bobPage.getByTestId("doc-readonly-banner")).toBeVisible({ timeout: 5_000 });
     await expect(bobPage.getByTestId("doc-role-badge")).toContainText("VIEWER");
     await expect(bobEditor).toHaveAttribute("contenteditable", "false");
+
+    // 10. Raw Yjs CRDT XSS client bị Gateway chặn & DOM trình duyệt không có link/thuộc tính nguy hiểm
+    const cfg = (await (await alicePage.request.get("/api/runtime-config")).json()) as {
+      wsUrl: string;
+    };
+    const docId = docUrl.split("/").pop()!;
+    const rogueStatus = await alicePage.evaluate(
+      async ({ wsUrl, id }) => {
+        const csrfCookie = document.cookie
+          .split("; ")
+          .find((r) => r.startsWith("__Host-nexushub_csrf=") || r.startsWith("nexushub_csrf="));
+        const csrfVal = csrfCookie
+          ? decodeURIComponent(csrfCookie.split("=").slice(1).join("="))
+          : "";
+        const refRes = await fetch("/api/v1/auth/refresh", {
+          method: "POST",
+          headers: csrfVal ? { "X-CSRF-Token": csrfVal } : {},
+          credentials: "include",
+        });
+        const { accessToken } = (await refRes.json()) as { accessToken?: string };
+        const tkRes = await fetch("/api/v1/ws-ticket", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${accessToken ?? ""}` },
+        });
+        const { ticket } = (await tkRes.json()) as { ticket: string };
+        return { wsUrl, docId: id, ticket };
+      },
+      { wsUrl: cfg.wsUrl, id: docId },
+    );
+
+    const rogueWsCloseCode = await new Promise<number>((resolve, reject) => {
+      const originUrl = new URL(docUrl).origin;
+      const sock = new WsClient(
+        `${rogueStatus.wsUrl}/ws/docs/${rogueStatus.docId}?ticket=${encodeURIComponent(rogueStatus.ticket)}`,
+        { headers: { Origin: originUrl } },
+      );
+      sock.on("error", reject);
+      sock.on("close", (code) => resolve(code));
+      sock.on("open", () => {
+        const xd = new Y.Doc();
+        const frag = xd.getXmlFragment("default");
+        const p = new Y.XmlElement("paragraph");
+        const t = new Y.XmlText();
+        t.insert(0, "EvilLink", { link: { href: "javascript:window.__crdtXss=1" } });
+        p.insert(0, [t]);
+        frag.insert(0, [p]);
+        const enc = encoding.createEncoder();
+        encoding.writeVarUint(enc, 0);
+        syncProtocol.writeUpdate(enc, Y.encodeStateAsUpdate(xd));
+        sock.send(encoding.toUint8Array(enc));
+      });
+    });
+    expect(rogueWsCloseCode).toBe(4003);
+
+    const bobDomAudit = await bobPage.evaluate(() => ({
+      xssFlag: (window as unknown as { __crdtXss?: unknown }).__crdtXss ?? null,
+      evilTextPresent: document.body.innerText.includes("EvilLink"),
+      unsafeLinks: document.querySelectorAll(
+        '[data-testid="doc-prosemirror-editor"] a[href^="javascript:"], [data-testid="doc-prosemirror-editor"] a[href^="data:"]',
+      ).length,
+    }));
+    expect(bobDomAudit).toEqual({ xssFlag: null, evilTextPresent: false, unsafeLinks: 0 });
 
     expect(cspErrors).toEqual([]);
   } finally {

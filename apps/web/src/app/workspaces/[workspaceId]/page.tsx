@@ -993,9 +993,18 @@ export default function WorkspaceDetailPage() {
               </section>
 
               <section>
-                <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  Tài liệu cộng tác ({docs.length})
-                </h2>
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Tài liệu cộng tác ({docs.length})
+                  </h2>
+                  <Link
+                    data-testid="nav-wiki-link"
+                    href={`/workspaces/${workspaceId}/wiki`}
+                    className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+                  >
+                    Wiki Workspace →
+                  </Link>
+                </div>
                 <ul className="mt-2 space-y-1">
                   {docs.map((d) => (
                     <li key={d.id}>

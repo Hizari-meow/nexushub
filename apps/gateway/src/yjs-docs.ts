@@ -7,6 +7,14 @@ import * as awarenessProtocol from "y-protocols/awareness";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import {
+  AWARENESS_RATE_LIMIT_MAX,
+  AWARENESS_RATE_LIMIT_WINDOW_SEC,
+  DOC_RATE_LIMIT_MAX,
+  DOC_RATE_LIMIT_WINDOW_SEC,
+  DOC_ROOM_IDLE_TTL_MS,
+  findUnsafeYjsUpdateReason,
+  MAX_AWARENESS_FRAME_BYTES,
+  MAX_DOC_ROOMS_PER_GATEWAY,
   MAX_DOC_STATE_BYTES,
   MAX_YJS_FRAME_BYTES,
   YJS_BATCH_DEBOUNCE_MS,
@@ -24,6 +32,7 @@ export const DOC_MSG_CTRL = 99;
 export interface DocPeerConn {
   ws: WebSocket;
   userId: string;
+  displayName: string;
   workspaceId: string;
   wsRole: WorkspaceRole;
   docId: string;
@@ -59,13 +68,29 @@ export function createYjsDocsManager(deps: {
   maxBufferedBytes: number;
   maxPendingFrames: number;
   maxFrameBytes?: number;
+  maxDocStateBytes?: number;
+  maxRooms?: number;
+  idleEvictTtlMs?: number;
+  maxAwarenessBytes?: number;
   rateLimitMax?: number;
   rateLimitWindowSec?: number;
+  awarenessRateLimitMax?: number;
+  awarenessRateLimitWindowSec?: number;
 }) {
   const gwId = deps.gwId ?? `gw-${crypto.randomUUID().slice(0, 8)}`;
   const debounceMs =
     deps.debounceMs ?? Number(process.env.YJS_BATCH_DEBOUNCE_MS ?? YJS_BATCH_DEBOUNCE_MS);
-  const maxFrameBytes = deps.maxFrameBytes ?? MAX_YJS_FRAME_BYTES;
+  const maxFrameBytes =
+    deps.maxFrameBytes ?? Number(process.env.YJS_MAX_FRAME_BYTES ?? MAX_YJS_FRAME_BYTES);
+  const maxDocStateBytes =
+    deps.maxDocStateBytes ?? Number(process.env.YJS_MAX_DOC_BYTES ?? MAX_DOC_STATE_BYTES);
+  const maxRooms =
+    deps.maxRooms ?? Number(process.env.YJS_MAX_ROOMS_PER_GATEWAY ?? MAX_DOC_ROOMS_PER_GATEWAY);
+  const idleEvictTtlMs =
+    deps.idleEvictTtlMs ?? Number(process.env.YJS_ROOM_IDLE_TTL_MS ?? DOC_ROOM_IDLE_TTL_MS);
+  const maxAwarenessBytes =
+    deps.maxAwarenessBytes ??
+    Number(process.env.YJS_MAX_AWARENESS_BYTES ?? MAX_AWARENESS_FRAME_BYTES);
   const rooms = new Map<string, DocRoomState>();
   const loadingRooms = new Map<string, Promise<DocRoomState>>();
   const subscribedDocTopics = new Set<string>();
@@ -117,10 +142,14 @@ export function createYjsDocsManager(deps: {
     return encoding.toUint8Array(enc);
   }
 
-  async function checkDocRateLimit(docId: string, userId: string): Promise<boolean> {
-    const max = deps.rateLimitMax ?? Number(process.env.YJS_RATE_LIMIT_MAX ?? 240);
-    const windowSec = deps.rateLimitWindowSec ?? Number(process.env.YJS_RATE_LIMIT_WINDOW_SEC ?? 5);
-    const key = `rl:yjs:upd:${docId}:${userId}`;
+  async function consumeYjsRateLimit(
+    kind: "upd" | "awr",
+    docId: string,
+    userId: string,
+    max: number,
+    windowSec: number,
+  ): Promise<boolean> {
+    const key = `rl:yjs:${kind}:${docId}:${userId}`;
     try {
       const n = await deps.redis.incr(key);
       if (n === 1) await deps.redis.expire(key, windowSec);
@@ -137,7 +166,7 @@ export function createYjsDocsManager(deps: {
         return true;
       }
       existing.count += 1;
-      return existing.count <= Math.max(10, Math.floor(max / 2));
+      return existing.count <= Math.max(5, Math.floor(max / 2));
     }
   }
 
@@ -208,8 +237,16 @@ export function createYjsDocsManager(deps: {
     room.idleEvictTimer = setTimeout(() => {
       if (room.peers.size > 0) return;
       void (async () => {
-        await flushRoom(room).catch(() => undefined);
-        if (room.peers.size > 0) return;
+        try {
+          await flushRoom(room);
+        } catch (err) {
+          deps.logger.error(
+            { err, docId: room.docId },
+            "Flush failed before idle room eviction; keeping room",
+          );
+          return;
+        }
+        if (room.peers.size > 0 || room.pendingUpdates.length > 0) return;
         rooms.delete(room.key);
         if (subscribedDocTopics.delete(room.redisTopic)) {
           await deps.redisSub.unsubscribe(room.redisTopic).catch(() => undefined);
@@ -217,7 +254,7 @@ export function createYjsDocsManager(deps: {
         room.awareness.destroy();
         room.ydoc.destroy();
       })();
-    }, 5_000);
+    }, idleEvictTtlMs);
     room.idleEvictTimer.unref();
   }
 
@@ -234,6 +271,10 @@ export function createYjsDocsManager(deps: {
 
     const inflight = loadingRooms.get(key);
     if (inflight) return inflight;
+
+    if (rooms.size + loadingRooms.size >= maxRooms) {
+      throw new Error("ROOM_LIMIT_EXCEEDED");
+    }
 
     const loadPromise = (async (): Promise<DocRoomState> => {
       const ydoc = new Y.Doc();
@@ -546,13 +587,31 @@ export function createYjsDocsManager(deps: {
       opts.ws.close(4003, "FORBIDDEN");
       return;
     }
-    const acl = (await aclRes.json()) as { role: DocRole };
+    const acl = (await aclRes.json()) as { role: DocRole; displayName?: string };
     if (acl.role === "NONE") {
       opts.ws.close(4003, "FORBIDDEN");
       return;
     }
 
-    const room = await getOrLoadRoom(opts.workspaceId, opts.docId);
+    let room: DocRoomState;
+    try {
+      room = await getOrLoadRoom(opts.workspaceId, opts.docId);
+    } catch (err) {
+      if (err instanceof Error && err.message === "ROOM_LIMIT_EXCEEDED") {
+        deps.logger.warn(
+          { docId: opts.docId, userId: opts.userId, maxRooms },
+          "Rejected Yjs connection: Gateway active doc room limit exceeded",
+        );
+        if (opts.ws.readyState === opts.ws.OPEN) {
+          opts.ws.send(
+            buildCtrlFrame({ kind: "ROOM_LIMIT_EXCEEDED", docId: opts.docId, maxRooms }),
+          );
+          opts.ws.close(4013, "ROOM_LIMIT_EXCEEDED");
+        }
+        return;
+      }
+      throw err;
+    }
     if (opts.ws.readyState !== opts.ws.OPEN) {
       scheduleRoomEvictionIfEmpty(room);
       return;
@@ -561,6 +620,7 @@ export function createYjsDocsManager(deps: {
     const peer: DocPeerConn = {
       ws: opts.ws,
       userId: opts.userId,
+      displayName: acl.displayName && acl.displayName.length > 0 ? acl.displayName : "Người dùng",
       workspaceId: opts.workspaceId,
       wsRole: opts.wsRole,
       docId: opts.docId,
@@ -588,17 +648,20 @@ export function createYjsDocsManager(deps: {
         return;
       }
 
-      const allowedRate = await checkDocRateLimit(opts.docId, peer.userId);
-      if (!allowedRate) {
-        peer.ws.send(buildCtrlFrame({ kind: "RATE_LIMITED", docId: opts.docId }));
-        return;
-      }
-
       try {
         const dec = decoding.createDecoder(new Uint8Array(buf));
         const msgType = decoding.readVarUint(dec);
 
         if (msgType === DOC_MSG_SYNC) {
+          const updMax =
+            deps.rateLimitMax ?? Number(process.env.YJS_RATE_LIMIT_MAX ?? DOC_RATE_LIMIT_MAX);
+          const updWin =
+            deps.rateLimitWindowSec ??
+            Number(process.env.YJS_RATE_LIMIT_WINDOW_SEC ?? DOC_RATE_LIMIT_WINDOW_SEC);
+          if (!(await consumeYjsRateLimit("upd", opts.docId, peer.userId, updMax, updWin))) {
+            peer.ws.send(buildCtrlFrame({ kind: "RATE_LIMITED", docId: opts.docId }));
+            return;
+          }
           const syncSubType = decoding.peekVarUint(dec);
           let isWriteFrame = syncSubType === syncProtocol.messageYjsUpdate;
           if (syncSubType === syncProtocol.messageYjsSyncStep2) {
@@ -662,9 +725,37 @@ export function createYjsDocsManager(deps: {
             }
 
             const currentSize = Y.encodeStateAsUpdate(room.ydoc).byteLength;
-            if (currentSize + buf.byteLength > MAX_DOC_STATE_BYTES) {
+            if (currentSize + buf.byteLength > maxDocStateBytes) {
               peer.ws.send(buildCtrlFrame({ kind: "DOC_SIZE_LIMIT_EXCEEDED", docId: opts.docId }));
               peer.ws.close(4009, "DOC_SIZE_LIMIT_EXCEEDED");
+              return;
+            }
+
+            // Chặn XSS / node-mark ngoài schema ngay cả khi client Yjs thô gửi trực tiếp không qua TipTap
+            const probeUnsafe = decoding.createDecoder(new Uint8Array(buf.subarray(dec.pos)));
+            decoding.readVarUint(probeUnsafe);
+            const updatePayload = decoding.readVarUint8Array(probeUnsafe);
+            const unsafeReason = findUnsafeYjsUpdateReason(Y.decodeUpdate, updatePayload);
+            if (unsafeReason) {
+              deps.logger.warn(
+                {
+                  event: "doc_unsafe_crdt_rejected",
+                  workspaceId: peer.workspaceId,
+                  docId: opts.docId,
+                  userId: peer.userId,
+                  reason: unsafeReason,
+                },
+                "Blocked unsafe CRDT payload from raw Yjs client",
+              );
+              peer.ws.send(
+                buildCtrlFrame({
+                  kind: "WRITE_REJECTED",
+                  code: "UNSAFE_CRDT_PAYLOAD",
+                  reason: unsafeReason,
+                  docId: opts.docId,
+                }),
+              );
+              peer.ws.close(4003, "UNSAFE_CRDT_PAYLOAD");
               return;
             }
           }
@@ -697,19 +788,79 @@ export function createYjsDocsManager(deps: {
 
         if (msgType === DOC_MSG_AWARENESS) {
           const update = decoding.readVarUint8Array(dec);
+          if (update.byteLength > maxAwarenessBytes) {
+            deps.logger.warn(
+              { docId: opts.docId, userId: peer.userId, bytes: update.byteLength },
+              "Rejected oversized Yjs awareness frame",
+            );
+            peer.ws.send(buildCtrlFrame({ kind: "AWARENESS_TOO_LARGE", docId: opts.docId }));
+            peer.ws.close(4009, "AWARENESS_TOO_LARGE");
+            return;
+          }
+          const awrMax =
+            deps.awarenessRateLimitMax ??
+            Number(process.env.YJS_AWARENESS_RATE_LIMIT_MAX ?? AWARENESS_RATE_LIMIT_MAX);
+          const awrWin =
+            deps.awarenessRateLimitWindowSec ??
+            Number(
+              process.env.YJS_AWARENESS_RATE_LIMIT_WINDOW_SEC ?? AWARENESS_RATE_LIMIT_WINDOW_SEC,
+            );
+          if (!(await consumeYjsRateLimit("awr", opts.docId, peer.userId, awrMax, awrWin))) {
+            peer.ws.send(buildCtrlFrame({ kind: "AWARENESS_RATE_LIMITED", docId: opts.docId }));
+            return;
+          }
+
+          // Ghi đè bắt buộc danh tính (userId, name) bằng phiên đã xác thực, bỏ qua tên client tự khai báo
           const aDec = decoding.createDecoder(update);
           const count = decoding.readVarUint(aDec);
+          const sanitizedEnc = encoding.createEncoder();
+          encoding.writeVarUint(sanitizedEnc, count);
           for (let i = 0; i < count; i++) {
             const clientId = decoding.readVarUint(aDec);
-            decoding.readVarUint(aDec);
-            decoding.readVarString(aDec);
+            const clock = decoding.readVarUint(aDec);
+            const stateStr = decoding.readVarString(aDec);
             peer.awarenessClientIds.add(clientId);
+            encoding.writeVarUint(sanitizedEnc, clientId);
+            encoding.writeVarUint(sanitizedEnc, clock);
+
+            let parsedState: Record<string, unknown> | null = null;
+            try {
+              parsedState =
+                stateStr === "null" ? null : (JSON.parse(stateStr) as Record<string, unknown>);
+            } catch {
+              parsedState = {};
+            }
+
+            if (parsedState === null) {
+              encoding.writeVarString(sanitizedEnc, "null");
+            } else {
+              const clientUser =
+                parsedState.user && typeof parsedState.user === "object"
+                  ? (parsedState.user as Record<string, unknown>)
+                  : {};
+              const safeColor =
+                typeof clientUser.color === "string" && /^#[0-9a-fA-F]{6}$/.test(clientUser.color)
+                  ? clientUser.color
+                  : "#2563eb";
+              encoding.writeVarString(
+                sanitizedEnc,
+                JSON.stringify({
+                  ...parsedState,
+                  user: {
+                    userId: peer.userId,
+                    name: peer.displayName,
+                    color: safeColor,
+                  },
+                }),
+              );
+            }
           }
-          awarenessProtocol.applyAwarenessUpdate(room.awareness, update, peer);
+          const canonicalUpdate = encoding.toUint8Array(sanitizedEnc);
+          awarenessProtocol.applyAwarenessUpdate(room.awareness, canonicalUpdate, peer);
 
           const outEnc = encoding.createEncoder();
           encoding.writeVarUint(outEnc, DOC_MSG_AWARENESS);
-          encoding.writeVarUint8Array(outEnc, update);
+          encoding.writeVarUint8Array(outEnc, canonicalUpdate);
           const outFrame = encoding.toUint8Array(outEnc);
           for (const other of room.peers) {
             if (other !== peer) {
@@ -722,7 +873,7 @@ export function createYjsDocsManager(deps: {
               JSON.stringify({
                 originGw: gwId,
                 kind: "awareness",
-                payloadBase64: Buffer.from(update).toString("base64"),
+                payloadBase64: Buffer.from(canonicalUpdate).toString("base64"),
               }),
             )
             .catch(() => undefined);

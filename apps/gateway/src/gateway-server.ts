@@ -18,6 +18,7 @@ import {
   type WorkspaceRole,
 } from "@nexushub/shared";
 import type { Logger, ServiceMetrics } from "@nexushub/observability";
+import { runSingleFlight } from "./single-flight.js";
 import { createYjsDocsManager } from "./yjs-docs.js";
 
 export interface WsTicketPayload {
@@ -95,7 +96,12 @@ export function createGatewayServer(deps: {
   presenceTtlSeconds?: number;
   yjsDebounceMs?: number;
   yjsMaxFrameBytes?: number;
+  yjsMaxDocStateBytes?: number;
+  yjsMaxRoomsPerGateway?: number;
+  yjsRoomIdleTtlMs?: number;
   yjsRateLimitMax?: number;
+  yjsMaxAwarenessBytes?: number;
+  yjsAwarenessRateLimitMax?: number;
 }) {
   const secretKey = resolveJwtSecret();
   const graceSeconds = deps.expiryGraceSeconds ?? 60;
@@ -128,7 +134,12 @@ export function createGatewayServer(deps: {
     maxBufferedBytes,
     maxPendingFrames,
     maxFrameBytes: deps.yjsMaxFrameBytes,
+    maxDocStateBytes: deps.yjsMaxDocStateBytes,
+    maxRooms: deps.yjsMaxRoomsPerGateway,
+    idleEvictTtlMs: deps.yjsRoomIdleTtlMs,
     rateLimitMax: deps.yjsRateLimitMax,
+    maxAwarenessBytes: deps.yjsMaxAwarenessBytes,
+    awarenessRateLimitMax: deps.yjsAwarenessRateLimitMax,
   });
   const allowedOrigins =
     deps.allowedOrigins ??
@@ -359,14 +370,7 @@ export function createGatewayServer(deps: {
     const minMissing = Math.min(...missingFromLocal);
     const maxMissing = Math.max(...missingFromLocal);
     const flightKey = `${wsId}:${channelId}:${minMissing}:${maxMissing}`;
-    const existingFlight = hydrateInFlight.get(flightKey);
-    if (existingFlight) {
-      const shared = await existingFlight;
-      for (const [k, v] of shared.entries()) resolved.set(k, v);
-      return resolved;
-    }
-
-    const flightPromise = (async () => {
+    const resMap = await runSingleFlight(hydrateInFlight, flightKey, async () => {
       const fetched = new Map<number, ChatMessageItem>();
       const keys = missingFromLocal.map((s) => cacheKeyFor(wsId, channelId, s));
       const redisVals = await deps.redis.mget(...keys).catch(() => keys.map(() => null));
@@ -454,16 +458,10 @@ export function createGatewayServer(deps: {
         }
       }
       return fetched;
-    })();
+    });
 
-    hydrateInFlight.set(flightKey, flightPromise);
-    try {
-      const resMap = await flightPromise;
-      for (const [k, v] of resMap.entries()) resolved.set(k, v);
-      return resolved;
-    } finally {
-      hydrateInFlight.delete(flightKey);
-    }
+    for (const [k, v] of resMap.entries()) resolved.set(k, v);
+    return resolved;
   }
 
   async function flushHydrateQueue(wsId: string, channelId: string): Promise<void> {

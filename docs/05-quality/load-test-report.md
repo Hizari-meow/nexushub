@@ -88,12 +88,33 @@ Cấu hình chi tiết chuẩn triển khai được ghi tại [deployment-guide
 | **50.000** | `533.502 B` | Quá ngưỡng `> 5` phút *(nghẽn $O(K^2)$)* | `386,25 ms` `[374,30..408,49]` | `556,13 ms` | **`47,68 ms`** `[43,97..53,02]` | **8,1×** *(so với chia lô)* |
 
 > [!NOTE]
-> Phát hiện hiệu năng thật khi chạy mốc `10.000`–`50.000`: gọi `Y.mergeUpdates(parts)` phẳng trên hàng vạn `Uint8Array` nhỏ trong `yjs@13.6.24` có chi phí $O(K^2)$. Bổ sung `mergeUpdatesInChunks(..., 250)` ([doc-sanitize.ts](../../packages/shared/src/doc-sanitize.ts)) dùng chung cho cả API read lẫn Worker compaction đã giảm độ trễ ở `10.000` từ `2,36 s` xuống `99 ms` và giúp đọc/nén `50.000` updates hoàn tất dưới `0,56 s`, còn đọc sau compaction ổn định ở **`47,68 ms`**.
+> - **Phát hiện hiệu năng thật khi chạy mốc `10.000`–`50.000` TRƯỚC khi nén:** gọi `Y.mergeUpdates(parts)` phẳng trên hàng vạn `Uint8Array` nhỏ trong `yjs@13.6.24` có chi phí $O(K^2)$ (`2.365,45 ms` tại `10.000`, vượt ngưỡng `> 5 phút` tại `50.000`). Bổ sung `mergeUpdatesInChunks(..., 250)` ([doc-sanitize.ts](../../packages/shared/src/doc-sanitize.ts)) dùng chung cho cả API read lẫn Worker compaction đã giảm thời gian đọc TRƯỚC khi nén tại `10.000` xuống `99,18 ms` và tại `50.000` xuống `386,25 ms`; sau khi Worker compaction gộp vào `doc_snapshots`, thời gian mở giảm ổn định xuống `12,69 / 24,52 / 47,68 ms`.
+> - **Điều kiện kích hoạt & Giám sát tụt hậu (Lag):** Worker quét mỗi `30 s` và nén mọi tài liệu chạm ngưỡng **`>= 20` updates HOẶC `>= 256 KiB`** (`list_compaction_candidate_docs_v2`). Khi ghi dồn dập làm backlog vượt ngưỡng (`>= 1.000` updates/tài liệu, `>= 4 MiB`, hoặc tuổi update chưa nén `>= 300 s`), `inspectDocCompactionLag` ghi log mức `warn` và cập nhật các Prometheus metrics `nexushub_doc_compaction_pending_updates`, `nexushub_doc_compaction_max_doc_updates`, `nexushub_doc_compaction_oldest_age_seconds`, `nexushub_doc_compaction_lag_warnings_total` trên endpoint `/metrics` của Worker.
 
-### 6.2. Độ trễ Đồng bộ, Bộ nhớ Phòng & Thông lượng Ghi DB
+### 6.2. Độ trễ Đồng bộ, Bộ nhớ Phòng & Thông lượng Ghi DB *(Tách Bạch Ý nghĩa Đo)*
 
-| Chỉ số Đo | Điều kiện Đo | Kết quả Đo Thực tế (`Median [Range]`) | Giới hạn & Ghi chú |
-|---|---|---|---|
-| **Sync latency 2 client (C2S + Gateway + S2C)** | `3` vòng × `100` update nối tiếp qua `1` Gateway (`yjsRateLimitMax = 10.000` để đo thuần tầng sync) | `p50 = 0,80 ms` `[0,76..0,92]`, `p95 = 1,39 ms` `[1,37..1,78]`, `p99 = 1,85 ms` `[1,77..2,07]` | Đo loopback trên 1 máy, không có WAN jitter và bỏ qua giới hạn rate limit thao tác người thật. |
-| **Bộ nhớ Gateway mỗi phòng mở (`RAM/room`)** | Mở đồng thời `50` phòng `Y.Doc` rỗng/nhỏ trên 1 Gateway | `heapDelta = 48,75 MiB` (**`998,44 KiB` heap/phòng**), `rssDelta = 0,77 MiB` | Không ngoại suy tuyến tính cho hàng nghìn phòng có kích thước `Y.Doc` 1–5 MiB. |
-| **Thông lượng ghi lô PostgreSQL (`POST /internal/.../yjs-updates`)** | `3` vòng × `200` HTTP batch calls với `app_rls_user` + `FORCE RLS` | **`1.283,1` batches/s** (`[1.181, 1.478, 1.283,1]`) | Mỗi batch chứa tối đa vài trăm ms gõ gom lại (1–50 updates/batch). |
+> [!IMPORTANT]
+> **Nguyên tắc đọc số liệu GĐ4a (không đánh đồng micro-benchmark loopback với độ trễ mạng thật):**
+> - Số **`p50 = 0,80 ms / p95 = 1,39 ms`** chỉ đo tầng relay Yjs nhị phân giữa **2 Node client trên cùng máy qua `127.0.0.1` loopback**, không đi qua DNS, TLS, WAN/Internet RTT, không chạy TipTap/ProseMirror DOM hay IndexedDB trình duyệt, và nâng `yjsRateLimitMax = 10.000`. Số này **chỉ phản ánh chi phí xử lý nội-Gateway trên RAM** và **tuyệt đối không dùng làm cam kết độ trễ thực tế tới người dùng cuối**.
+> - Độ trễ **mạng thật đa vùng (WAN/Browser E2E multi-host)**: **CHƯA ĐO** cục bộ (cần cộng thêm WAN RTT 2 chiều + chi phí TipTap DOM render trên trình duyệt thật).
+
+| Phân loại Đo | Chỉ số Đo | Điều kiện Đo | Kết quả Đo Thực tế (`Median [Range]`) | Ý nghĩa & Giới hạn |
+|---|---|---|---|---|
+| **Loopback Micro-benchmark (`127.0.0.1`, Node raw client)** | **Sync relay 2 client trong RAM Gateway** | `3` vòng × `100` update nối tiếp qua `1` Gateway loopback (`yjsRateLimitMax = 10.000`, không DOM, không WAN) | `p50 = 0,80 ms` `[0,76..0,92]`, `p95 = 1,39 ms` `[1,37..1,78]`, `p99 = 1,85 ms` `[1,77..2,07]` | Chỉ đo overhead xử lý frame Yjs trong Node Gateway; **không** đại diện độ trễ mạng thật. |
+| **Nội tiến trình (`Y.Doc` / Gateway V8 Heap)** | **Bộ nhớ Gateway mỗi phòng mở (`RAM/room`)** | Mở đồng thời `50` phòng `Y.Doc` rỗng/nhỏ trên 1 Gateway | `heapDelta = 48,75 MiB` (**`998,44 KiB` heap/phòng**), `rssDelta = 0,77 MiB` | **Ước tính RAM cho `N` phòng mở:** `N × (~1 MiB + trung bình Y.Doc/room)`. Với ngưỡng trần `MAX_DOC_ROOMS_PER_GATEWAY = 1.000` phòng nhỏ: ~`0,95 GiB` V8 heap (hoặc tối đa ~`5–6 GiB` nếu cả 1.000 phòng đều chạm trần `5 MiB` `YJS_MAX_DOC_BYTES`). Thực tế `YJS_ROOM_IDLE_TTL_MS = 300.000 ms` (`5 phút`) tự flush & thu hồi phòng vắng người. |
+| **Qua Gateway + HTTP Nội bộ + PostgreSQL thật** | **Thông lượng ghi lô DB (`POST /internal/.../yjs-updates`)** | `3` vòng × `200` HTTP batch calls với `app_rls_user` + `FORCE RLS` | **`1.283,1` batches/s** (`[1.181, 1.478, 1.283,1]`) | Đo xuyên HTTP/API/PostgreSQL thật (mỗi batch gom vài trăm ms gõ: `1–50` updates/batch). |
+| **Mạng thật / Multi-host Browser Sync** | **Độ trễ đồng bộ end-to-end qua Internet/WAN** | Trình duyệt TipTap + TLS + Redis đa node | **CHƯA CHẠY** | Độ trễ thực tế sẽ bằng chi phí Gateway (`~0,8–1,8 ms`) + WAN RTT C2S/S2C + TipTap DOM paint. |
+
+---
+
+## 7. Kết quả Đo Hiệu năng GĐ4b Wiki (`1k / 10k` Cây Trang, Backlinks ACL & Stale Worker)
+
+**Kịch bản đo:** [scripts/run-benchmark-gd4b.ts](../../scripts/run-benchmark-gd4b.ts) — chạy trên **Intel Core i9-9880H (16 logical CPUs), 16 GiB RAM, macOS Darwin 24.6.0, Node `v24.16.0`**, PostgreSQL `16` (`app_rls_user` + `FORCE RLS` & `worker_system_user`) + Redis `7` Docker, lặp **`5` vòng** cho tree/backlinks và **`3` vòng** cho Worker stale scan.
+
+| Tác vụ Đo | Quy mô Dữ liệu | Trước Tối ưu Join (`Nested Loop RLS`) | **Sau Tối ưu Batch (`Median [Range]`)** | Mức cải thiện / Ghi chú |
+|---|---|---|---|---|
+| **Tải cây Wiki phân cấp (`getSpaceTree`)** | **`1.000` trang** (3 tầng) | `93,06 ms` `[81,98..108,78]` | **`47,47 ms`** `[36,80..57,09]` | **2,0×** nhanh hơn |
+| **Tải cây Wiki phân cấp (`getSpaceTree`)** | **`10.000` trang** (3 tầng) | **`7.208,68 ms`** `[7.087,06..7.228,42]` *(bão hoà RLS join 5 bảng)* | **`161,93 ms`** `[156,70..179,19]` | **44,5× nhanh hơn** sau khi tách truy vấn `doc_acls`/`guest_resource_grants`/`users` theo lô và short-circuit `ensureSpaceVisibleTx`. |
+| **Truy vấn Backlinks (`OWNER`)** | `1.000` inbound links (`500` Public + `500` Restricted) | — | **`50,75 ms`** `[49,47..72,46]` | Trả đủ `1.000` link hợp lệ theo quyền Owner. |
+| **Truy vấn Backlinks (`GUEST` bị lọc)** | `1.000` inbound links (`500` Public + `500` Restricted) | — | **`53,16 ms`** `[49,54..54,87]` | Trả `visibleCount = 0`, `0` rò rỉ title/count trang mật. |
+| **Worker Stale Scan (`markStaleWikiPages`)** | **`10.000` trang** (`5.000` quá hạn `verify_due_at <= now`) | — | **`85,30 ms`** `[67,42..97,50]` | Chạy dưới `worker_system_user` quyền tối thiểu theo cột + partial index `idx_wiki_pages_stale_scan`. |

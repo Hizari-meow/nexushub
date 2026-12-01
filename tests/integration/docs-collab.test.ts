@@ -4,6 +4,7 @@ import { Redis } from "ioredis";
 import { Pool } from "pg";
 import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
+import * as awarenessProtocol from "y-protocols/awareness";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -18,7 +19,11 @@ import {
 } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics } from "@nexushub/observability";
 import { MAX_YJS_FRAME_BYTES, type DocRole } from "@nexushub/shared";
-import { compactDocumentUpdates } from "@nexushub/worker";
+import {
+  compactAllPendingDocs,
+  compactDocumentUpdates,
+  inspectDocCompactionLag,
+} from "@nexushub/worker";
 import {
   startPostgresTestEnv,
   startRedisTestContainer,
@@ -79,6 +84,7 @@ interface CtrlEvent {
 
 interface YjsTestPeer {
   ydoc: Y.Doc;
+  awareness: awarenessProtocol.Awareness;
   ws: WsClient | null;
   role: DocRole;
   ctrlEvents: CtrlEvent[];
@@ -106,6 +112,7 @@ async function createYjsTestPeer(opts: {
   autoConnect?: boolean;
 }): Promise<YjsTestPeer> {
   const ydoc = new Y.Doc();
+  const awareness = new awarenessProtocol.Awareness(ydoc);
   let ws: WsClient | null = null;
   let role: DocRole = "VIEWER";
   let editableLocal = true;
@@ -191,6 +198,9 @@ async function createYjsTestPeer(opts: {
         }
 
         if (msgType === DOC_MSG_AWARENESS) {
+          const update = decoding.readVarUint8Array(dec);
+          awarenessProtocol.applyAwarenessUpdate(awareness, update, "remote");
+          notify();
           return;
         }
 
@@ -258,6 +268,7 @@ async function createYjsTestPeer(opts: {
 
   const peer: YjsTestPeer = {
     ydoc,
+    awareness,
     get ws() {
       return ws;
     },
@@ -1025,5 +1036,402 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
     await waitForCondition(async () => (await getDocTextFromDb(docId)) === finalText, 8000);
     await compactDocumentUpdates(pgEnv.workerPool, wsId, docId);
     expect(await getDocTextFromDb(docId)).toBe(finalText);
+  });
+
+  it("blocks raw Yjs CRDT clients from injecting javascript:/data: links, on* attrs, or out-of-schema XML nodes", async () => {
+    const docId = await createDoc("GD4a XSS Raw CRDT Defense");
+    const observer = await createYjsTestPeer({
+      apiBaseUrl,
+      gwUrl: gw1Url,
+      allowedOrigin,
+      docId,
+      jwt: ownerJwt,
+    });
+    observer.insertText(0, "Safe Baseline");
+    await observer.waitForAck();
+
+    const makeMaliciousUpdate = (build: (yd: Y.Doc) => void): Uint8Array => {
+      const xd = new Y.Doc();
+      build(xd);
+      return Y.encodeStateAsUpdate(xd);
+    };
+
+    const payloads: Array<{ name: string; update: Uint8Array }> = [
+      {
+        name: "javascript link mark",
+        update: makeMaliciousUpdate((xd) => {
+          const t = getOrCreateParagraphText(xd);
+          t.insert(0, "Click", { link: { href: "javascript:alert(1)" } });
+        }),
+      },
+      {
+        name: "data URI link mark",
+        update: makeMaliciousUpdate((xd) => {
+          const t = getOrCreateParagraphText(xd);
+          t.insert(0, "DataLink", { link: { href: "data:text/html,<script>alert(1)</script>" } });
+        }),
+      },
+      {
+        name: "out-of-schema script node + onerror attr",
+        update: makeMaliciousUpdate((xd) => {
+          const frag = xd.getXmlFragment("default");
+          const el = new Y.XmlElement("script");
+          el.setAttribute("onerror", "alert(1)");
+          frag.insert(0, [el]);
+        }),
+      },
+      {
+        name: "disallowed onclick format mark",
+        update: makeMaliciousUpdate((xd) => {
+          const t = getOrCreateParagraphText(xd);
+          t.insert(0, "ClickAttr", { onclick: "alert(1)" });
+        }),
+      },
+    ];
+
+    for (const pCase of payloads) {
+      const rogue = await createYjsTestPeer({
+        apiBaseUrl,
+        gwUrl: gw2Url,
+        allowedOrigin,
+        docId,
+        jwt: ownerJwt,
+      });
+      const enc = encoding.createEncoder();
+      encoding.writeVarUint(enc, DOC_MSG_SYNC);
+      syncProtocol.writeUpdate(enc, pCase.update);
+      rogue.ws!.send(encoding.toUint8Array(enc));
+
+      const rej = await rogue.waitForCtrl((c) => c.kind === "WRITE_REJECTED");
+      expect(rej.code, `Expected rejection for ${pCase.name}`).toBe("UNSAFE_CRDT_PAYLOAD");
+      const closed = await rogue.waitForClose();
+      expect(closed.code).toBe(4003);
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+    expect(readDocText(observer.ydoc)).toBe("Safe Baseline");
+    await observer.disconnect();
+    expect(await getDocTextFromDb(docId)).toBe("Safe Baseline");
+  });
+
+  it("overrides Awareness identity from authenticated session and enforces awareness frame size and rate limits", async () => {
+    const docId = await createDoc("GD4a Awareness Hardening");
+    const spoofer = await registerAndJoin("bob-awr@acme.local", "Real Bob Name");
+
+    const ownerPeer = await createYjsTestPeer({
+      apiBaseUrl,
+      gwUrl: gw2Url,
+      allowedOrigin,
+      docId,
+      jwt: ownerJwt,
+    });
+    const spooferPeer = await createYjsTestPeer({
+      apiBaseUrl,
+      gwUrl: gw1Url,
+      allowedOrigin,
+      docId,
+      jwt: spoofer.jwt,
+    });
+
+    // Client gửi frame Awareness giả mạo userId & displayName của sếp ("CEO Spoofed")
+    const fakeEnc = encoding.createEncoder();
+    encoding.writeVarUint(fakeEnc, 1);
+    encoding.writeVarUint(fakeEnc, spooferPeer.ydoc.clientID);
+    encoding.writeVarUint(fakeEnc, 1);
+    encoding.writeVarString(
+      fakeEnc,
+      JSON.stringify({
+        user: {
+          userId: "00000000-0000-0000-0000-000000000001",
+          name: "CEO Spoofed",
+          color: "#123456",
+        },
+        cursor: { anchor: 0, head: 0 },
+      }),
+    );
+    const frameEnc = encoding.createEncoder();
+    encoding.writeVarUint(frameEnc, DOC_MSG_AWARENESS);
+    encoding.writeVarUint8Array(frameEnc, encoding.toUint8Array(fakeEnc));
+    spooferPeer.ws!.send(encoding.toUint8Array(frameEnc));
+
+    await waitForCondition(() => {
+      const states = Array.from(ownerPeer.awareness.getStates().values()) as Array<{
+        user?: { userId?: string; name?: string; color?: string };
+      }>;
+      return states.some((s) => s.user?.userId === spoofer.userId);
+    }, 5000);
+
+    const receivedStates = Array.from(ownerPeer.awareness.getStates().values()) as Array<{
+      user?: { userId?: string; name?: string; color?: string };
+    }>;
+    const spooferEntry = receivedStates.find((s) => s.user?.userId === spoofer.userId);
+    expect(spooferEntry?.user?.name).toBe("Real Bob Name");
+    expect(spooferEntry?.user?.color).toBe("#123456");
+    expect(receivedStates.some((s) => s.user?.name === "CEO Spoofed")).toBe(false);
+
+    // Spam awareness vượt ngưỡng mặc định 30 frames / 5s -> nhận AWARENESS_RATE_LIMITED
+    for (let i = 0; i < 35; i++) {
+      const burstAwr = encoding.createEncoder();
+      encoding.writeVarUint(burstAwr, 1);
+      encoding.writeVarUint(burstAwr, spooferPeer.ydoc.clientID);
+      encoding.writeVarUint(burstAwr, 10 + i);
+      encoding.writeVarString(burstAwr, JSON.stringify({ user: { name: "Spam" } }));
+      const msgEnc = encoding.createEncoder();
+      encoding.writeVarUint(msgEnc, DOC_MSG_AWARENESS);
+      encoding.writeVarUint8Array(msgEnc, encoding.toUint8Array(burstAwr));
+      spooferPeer.ws!.send(encoding.toUint8Array(msgEnc));
+    }
+    const awrRateLimited = await spooferPeer.waitForCtrl(
+      (c) => c.kind === "AWARENESS_RATE_LIMITED",
+    );
+    expect(awrRateLimited.kind).toBe("AWARENESS_RATE_LIMITED");
+
+    // Awareness frame > 4 KiB bị từ chối và đóng kết nối 4009 AWARENESS_TOO_LARGE
+    const bigAwrEnc = encoding.createEncoder();
+    encoding.writeVarUint(bigAwrEnc, 1);
+    encoding.writeVarUint(bigAwrEnc, spooferPeer.ydoc.clientID);
+    encoding.writeVarUint(bigAwrEnc, 999);
+    encoding.writeVarString(bigAwrEnc, JSON.stringify({ pad: "x".repeat(5000) }));
+    const bigMsg = encoding.createEncoder();
+    encoding.writeVarUint(bigMsg, DOC_MSG_AWARENESS);
+    encoding.writeVarUint8Array(bigMsg, encoding.toUint8Array(bigAwrEnc));
+    spooferPeer.ws!.send(encoding.toUint8Array(bigMsg));
+
+    const awrTooLarge = await spooferPeer.waitForCtrl((c) => c.kind === "AWARENESS_TOO_LARGE");
+    expect(awrTooLarge.kind).toBe("AWARENESS_TOO_LARGE");
+    expect((await spooferPeer.waitForClose()).code).toBe(4009);
+
+    await ownerPeer.disconnect();
+  });
+
+  it("enforces max doc size limit, per-user update rate limit, and max open rooms per gateway", async () => {
+    const [d1, d2, d3] = await Promise.all([
+      createDoc("Limit Doc 1"),
+      createDoc("Limit Doc 2"),
+      createDoc("Limit Doc 3"),
+    ]);
+
+    const limRedis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const limRedisSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const limGw = createGatewayServer({
+      gwId: "gw-limits-test",
+      redis: limRedis,
+      redisSub: limRedisSub,
+      metrics: createServiceMetrics("test-gd4a-lim"),
+      logger: createLogger("test-gd4a-lim"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+      yjsDebounceMs: 120,
+      yjsMaxFrameBytes: 4096,
+      yjsMaxDocStateBytes: 512,
+      yjsRateLimitMax: 5,
+      yjsMaxRoomsPerGateway: 2,
+    });
+    await new Promise<void>((r) => limGw.server.listen(0, "127.0.0.1", r));
+    const limGwUrl = `ws://127.0.0.1:${(limGw.server.address() as AddressInfo).port}`;
+
+    try {
+      // 1. Max rooms per gateway = 2: Doc 1 & Doc 2 thành công; Doc 3 bị từ chối 4013 ROOM_LIMIT_EXCEEDED
+      const peer1 = await createYjsTestPeer({
+        apiBaseUrl,
+        gwUrl: limGwUrl,
+        allowedOrigin,
+        docId: d1,
+        jwt: ownerJwt,
+      });
+      const peer2 = await createYjsTestPeer({
+        apiBaseUrl,
+        gwUrl: limGwUrl,
+        allowedOrigin,
+        docId: d2,
+        jwt: ownerJwt,
+      });
+
+      const tk3Res = await fetch(`${apiBaseUrl}/api/v1/ws-ticket`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      });
+      const { ticket: tk3 } = (await tk3Res.json()) as { ticket: string };
+      const room3Rejected = await new Promise<{ kind?: string; closeCode: number }>((resolve) => {
+        const ws3 = new WsClient(`${limGwUrl}/ws/docs/${d3}?ticket=${encodeURIComponent(tk3)}`, {
+          headers: { Origin: allowedOrigin },
+        });
+        let kind: string | undefined;
+        ws3.on("message", (raw) => {
+          const dec = decoding.createDecoder(new Uint8Array(Buffer.from(raw as Buffer)));
+          if (decoding.readVarUint(dec) === DOC_MSG_CTRL) {
+            kind = (JSON.parse(decoding.readVarString(dec)) as { kind?: string }).kind;
+          }
+        });
+        ws3.on("close", (code) => resolve({ kind, closeCode: code }));
+      });
+      expect(room3Rejected).toEqual({ kind: "ROOM_LIMIT_EXCEEDED", closeCode: 4013 });
+
+      // 2. Per-user update rate limit = 5/5s trên d1 -> update thứ 6+ bị từ chối RATE_LIMITED
+      for (let i = 0; i < 8; i++) {
+        peer1.insertText(0, `R${i}`);
+      }
+      const rateCtrl = await peer1.waitForCtrl((c) => c.kind === "RATE_LIMITED");
+      expect(rateCtrl.kind).toBe("RATE_LIMITED");
+
+      // 3. Max doc size = 512 bytes trên d2 -> vượt bị từ chối DOC_SIZE_LIMIT_EXCEEDED và đóng 4009
+      peer2.insertText(0, "X".repeat(600));
+      const sizeCtrl = await peer2.waitForCtrl((c) => c.kind === "DOC_SIZE_LIMIT_EXCEEDED");
+      expect(sizeCtrl.kind).toBe("DOC_SIZE_LIMIT_EXCEEDED");
+      expect((await peer2.waitForClose()).code).toBe(4009);
+
+      await peer1.disconnect();
+    } finally {
+      await limGw.close();
+      await Promise.allSettled([limRedis.quit(), limRedisSub.quit()]);
+    }
+  });
+
+  it("evicts idle doc room after TTL while flushing pending updates first with 0 update loss", async () => {
+    const docId = await createDoc("Idle Eviction Flush Doc");
+    const evRedis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const evRedisSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const evGw = createGatewayServer({
+      gwId: "gw-evict-test",
+      redis: evRedis,
+      redisSub: evRedisSub,
+      metrics: createServiceMetrics("test-gd4a-evict"),
+      logger: createLogger("test-gd4a-evict"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+      yjsDebounceMs: 10_000, // Rất dài để chắc chắn flush là do idle eviction TTL chủ động kích hoạt
+      yjsRoomIdleTtlMs: 200,
+    });
+    await new Promise<void>((r) => evGw.server.listen(0, "127.0.0.1", r));
+    const evGwUrl = `ws://127.0.0.1:${(evGw.server.address() as AddressInfo).port}`;
+
+    try {
+      const peer = await createYjsTestPeer({
+        apiBaseUrl,
+        gwUrl: evGwUrl,
+        allowedOrigin,
+        docId,
+        jwt: ownerJwt,
+      });
+      peer.insertText(0, "MustFlushBeforeEvict");
+      await peer.waitForAck();
+      await peer.disconnect();
+
+      await waitForCondition(() => evGw.getDocRoomStats(wsId, docId) === null, 5000);
+      expect(evGw.getSubscribedDocTopics()).not.toContain(`ws:${wsId}:doc:${docId}`);
+      expect(await getDocTextFromDb(docId)).toBe("MustFlushBeforeEvict");
+    } finally {
+      await evGw.close();
+      await Promise.allSettled([evRedis.quit(), evRedisSub.quit()]);
+    }
+  });
+
+  it("Step 0.5: compaction triggers on byte threshold (< minUpdates) and emits lag alert + Prometheus metric after burst", async () => {
+    const docId = await createDoc("Compaction Trigger & Lag Alert Doc");
+    const docOwnerRes = await pgEnv.ownerPool.query<{ owner_id: string }>(
+      `SELECT owner_id FROM documents WHERE id = $1`,
+      [docId],
+    );
+    const creatorId = docOwnerRes.rows[0]!.owner_id;
+
+    // 1) Ngưỡng kích thước (< 20 updates): chèn 2 updates lớn (~12 KiB) và ép minUpdates=20, minBytes=8192
+    const bigDoc = new Y.Doc();
+    bigDoc.getXmlFragment("default").insert(0, [new Y.XmlElement("paragraph")]);
+    const bigParagraph = bigDoc.getXmlFragment("default").get(0) as Y.XmlElement;
+    bigParagraph.insert(0, [new Y.XmlText("A".repeat(6000))]);
+    const u1 = Y.encodeStateAsUpdate(bigDoc);
+
+    const bigDoc2 = new Y.Doc();
+    Y.applyUpdate(bigDoc2, u1);
+    (bigDoc2.getXmlFragment("default").get(0) as Y.XmlElement).insert(0, [
+      new Y.XmlText("B".repeat(6000)),
+    ]);
+    const u2 = Y.encodeStateAsUpdate(bigDoc2, Y.encodeStateVector(bigDoc));
+
+    const client1 = await pgEnv.ownerPool.connect();
+    try {
+      await client1.query("BEGIN");
+      await client1.query(`SELECT set_config('app.workspace_id', $1, true)`, [wsId]);
+      await client1.query(
+        `INSERT INTO doc_yjs_updates (workspace_id, document_id, update_blob, created_by)
+         VALUES ($1, $2, $3, $4), ($1, $2, $5, $4)`,
+        [wsId, docId, Buffer.from(u1), creatorId, Buffer.from(u2)],
+      );
+      await client1.query("COMMIT");
+    } finally {
+      client1.release();
+    }
+
+    const sizeTriggered = await compactAllPendingDocs(pgEnv.workerPool, 20, 8_192);
+    expect(sizeTriggered.docsCompacted).toBeGreaterThanOrEqual(1);
+    expect(sizeTriggered.totalUpdatesMerged).toBeGreaterThanOrEqual(2);
+    const snapCheck = await pgEnv.ownerPool.query<{ snapshot_version: number; pending: string }>(
+      `SELECT d.snapshot_version,
+              (SELECT count(*) FROM doc_yjs_updates u WHERE u.document_id = d.id) AS pending
+       FROM documents d WHERE d.id = $1`,
+      [docId],
+    );
+    expect(snapCheck.rows[0]?.snapshot_version).toBeGreaterThanOrEqual(1);
+    expect(Number(snapCheck.rows[0]?.pending ?? -1)).toBe(0);
+
+    // 2) Ghi dồn dập làm tụt hậu compaction -> phát hiện lag + cảnh báo + metric Prometheus
+    const burstDoc = new Y.Doc();
+    burstDoc.getXmlFragment("default").insert(0, [new Y.XmlElement("paragraph")]);
+    const burstText = new Y.XmlText();
+    (burstDoc.getXmlFragment("default").get(0) as Y.XmlElement).insert(0, [burstText]);
+    let runningSv = Y.encodeStateVector(burstDoc);
+    const initDelta = Y.encodeStateAsUpdate(burstDoc);
+    const client2 = await pgEnv.ownerPool.connect();
+    try {
+      await client2.query("BEGIN");
+      await client2.query(`SELECT set_config('app.workspace_id', $1, true)`, [wsId]);
+      await client2.query(
+        `INSERT INTO doc_yjs_updates (workspace_id, document_id, update_blob, created_by)
+         VALUES ($1, $2, $3, $4)`,
+        [wsId, docId, Buffer.from(initDelta), creatorId],
+      );
+      for (let i = 0; i < 24; i++) {
+        burstText.insert(burstText.length, `_${i}`);
+        const delta = Y.encodeStateAsUpdate(burstDoc, runningSv);
+        runningSv = Y.encodeStateVector(burstDoc);
+        await client2.query(
+          `INSERT INTO doc_yjs_updates (workspace_id, document_id, update_blob, created_by)
+           VALUES ($1, $2, $3, $4)`,
+          [wsId, docId, Buffer.from(delta), creatorId],
+        );
+      }
+      await client2.query("COMMIT");
+    } finally {
+      client2.release();
+    }
+
+    const workerMetrics = createServiceMetrics("test-worker-lag");
+    const lagBefore = await inspectDocCompactionLag(
+      pgEnv.workerPool,
+      { warnMaxUpdatesPerDoc: 15 },
+      workerMetrics,
+      createLogger("test-worker-lag"),
+    );
+    expect(lagBefore.lagged).toBe(true);
+    expect(lagBefore.stats.maxDocPendingUpdates).toBeGreaterThanOrEqual(25);
+    expect(lagBefore.reasons[0]).toContain("maxDocPendingUpdates");
+
+    const promBefore = await workerMetrics.registry.metrics();
+    expect(promBefore).toMatch(/nexushub_doc_compaction_lag_warnings_total\{[^}]*\}\s+1/);
+    expect(promBefore).toMatch(/nexushub_doc_compaction_pending_updates\{[^}]*\}\s+\d+/);
+
+    const compactedBurst = await compactAllPendingDocs(pgEnv.workerPool, 20, 262_144);
+    expect(compactedBurst.docsCompacted).toBeGreaterThanOrEqual(1);
+    expect(compactedBurst.totalUpdatesMerged).toBeGreaterThanOrEqual(25);
+
+    const lagAfter = await inspectDocCompactionLag(
+      pgEnv.workerPool,
+      { warnMaxUpdatesPerDoc: 15 },
+      workerMetrics,
+    );
+    expect(lagAfter.lagged).toBe(false);
+    expect(lagAfter.stats.maxDocPendingUpdates).toBeLessThan(15);
   });
 });

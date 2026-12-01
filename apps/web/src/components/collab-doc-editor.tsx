@@ -12,8 +12,28 @@ import * as syncProtocol from "y-protocols/sync";
 import * as awarenessProtocol from "y-protocols/awareness";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
-import { isAllowedDocLinkUrl, sanitizePastedDocHtml, type DocRole } from "@nexushub/shared";
+import {
+  isAllowedDocLinkUrl,
+  sanitizePastedDocHtml,
+  sanitizeRenderDocHref,
+  type DocRole,
+} from "@nexushub/shared";
 import { apiRequest, ensureAccessToken } from "../lib/api-client";
+
+const SafeLinkExtension = LinkExtension.extend({
+  renderHTML({ HTMLAttributes }) {
+    const safeHref = sanitizeRenderDocHref(HTMLAttributes.href);
+    return [
+      "a",
+      {
+        ...HTMLAttributes,
+        href: safeHref,
+        rel: "noopener noreferrer nofollow",
+      },
+      0,
+    ];
+  },
+});
 
 const DOC_MSG_SYNC = 0;
 const DOC_MSG_AWARENESS = 1;
@@ -120,7 +140,7 @@ export function CollabDocEditor({
           user: { name: displayName, color: userColor },
           render: buildCursorLabel,
         }),
-        LinkExtension.configure({
+        SafeLinkExtension.configure({
           openOnClick: false,
           autolink: true,
           linkOnPaste: true,

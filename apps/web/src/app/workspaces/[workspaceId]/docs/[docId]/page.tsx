@@ -57,6 +57,13 @@ export default function CollabDocPage() {
   const [displayName, setDisplayName] = useState("Người dùng");
   const [members, setMembers] = useState<MemberItem[]>([]);
   const [versions, setVersions] = useState<VersionItem[]>([]);
+  const [previewVersion, setPreviewVersion] = useState<{
+    id: string;
+    name: string;
+    createdByName: string;
+    createdAt: string;
+    plainText: string;
+  } | null>(null);
   const [versionName, setVersionName] = useState("");
   const [shareUserId, setShareUserId] = useState("");
   const [shareRole, setShareRole] = useState<"OWNER" | "EDITOR" | "COMMENTER" | "VIEWER" | "NONE">(
@@ -177,6 +184,22 @@ export default function CollabDocPage() {
     }
   }
 
+  async function handlePreviewVersion(versionId: string) {
+    setStatusMessage(null);
+    try {
+      const preview = await apiRequest<{
+        id: string;
+        name: string;
+        createdByName: string;
+        createdAt: string;
+        plainText: string;
+      }>(`/api/v1/workspaces/${workspaceId}/docs/${docId}/versions/${versionId}`);
+      setPreviewVersion(preview);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "Không thể xem trước phiên bản");
+    }
+  }
+
   if (error) {
     return (
       <main className="mx-auto flex min-h-screen max-w-3xl flex-col justify-center gap-4 px-6">
@@ -276,19 +299,55 @@ export default function CollabDocPage() {
                       {new Date(v.createdAt).toLocaleString("vi-VN")}
                     </p>
                   </div>
-                  {canEdit ? (
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      data-testid={`restore-version-${v.name}`}
-                      onClick={() => void handleRestoreVersion(v.id)}
+                      data-testid={`preview-version-${v.name}`}
+                      onClick={() => void handlePreviewVersion(v.id)}
                       className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100"
                     >
-                      Khôi phục
+                      Xem trước
                     </button>
-                  ) : null}
+                    {canEdit ? (
+                      <button
+                        type="button"
+                        data-testid={`restore-version-${v.name}`}
+                        onClick={() => void handleRestoreVersion(v.id)}
+                        className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100"
+                      >
+                        Khôi phục
+                      </button>
+                    ) : null}
+                  </div>
                 </li>
               ))}
             </ul>
+            {previewVersion ? (
+              <div
+                data-testid="version-preview-box"
+                className="mt-3 rounded border border-indigo-200 bg-indigo-50 p-3 text-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-indigo-900">
+                    Xem trước: {previewVersion.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewVersion(null)}
+                    className="text-[11px] text-indigo-700 hover:underline"
+                  >
+                    Đóng
+                  </button>
+                </div>
+                <p className="mt-1 text-[11px] text-indigo-700">
+                  {previewVersion.createdByName} ·{" "}
+                  {new Date(previewVersion.createdAt).toLocaleString("vi-VN")}
+                </p>
+                <p className="mt-2 whitespace-pre-wrap rounded bg-white p-2 text-slate-800">
+                  {previewVersion.plainText || "(Phiên bản trống)"}
+                </p>
+              </div>
+            ) : null}
           </section>
 
           {canManageAcl && members.length > 0 ? (

@@ -24,6 +24,8 @@ import { OutboxService, API_TRACER } from "./outbox/outbox.service.js";
 import { DocsController } from "./docs/docs.controller.js";
 import { DocsService } from "./docs/docs.service.js";
 import { InternalDocsController } from "./docs/internal-docs.controller.js";
+import { WikiController } from "./wiki/wiki.controller.js";
+import { WikiService } from "./wiki/wiki.service.js";
 import { WorkspaceController } from "./workspace/workspace.controller.js";
 import { WorkspaceService } from "./workspace/workspace.service.js";
 
@@ -42,6 +44,7 @@ export interface AppModuleOptions {
     InternalChatController,
     DocsController,
     InternalDocsController,
+    WikiController,
   ],
   providers: [
     {
@@ -80,6 +83,7 @@ export interface AppModuleOptions {
     WorkspaceService,
     ChatService,
     DocsService,
+    WikiService,
   ],
   exports: [
     DatabaseService,
@@ -88,6 +92,7 @@ export interface AppModuleOptions {
     WorkspaceService,
     ChatService,
     DocsService,
+    WikiService,
     TokenService,
     PasswordService,
   ],
@@ -104,6 +109,7 @@ export class AppModule {
         InternalChatController,
         DocsController,
         InternalDocsController,
+        WikiController,
       ],
       providers: [
         options.appPool
@@ -142,6 +148,7 @@ export class AppModule {
         WorkspaceService,
         ChatService,
         DocsService,
+        WikiService,
       ],
       exports: [
         DatabaseService,
@@ -150,6 +157,7 @@ export class AppModule {
         WorkspaceService,
         ChatService,
         DocsService,
+        WikiService,
         TokenService,
         PasswordService,
       ],

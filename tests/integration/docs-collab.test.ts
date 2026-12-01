@@ -19,7 +19,11 @@ import {
 } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics } from "@nexushub/observability";
 import { MAX_YJS_FRAME_BYTES, type DocRole } from "@nexushub/shared";
-import { compactDocumentUpdates } from "@nexushub/worker";
+import {
+  compactAllPendingDocs,
+  compactDocumentUpdates,
+  inspectDocCompactionLag,
+} from "@nexushub/worker";
 import {
   startPostgresTestEnv,
   startRedisTestContainer,
@@ -1322,5 +1326,112 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
       await evGw.close();
       await Promise.allSettled([evRedis.quit(), evRedisSub.quit()]);
     }
+  });
+
+  it("Step 0.5: compaction triggers on byte threshold (< minUpdates) and emits lag alert + Prometheus metric after burst", async () => {
+    const docId = await createDoc("Compaction Trigger & Lag Alert Doc");
+    const docOwnerRes = await pgEnv.ownerPool.query<{ owner_id: string }>(
+      `SELECT owner_id FROM documents WHERE id = $1`,
+      [docId],
+    );
+    const creatorId = docOwnerRes.rows[0]!.owner_id;
+
+    // 1) Ngưỡng kích thước (< 20 updates): chèn 2 updates lớn (~12 KiB) và ép minUpdates=20, minBytes=8192
+    const bigDoc = new Y.Doc();
+    bigDoc.getXmlFragment("default").insert(0, [new Y.XmlElement("paragraph")]);
+    const bigParagraph = bigDoc.getXmlFragment("default").get(0) as Y.XmlElement;
+    bigParagraph.insert(0, [new Y.XmlText("A".repeat(6000))]);
+    const u1 = Y.encodeStateAsUpdate(bigDoc);
+
+    const bigDoc2 = new Y.Doc();
+    Y.applyUpdate(bigDoc2, u1);
+    (bigDoc2.getXmlFragment("default").get(0) as Y.XmlElement).insert(0, [
+      new Y.XmlText("B".repeat(6000)),
+    ]);
+    const u2 = Y.encodeStateAsUpdate(bigDoc2, Y.encodeStateVector(bigDoc));
+
+    const client1 = await pgEnv.ownerPool.connect();
+    try {
+      await client1.query("BEGIN");
+      await client1.query(`SELECT set_config('app.workspace_id', $1, true)`, [wsId]);
+      await client1.query(
+        `INSERT INTO doc_yjs_updates (workspace_id, document_id, update_blob, created_by)
+         VALUES ($1, $2, $3, $4), ($1, $2, $5, $4)`,
+        [wsId, docId, Buffer.from(u1), creatorId, Buffer.from(u2)],
+      );
+      await client1.query("COMMIT");
+    } finally {
+      client1.release();
+    }
+
+    const sizeTriggered = await compactAllPendingDocs(pgEnv.workerPool, 20, 8_192);
+    expect(sizeTriggered.docsCompacted).toBeGreaterThanOrEqual(1);
+    expect(sizeTriggered.totalUpdatesMerged).toBeGreaterThanOrEqual(2);
+    const snapCheck = await pgEnv.ownerPool.query<{ snapshot_version: number; pending: string }>(
+      `SELECT d.snapshot_version,
+              (SELECT count(*) FROM doc_yjs_updates u WHERE u.document_id = d.id) AS pending
+       FROM documents d WHERE d.id = $1`,
+      [docId],
+    );
+    expect(snapCheck.rows[0]?.snapshot_version).toBeGreaterThanOrEqual(1);
+    expect(Number(snapCheck.rows[0]?.pending ?? -1)).toBe(0);
+
+    // 2) Ghi dồn dập làm tụt hậu compaction -> phát hiện lag + cảnh báo + metric Prometheus
+    const burstDoc = new Y.Doc();
+    burstDoc.getXmlFragment("default").insert(0, [new Y.XmlElement("paragraph")]);
+    const burstText = new Y.XmlText();
+    (burstDoc.getXmlFragment("default").get(0) as Y.XmlElement).insert(0, [burstText]);
+    let runningSv = Y.encodeStateVector(burstDoc);
+    const initDelta = Y.encodeStateAsUpdate(burstDoc);
+    const client2 = await pgEnv.ownerPool.connect();
+    try {
+      await client2.query("BEGIN");
+      await client2.query(`SELECT set_config('app.workspace_id', $1, true)`, [wsId]);
+      await client2.query(
+        `INSERT INTO doc_yjs_updates (workspace_id, document_id, update_blob, created_by)
+         VALUES ($1, $2, $3, $4)`,
+        [wsId, docId, Buffer.from(initDelta), creatorId],
+      );
+      for (let i = 0; i < 24; i++) {
+        burstText.insert(burstText.length, `_${i}`);
+        const delta = Y.encodeStateAsUpdate(burstDoc, runningSv);
+        runningSv = Y.encodeStateVector(burstDoc);
+        await client2.query(
+          `INSERT INTO doc_yjs_updates (workspace_id, document_id, update_blob, created_by)
+           VALUES ($1, $2, $3, $4)`,
+          [wsId, docId, Buffer.from(delta), creatorId],
+        );
+      }
+      await client2.query("COMMIT");
+    } finally {
+      client2.release();
+    }
+
+    const workerMetrics = createServiceMetrics("test-worker-lag");
+    const lagBefore = await inspectDocCompactionLag(
+      pgEnv.workerPool,
+      { warnMaxUpdatesPerDoc: 15 },
+      workerMetrics,
+      createLogger("test-worker-lag"),
+    );
+    expect(lagBefore.lagged).toBe(true);
+    expect(lagBefore.stats.maxDocPendingUpdates).toBeGreaterThanOrEqual(25);
+    expect(lagBefore.reasons[0]).toContain("maxDocPendingUpdates");
+
+    const promBefore = await workerMetrics.registry.metrics();
+    expect(promBefore).toMatch(/nexushub_doc_compaction_lag_warnings_total\{[^}]*\}\s+1/);
+    expect(promBefore).toMatch(/nexushub_doc_compaction_pending_updates\{[^}]*\}\s+\d+/);
+
+    const compactedBurst = await compactAllPendingDocs(pgEnv.workerPool, 20, 262_144);
+    expect(compactedBurst.docsCompacted).toBeGreaterThanOrEqual(1);
+    expect(compactedBurst.totalUpdatesMerged).toBeGreaterThanOrEqual(25);
+
+    const lagAfter = await inspectDocCompactionLag(
+      pgEnv.workerPool,
+      { warnMaxUpdatesPerDoc: 15 },
+      workerMetrics,
+    );
+    expect(lagAfter.lagged).toBe(false);
+    expect(lagAfter.stats.maxDocPendingUpdates).toBeLessThan(15);
   });
 });

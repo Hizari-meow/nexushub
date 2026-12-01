@@ -74,7 +74,7 @@ async function bootstrap(): Promise<void> {
     tracer: telemetry.tracer,
     logger,
   });
-  const docCompactor = startDocCompactionLoop({ workerPool, logger });
+  const docCompactor = startDocCompactionLoop({ workerPool, logger, metrics });
 
   // Bảo trì partition & dọn TTL 30 ngày idempotency keys hàng ngày
   const partTimer = setInterval(

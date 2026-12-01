@@ -158,6 +158,10 @@ export interface ServiceMetrics {
   dbTxDurationMs: Histogram<"operation">;
   outboxPendingGauge: Gauge;
   wsActiveConnections: Gauge;
+  docCompactionPendingUpdates: Gauge;
+  docCompactionMaxDocUpdates: Gauge;
+  docCompactionOldestAgeSec: Gauge;
+  docCompactionLagWarningsTotal: Counter;
 }
 
 export function createServiceMetrics(serviceName: string): ServiceMetrics {
@@ -192,11 +196,39 @@ export function createServiceMetrics(serviceName: string): ServiceMetrics {
     registers: [registry],
   });
 
+  const docCompactionPendingUpdates = new Gauge({
+    name: "nexushub_doc_compaction_pending_updates",
+    help: "Total pending doc_yjs_updates rows awaiting compaction",
+    registers: [registry],
+  });
+
+  const docCompactionMaxDocUpdates = new Gauge({
+    name: "nexushub_doc_compaction_max_doc_updates",
+    help: "Highest uncompacted update backlog on any single document",
+    registers: [registry],
+  });
+
+  const docCompactionOldestAgeSec = new Gauge({
+    name: "nexushub_doc_compaction_oldest_age_seconds",
+    help: "Age in seconds of the oldest uncompacted doc_yjs_updates row",
+    registers: [registry],
+  });
+
+  const docCompactionLagWarningsTotal = new Counter({
+    name: "nexushub_doc_compaction_lag_warnings_total",
+    help: "Total number of times doc compaction lag exceeded warning thresholds",
+    registers: [registry],
+  });
+
   return {
     registry,
     httpRequestsTotal,
     dbTxDurationMs,
     outboxPendingGauge,
     wsActiveConnections,
+    docCompactionPendingUpdates,
+    docCompactionMaxDocUpdates,
+    docCompactionOldestAgeSec,
+    docCompactionLagWarningsTotal,
   };
 }

@@ -13,6 +13,7 @@ import {
   DOC_RATE_LIMIT_WINDOW_SEC,
   findUnsafeYjsUpdateReason,
   MAX_AWARENESS_FRAME_BYTES,
+  MAX_DOC_ROOMS_PER_GATEWAY,
   MAX_DOC_STATE_BYTES,
   MAX_YJS_FRAME_BYTES,
   YJS_BATCH_DEBOUNCE_MS,
@@ -66,6 +67,8 @@ export function createYjsDocsManager(deps: {
   maxBufferedBytes: number;
   maxPendingFrames: number;
   maxFrameBytes?: number;
+  maxDocStateBytes?: number;
+  maxRooms?: number;
   maxAwarenessBytes?: number;
   rateLimitMax?: number;
   rateLimitWindowSec?: number;
@@ -75,7 +78,12 @@ export function createYjsDocsManager(deps: {
   const gwId = deps.gwId ?? `gw-${crypto.randomUUID().slice(0, 8)}`;
   const debounceMs =
     deps.debounceMs ?? Number(process.env.YJS_BATCH_DEBOUNCE_MS ?? YJS_BATCH_DEBOUNCE_MS);
-  const maxFrameBytes = deps.maxFrameBytes ?? MAX_YJS_FRAME_BYTES;
+  const maxFrameBytes =
+    deps.maxFrameBytes ?? Number(process.env.YJS_MAX_FRAME_BYTES ?? MAX_YJS_FRAME_BYTES);
+  const maxDocStateBytes =
+    deps.maxDocStateBytes ?? Number(process.env.YJS_MAX_DOC_BYTES ?? MAX_DOC_STATE_BYTES);
+  const maxRooms =
+    deps.maxRooms ?? Number(process.env.YJS_MAX_ROOMS_PER_GATEWAY ?? MAX_DOC_ROOMS_PER_GATEWAY);
   const maxAwarenessBytes =
     deps.maxAwarenessBytes ??
     Number(process.env.YJS_MAX_AWARENESS_BYTES ?? MAX_AWARENESS_FRAME_BYTES);
@@ -251,6 +259,10 @@ export function createYjsDocsManager(deps: {
 
     const inflight = loadingRooms.get(key);
     if (inflight) return inflight;
+
+    if (rooms.size + loadingRooms.size >= maxRooms) {
+      throw new Error("ROOM_LIMIT_EXCEEDED");
+    }
 
     const loadPromise = (async (): Promise<DocRoomState> => {
       const ydoc = new Y.Doc();
@@ -569,7 +581,25 @@ export function createYjsDocsManager(deps: {
       return;
     }
 
-    const room = await getOrLoadRoom(opts.workspaceId, opts.docId);
+    let room: DocRoomState;
+    try {
+      room = await getOrLoadRoom(opts.workspaceId, opts.docId);
+    } catch (err) {
+      if (err instanceof Error && err.message === "ROOM_LIMIT_EXCEEDED") {
+        deps.logger.warn(
+          { docId: opts.docId, userId: opts.userId, maxRooms },
+          "Rejected Yjs connection: Gateway active doc room limit exceeded",
+        );
+        if (opts.ws.readyState === opts.ws.OPEN) {
+          opts.ws.send(
+            buildCtrlFrame({ kind: "ROOM_LIMIT_EXCEEDED", docId: opts.docId, maxRooms }),
+          );
+          opts.ws.close(4013, "ROOM_LIMIT_EXCEEDED");
+        }
+        return;
+      }
+      throw err;
+    }
     if (opts.ws.readyState !== opts.ws.OPEN) {
       scheduleRoomEvictionIfEmpty(room);
       return;
@@ -683,7 +713,7 @@ export function createYjsDocsManager(deps: {
             }
 
             const currentSize = Y.encodeStateAsUpdate(room.ydoc).byteLength;
-            if (currentSize + buf.byteLength > MAX_DOC_STATE_BYTES) {
+            if (currentSize + buf.byteLength > maxDocStateBytes) {
               peer.ws.send(buildCtrlFrame({ kind: "DOC_SIZE_LIMIT_EXCEEDED", docId: opts.docId }));
               peer.ws.close(4009, "DOC_SIZE_LIMIT_EXCEEDED");
               return;

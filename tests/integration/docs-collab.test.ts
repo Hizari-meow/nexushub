@@ -1199,4 +1199,88 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
 
     await ownerPeer.disconnect();
   });
+
+  it("enforces max doc size limit, per-user update rate limit, and max open rooms per gateway", async () => {
+    const [d1, d2, d3] = await Promise.all([
+      createDoc("Limit Doc 1"),
+      createDoc("Limit Doc 2"),
+      createDoc("Limit Doc 3"),
+    ]);
+
+    const limRedis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const limRedisSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const limGw = createGatewayServer({
+      gwId: "gw-limits-test",
+      redis: limRedis,
+      redisSub: limRedisSub,
+      metrics: createServiceMetrics("test-gd4a-lim"),
+      logger: createLogger("test-gd4a-lim"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+      yjsDebounceMs: 120,
+      yjsMaxFrameBytes: 4096,
+      yjsMaxDocStateBytes: 512,
+      yjsRateLimitMax: 5,
+      yjsMaxRoomsPerGateway: 2,
+    });
+    await new Promise<void>((r) => limGw.server.listen(0, "127.0.0.1", r));
+    const limGwUrl = `ws://127.0.0.1:${(limGw.server.address() as AddressInfo).port}`;
+
+    try {
+      // 1. Max rooms per gateway = 2: Doc 1 & Doc 2 thành công; Doc 3 bị từ chối 4013 ROOM_LIMIT_EXCEEDED
+      const peer1 = await createYjsTestPeer({
+        apiBaseUrl,
+        gwUrl: limGwUrl,
+        allowedOrigin,
+        docId: d1,
+        jwt: ownerJwt,
+      });
+      const peer2 = await createYjsTestPeer({
+        apiBaseUrl,
+        gwUrl: limGwUrl,
+        allowedOrigin,
+        docId: d2,
+        jwt: ownerJwt,
+      });
+
+      const tk3Res = await fetch(`${apiBaseUrl}/api/v1/ws-ticket`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      });
+      const { ticket: tk3 } = (await tk3Res.json()) as { ticket: string };
+      const room3Rejected = await new Promise<{ kind?: string; closeCode: number }>((resolve) => {
+        const ws3 = new WsClient(`${limGwUrl}/ws/docs/${d3}?ticket=${encodeURIComponent(tk3)}`, {
+          headers: { Origin: allowedOrigin },
+        });
+        let kind: string | undefined;
+        ws3.on("message", (raw) => {
+          const dec = decoding.createDecoder(new Uint8Array(Buffer.from(raw as Buffer)));
+          if (decoding.readVarUint(dec) === DOC_MSG_CTRL) {
+            kind = (JSON.parse(decoding.readVarString(dec)) as { kind?: string }).kind;
+          }
+        });
+        ws3.on("close", (code) => resolve({ kind, closeCode: code }));
+      });
+      expect(room3Rejected).toEqual({ kind: "ROOM_LIMIT_EXCEEDED", closeCode: 4013 });
+
+      // 2. Per-user update rate limit = 5/5s trên d1 -> update thứ 6+ bị từ chối RATE_LIMITED
+      for (let i = 0; i < 8; i++) {
+        peer1.insertText(0, `R${i}`);
+      }
+      const rateCtrl = await peer1.waitForCtrl((c) => c.kind === "RATE_LIMITED");
+      expect(rateCtrl.kind).toBe("RATE_LIMITED");
+
+      // 3. Max doc size = 512 bytes trên d2 -> vượt bị từ chối DOC_SIZE_LIMIT_EXCEEDED và đóng 4009
+      peer2.insertText(0, "X".repeat(600));
+      const sizeCtrl = await peer2.waitForCtrl((c) => c.kind === "DOC_SIZE_LIMIT_EXCEEDED");
+      expect(sizeCtrl.kind).toBe("DOC_SIZE_LIMIT_EXCEEDED");
+      expect((await peer2.waitForClose()).code).toBe(4009);
+
+      await peer1.disconnect();
+    } finally {
+      await limGw.close();
+      await Promise.allSettled([limRedis.quit(), limRedisSub.quit()]);
+    }
+  });
 });

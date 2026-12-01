@@ -40,3 +40,12 @@ Toàn bộ các kịch bản gây lỗi đã chứng minh giá trị trong `spik
 3. **Event lệch thứ tự `Deleted` trước `Created/Updated` (`SPIKE-03` Kịch bản B):** Xác minh Indexer version check không làm hồi sinh tin đã xoá.
 4. **Phân trang vòng lặp + Cursor thứ hạng gốc sau post-check (`SPIKE-03` Kịch bản C):** Kiểm tra kịch bản ≥ 75% hit đầu bị loại vẫn trả đủ trang hợp lệ theo cursor gốc.
 5. **Guest Directory Isolation & Wiki Backlinks ACL:** Xác minh Guest không tìm thấy danh bạ thành viên và không thấy Backlink trỏ tới Restricted Space.
+
+---
+
+### 2.4 Nguyên tắc Khẳng định Xác định Trong CI vs Số đo Hiệu năng (Vá Bước 0.6)
+- **Test CI chỉ fail theo bất biến đúng đắn xác định (deterministic correctness):** Không đặt ngưỡng số đo wall-clock hoặc tỷ lệ gom lô phụ thuộc tốc độ CPU (ví dụ `rangeCalls < burstCount * 3` hay `latenciesMs < 200 ms`) làm điều kiện đỏ/xanh trên runner CI chia sẻ tài nguyên — thực tế CI #6 từng fail giả `40 < 40` khi runner nghẽn CPU khiến waiter lock Redis vượt `90 ms` và rơi về fallback an toàn.
+- **Thay thế bằng khẳng định xác định:**
+  1. Single-flight ([single-flight.test.ts](../../apps/gateway/src/single-flight.test.ts)): dùng async barrier kiểm soát đồng thời để chứng minh N yêu cầu trùng cùng key chỉ gọi nguồn **đúng 1 lần**, cùng nhận kết quả hợp lệ và giải phóng slot khi lỗi.
+  2. Delivery & `O(1)` SQL ([chat-core.test.ts](../../tests/integration/chat-core.test.ts), [chat-collab.test.ts](../../tests/integration/chat-collab.test.ts)): khẳng định `singleCalls === 0` (không N+1), giao đủ 100% dãy `seq` liên tục `[1..N]` không trùng không rớt, và đếm số SQL hằng số (`[6, 6, 6]`).
+  3. Toàn bộ số liệu `ms`, `msg/s`, `batches/s`, tỷ lệ giảm hydrate nằm riêng trong các kịch bản benchmark & [load-test-report.md](./load-test-report.md).

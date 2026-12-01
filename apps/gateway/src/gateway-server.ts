@@ -18,6 +18,7 @@ import {
   type WorkspaceRole,
 } from "@nexushub/shared";
 import type { Logger, ServiceMetrics } from "@nexushub/observability";
+import { runSingleFlight } from "./single-flight.js";
 import { createYjsDocsManager } from "./yjs-docs.js";
 
 export interface WsTicketPayload {
@@ -369,14 +370,7 @@ export function createGatewayServer(deps: {
     const minMissing = Math.min(...missingFromLocal);
     const maxMissing = Math.max(...missingFromLocal);
     const flightKey = `${wsId}:${channelId}:${minMissing}:${maxMissing}`;
-    const existingFlight = hydrateInFlight.get(flightKey);
-    if (existingFlight) {
-      const shared = await existingFlight;
-      for (const [k, v] of shared.entries()) resolved.set(k, v);
-      return resolved;
-    }
-
-    const flightPromise = (async () => {
+    const resMap = await runSingleFlight(hydrateInFlight, flightKey, async () => {
       const fetched = new Map<number, ChatMessageItem>();
       const keys = missingFromLocal.map((s) => cacheKeyFor(wsId, channelId, s));
       const redisVals = await deps.redis.mget(...keys).catch(() => keys.map(() => null));
@@ -464,16 +458,10 @@ export function createGatewayServer(deps: {
         }
       }
       return fetched;
-    })();
+    });
 
-    hydrateInFlight.set(flightKey, flightPromise);
-    try {
-      const resMap = await flightPromise;
-      for (const [k, v] of resMap.entries()) resolved.set(k, v);
-      return resolved;
-    } finally {
-      hydrateInFlight.delete(flightKey);
-    }
+    for (const [k, v] of resMap.entries()) resolved.set(k, v);
+    return resolved;
   }
 
   async function flushHydrateQueue(wsId: string, channelId: string): Promise<void> {

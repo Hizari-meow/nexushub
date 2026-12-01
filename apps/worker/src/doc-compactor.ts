@@ -184,7 +184,9 @@ export async function inspectDocCompactionLag(
     reasons.push(`maxDocPendingBytes=${stats.maxDocPendingBytes}>=${warnMaxBytes}`);
   }
   if (stats.pendingDocs > 0 && stats.oldestPendingAgeSec >= warnOldestAgeSec) {
-    reasons.push(`oldestPendingAgeSec=${stats.oldestPendingAgeSec.toFixed(1)}>=${warnOldestAgeSec}`);
+    reasons.push(
+      `oldestPendingAgeSec=${stats.oldestPendingAgeSec.toFixed(1)}>=${warnOldestAgeSec}`,
+    );
   }
 
   const lagged = reasons.length > 0;
@@ -228,7 +230,8 @@ export function startDocCompactionLoop(deps: {
   lagThresholds?: CompactionLagThresholds;
 }): { triggerNow: () => Promise<void>; stop: () => void } {
   const intervalMs =
-    deps.intervalMs ?? Number(process.env.DOC_COMPACT_INTERVAL_MS ?? DEFAULT_DOC_COMPACT_INTERVAL_MS);
+    deps.intervalMs ??
+    Number(process.env.DOC_COMPACT_INTERVAL_MS ?? DEFAULT_DOC_COMPACT_INTERVAL_MS);
   const minUpdates =
     deps.minUpdates ??
     Number(process.env.DOC_COMPACT_MIN_UPDATES ?? DEFAULT_DOC_COMPACT_MIN_UPDATES);

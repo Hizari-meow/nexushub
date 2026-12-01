@@ -14,3 +14,4 @@ overrides:
   undici: "^6.29.1"
   "@fastify/busboy": ">=3.2.6"
   "@opentelemetry/propagator-jaeger": ">=2.12.1"
+  cross-spawn: ">=7.1.0"

@@ -1283,4 +1283,44 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
       await Promise.allSettled([limRedis.quit(), limRedisSub.quit()]);
     }
   });
+
+  it("evicts idle doc room after TTL while flushing pending updates first with 0 update loss", async () => {
+    const docId = await createDoc("Idle Eviction Flush Doc");
+    const evRedis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const evRedisSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const evGw = createGatewayServer({
+      gwId: "gw-evict-test",
+      redis: evRedis,
+      redisSub: evRedisSub,
+      metrics: createServiceMetrics("test-gd4a-evict"),
+      logger: createLogger("test-gd4a-evict"),
+      allowedOrigins: [allowedOrigin],
+      internalApiUrl: apiBaseUrl,
+      heartbeatIntervalMs: 60_000,
+      yjsDebounceMs: 10_000, // Rất dài để chắc chắn flush là do idle eviction TTL chủ động kích hoạt
+      yjsRoomIdleTtlMs: 200,
+    });
+    await new Promise<void>((r) => evGw.server.listen(0, "127.0.0.1", r));
+    const evGwUrl = `ws://127.0.0.1:${(evGw.server.address() as AddressInfo).port}`;
+
+    try {
+      const peer = await createYjsTestPeer({
+        apiBaseUrl,
+        gwUrl: evGwUrl,
+        allowedOrigin,
+        docId,
+        jwt: ownerJwt,
+      });
+      peer.insertText(0, "MustFlushBeforeEvict");
+      await peer.waitForAck();
+      await peer.disconnect();
+
+      await waitForCondition(() => evGw.getDocRoomStats(wsId, docId) === null, 5000);
+      expect(evGw.getSubscribedDocTopics()).not.toContain(`ws:${wsId}:doc:${docId}`);
+      expect(await getDocTextFromDb(docId)).toBe("MustFlushBeforeEvict");
+    } finally {
+      await evGw.close();
+      await Promise.allSettled([evRedis.quit(), evRedisSub.quit()]);
+    }
+  });
 });

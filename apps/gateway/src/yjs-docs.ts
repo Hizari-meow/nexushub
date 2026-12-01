@@ -11,6 +11,7 @@ import {
   AWARENESS_RATE_LIMIT_WINDOW_SEC,
   DOC_RATE_LIMIT_MAX,
   DOC_RATE_LIMIT_WINDOW_SEC,
+  DOC_ROOM_IDLE_TTL_MS,
   findUnsafeYjsUpdateReason,
   MAX_AWARENESS_FRAME_BYTES,
   MAX_DOC_ROOMS_PER_GATEWAY,
@@ -69,6 +70,7 @@ export function createYjsDocsManager(deps: {
   maxFrameBytes?: number;
   maxDocStateBytes?: number;
   maxRooms?: number;
+  idleEvictTtlMs?: number;
   maxAwarenessBytes?: number;
   rateLimitMax?: number;
   rateLimitWindowSec?: number;
@@ -84,6 +86,8 @@ export function createYjsDocsManager(deps: {
     deps.maxDocStateBytes ?? Number(process.env.YJS_MAX_DOC_BYTES ?? MAX_DOC_STATE_BYTES);
   const maxRooms =
     deps.maxRooms ?? Number(process.env.YJS_MAX_ROOMS_PER_GATEWAY ?? MAX_DOC_ROOMS_PER_GATEWAY);
+  const idleEvictTtlMs =
+    deps.idleEvictTtlMs ?? Number(process.env.YJS_ROOM_IDLE_TTL_MS ?? DOC_ROOM_IDLE_TTL_MS);
   const maxAwarenessBytes =
     deps.maxAwarenessBytes ??
     Number(process.env.YJS_MAX_AWARENESS_BYTES ?? MAX_AWARENESS_FRAME_BYTES);
@@ -233,8 +237,16 @@ export function createYjsDocsManager(deps: {
     room.idleEvictTimer = setTimeout(() => {
       if (room.peers.size > 0) return;
       void (async () => {
-        await flushRoom(room).catch(() => undefined);
-        if (room.peers.size > 0) return;
+        try {
+          await flushRoom(room);
+        } catch (err) {
+          deps.logger.error(
+            { err, docId: room.docId },
+            "Flush failed before idle room eviction; keeping room",
+          );
+          return;
+        }
+        if (room.peers.size > 0 || room.pendingUpdates.length > 0) return;
         rooms.delete(room.key);
         if (subscribedDocTopics.delete(room.redisTopic)) {
           await deps.redisSub.unsubscribe(room.redisTopic).catch(() => undefined);
@@ -242,7 +254,7 @@ export function createYjsDocsManager(deps: {
         room.awareness.destroy();
         room.ydoc.destroy();
       })();
-    }, 5_000);
+    }, idleEvictTtlMs);
     room.idleEvictTimer.unref();
   }
 

@@ -97,6 +97,7 @@ export function createGatewayServer(deps: {
   yjsMaxFrameBytes?: number;
   yjsMaxDocStateBytes?: number;
   yjsMaxRoomsPerGateway?: number;
+  yjsRoomIdleTtlMs?: number;
   yjsRateLimitMax?: number;
   yjsMaxAwarenessBytes?: number;
   yjsAwarenessRateLimitMax?: number;
@@ -134,6 +135,7 @@ export function createGatewayServer(deps: {
     maxFrameBytes: deps.yjsMaxFrameBytes,
     maxDocStateBytes: deps.yjsMaxDocStateBytes,
     maxRooms: deps.yjsMaxRoomsPerGateway,
+    idleEvictTtlMs: deps.yjsRoomIdleTtlMs,
     rateLimitMax: deps.yjsRateLimitMax,
     maxAwarenessBytes: deps.yjsMaxAwarenessBytes,
     awarenessRateLimitMax: deps.yjsAwarenessRateLimitMax,

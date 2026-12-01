@@ -15,6 +15,13 @@ export const WS_HEARTBEAT_INTERVAL_MS = 25_000;
 export const YJS_BATCH_DEBOUNCE_MS = 400;
 export const MAX_YJS_FRAME_BYTES = 256 * 1024;
 export const MAX_DOC_STATE_BYTES = 5 * 1024 * 1024;
+export const MAX_AWARENESS_FRAME_BYTES = 4 * 1024;
+export const AWARENESS_RATE_LIMIT_MAX = 30;
+export const AWARENESS_RATE_LIMIT_WINDOW_SEC = 5;
+export const DOC_RATE_LIMIT_MAX = 240;
+export const DOC_RATE_LIMIT_WINDOW_SEC = 5;
+export const MAX_DOC_ROOMS_PER_GATEWAY = 1000;
+export const DOC_ROOM_IDLE_TTL_MS = 5 * 60 * 1000;
 
 export const DocRoleSchema = z.enum(["OWNER", "EDITOR", "COMMENTER", "VIEWER", "NONE"]);
 export type DocRole = z.infer<typeof DocRoleSchema>;

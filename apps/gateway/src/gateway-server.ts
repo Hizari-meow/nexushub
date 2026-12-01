@@ -96,6 +96,8 @@ export function createGatewayServer(deps: {
   yjsDebounceMs?: number;
   yjsMaxFrameBytes?: number;
   yjsRateLimitMax?: number;
+  yjsMaxAwarenessBytes?: number;
+  yjsAwarenessRateLimitMax?: number;
 }) {
   const secretKey = resolveJwtSecret();
   const graceSeconds = deps.expiryGraceSeconds ?? 60;
@@ -129,6 +131,8 @@ export function createGatewayServer(deps: {
     maxPendingFrames,
     maxFrameBytes: deps.yjsMaxFrameBytes,
     rateLimitMax: deps.yjsRateLimitMax,
+    maxAwarenessBytes: deps.yjsMaxAwarenessBytes,
+    awarenessRateLimitMax: deps.yjsAwarenessRateLimitMax,
   });
   const allowedOrigins =
     deps.allowedOrigins ??

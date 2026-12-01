@@ -4,6 +4,7 @@ import { Redis } from "ioredis";
 import { Pool } from "pg";
 import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
+import * as awarenessProtocol from "y-protocols/awareness";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -79,6 +80,7 @@ interface CtrlEvent {
 
 interface YjsTestPeer {
   ydoc: Y.Doc;
+  awareness: awarenessProtocol.Awareness;
   ws: WsClient | null;
   role: DocRole;
   ctrlEvents: CtrlEvent[];
@@ -106,6 +108,7 @@ async function createYjsTestPeer(opts: {
   autoConnect?: boolean;
 }): Promise<YjsTestPeer> {
   const ydoc = new Y.Doc();
+  const awareness = new awarenessProtocol.Awareness(ydoc);
   let ws: WsClient | null = null;
   let role: DocRole = "VIEWER";
   let editableLocal = true;
@@ -191,6 +194,9 @@ async function createYjsTestPeer(opts: {
         }
 
         if (msgType === DOC_MSG_AWARENESS) {
+          const update = decoding.readVarUint8Array(dec);
+          awarenessProtocol.applyAwarenessUpdate(awareness, update, "remote");
+          notify();
           return;
         }
 
@@ -258,6 +264,7 @@ async function createYjsTestPeer(opts: {
 
   const peer: YjsTestPeer = {
     ydoc,
+    awareness,
     get ws() {
       return ws;
     },
@@ -1101,5 +1108,95 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
     expect(readDocText(observer.ydoc)).toBe("Safe Baseline");
     await observer.disconnect();
     expect(await getDocTextFromDb(docId)).toBe("Safe Baseline");
+  });
+
+  it("overrides Awareness identity from authenticated session and enforces awareness frame size and rate limits", async () => {
+    const docId = await createDoc("GD4a Awareness Hardening");
+    const spoofer = await registerAndJoin("bob-awr@acme.local", "Real Bob Name");
+
+    const ownerPeer = await createYjsTestPeer({
+      apiBaseUrl,
+      gwUrl: gw2Url,
+      allowedOrigin,
+      docId,
+      jwt: ownerJwt,
+    });
+    const spooferPeer = await createYjsTestPeer({
+      apiBaseUrl,
+      gwUrl: gw1Url,
+      allowedOrigin,
+      docId,
+      jwt: spoofer.jwt,
+    });
+
+    // Client gửi frame Awareness giả mạo userId & displayName của sếp ("CEO Spoofed")
+    const fakeEnc = encoding.createEncoder();
+    encoding.writeVarUint(fakeEnc, 1);
+    encoding.writeVarUint(fakeEnc, spooferPeer.ydoc.clientID);
+    encoding.writeVarUint(fakeEnc, 1);
+    encoding.writeVarString(
+      fakeEnc,
+      JSON.stringify({
+        user: {
+          userId: "00000000-0000-0000-0000-000000000001",
+          name: "CEO Spoofed",
+          color: "#123456",
+        },
+        cursor: { anchor: 0, head: 0 },
+      }),
+    );
+    const frameEnc = encoding.createEncoder();
+    encoding.writeVarUint(frameEnc, DOC_MSG_AWARENESS);
+    encoding.writeVarUint8Array(frameEnc, encoding.toUint8Array(fakeEnc));
+    spooferPeer.ws!.send(encoding.toUint8Array(frameEnc));
+
+    await waitForCondition(() => {
+      const states = Array.from(ownerPeer.awareness.getStates().values()) as Array<{
+        user?: { userId?: string; name?: string; color?: string };
+      }>;
+      return states.some((s) => s.user?.userId === spoofer.userId);
+    }, 5000);
+
+    const receivedStates = Array.from(ownerPeer.awareness.getStates().values()) as Array<{
+      user?: { userId?: string; name?: string; color?: string };
+    }>;
+    const spooferEntry = receivedStates.find((s) => s.user?.userId === spoofer.userId);
+    expect(spooferEntry?.user?.name).toBe("Real Bob Name");
+    expect(spooferEntry?.user?.color).toBe("#123456");
+    expect(receivedStates.some((s) => s.user?.name === "CEO Spoofed")).toBe(false);
+
+    // Spam awareness vượt ngưỡng mặc định 30 frames / 5s -> nhận AWARENESS_RATE_LIMITED
+    for (let i = 0; i < 35; i++) {
+      const burstAwr = encoding.createEncoder();
+      encoding.writeVarUint(burstAwr, 1);
+      encoding.writeVarUint(burstAwr, spooferPeer.ydoc.clientID);
+      encoding.writeVarUint(burstAwr, 10 + i);
+      encoding.writeVarString(burstAwr, JSON.stringify({ user: { name: "Spam" } }));
+      const msgEnc = encoding.createEncoder();
+      encoding.writeVarUint(msgEnc, DOC_MSG_AWARENESS);
+      encoding.writeVarUint8Array(msgEnc, encoding.toUint8Array(burstAwr));
+      spooferPeer.ws!.send(encoding.toUint8Array(msgEnc));
+    }
+    const awrRateLimited = await spooferPeer.waitForCtrl(
+      (c) => c.kind === "AWARENESS_RATE_LIMITED",
+    );
+    expect(awrRateLimited.kind).toBe("AWARENESS_RATE_LIMITED");
+
+    // Awareness frame > 4 KiB bị từ chối và đóng kết nối 4009 AWARENESS_TOO_LARGE
+    const bigAwrEnc = encoding.createEncoder();
+    encoding.writeVarUint(bigAwrEnc, 1);
+    encoding.writeVarUint(bigAwrEnc, spooferPeer.ydoc.clientID);
+    encoding.writeVarUint(bigAwrEnc, 999);
+    encoding.writeVarString(bigAwrEnc, JSON.stringify({ pad: "x".repeat(5000) }));
+    const bigMsg = encoding.createEncoder();
+    encoding.writeVarUint(bigMsg, DOC_MSG_AWARENESS);
+    encoding.writeVarUint8Array(bigMsg, encoding.toUint8Array(bigAwrEnc));
+    spooferPeer.ws!.send(encoding.toUint8Array(bigMsg));
+
+    const awrTooLarge = await spooferPeer.waitForCtrl((c) => c.kind === "AWARENESS_TOO_LARGE");
+    expect(awrTooLarge.kind).toBe("AWARENESS_TOO_LARGE");
+    expect((await spooferPeer.waitForClose()).code).toBe(4009);
+
+    await ownerPeer.disconnect();
   });
 });

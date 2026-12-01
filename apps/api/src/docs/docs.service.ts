@@ -794,19 +794,25 @@ export class DocsService {
     docId: string;
     userId: string;
     wsRole?: WorkspaceRole;
-  }): Promise<{ role: DocRole; snapshotVersion: number }> {
+  }): Promise<{ role: DocRole; snapshotVersion: number; displayName: string }> {
     return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
-      let wsRole = input.wsRole;
-      if (!wsRole) {
-        const mRes = await client.query<{ role: WorkspaceRole; status: string }>(
-          `SELECT role, status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
-          [input.workspaceId, input.userId],
-        );
-        if (!mRes.rows[0] || mRes.rows[0].status !== "ACTIVE") {
-          return { role: "NONE", snapshotVersion: 0 };
-        }
-        wsRole = mRes.rows[0].role;
+      const mRes = await client.query<{
+        role: WorkspaceRole;
+        status: string;
+        display_name: string;
+      }>(
+        `SELECT m.role, m.status, u.display_name
+         FROM workspace_memberships m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.workspace_id = $1 AND m.user_id = $2
+         LIMIT 1`,
+        [input.workspaceId, input.userId],
+      );
+      const member = mRes.rows[0];
+      if (!member || member.status !== "ACTIVE") {
+        return { role: "NONE", snapshotVersion: 0, displayName: "" };
       }
+      const wsRole = input.wsRole ?? member.role;
 
       const { role, doc } = await this.resolveEffectiveDocRoleTx(client, {
         workspaceId: input.workspaceId,
@@ -814,7 +820,11 @@ export class DocsService {
         userId: input.userId,
         wsRole,
       });
-      return { role, snapshotVersion: doc?.snapshotVersion ?? 0 };
+      return {
+        role,
+        snapshotVersion: doc?.snapshotVersion ?? 0,
+        displayName: member.display_name,
+      };
     });
   }
 

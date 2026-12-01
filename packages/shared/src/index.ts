@@ -219,7 +219,13 @@ export const ErrorCode = {
 export type ErrorCodeType = (typeof ErrorCode)[keyof typeof ErrorCode];
 
 export {
+  ALLOWED_DOC_ELEMENT_ATTRS,
+  ALLOWED_DOC_TEXT_FORMAT_KEYS,
+  ALLOWED_DOC_XML_NODE_NAMES,
+  findUnsafeYjsUpdateReason,
   isAllowedDocLinkUrl,
   mergeUpdatesInChunks,
   sanitizePastedDocHtml,
+  sanitizeRenderDocHref,
+  type YjsDecodedStructLike,
 } from "./doc-sanitize.js";

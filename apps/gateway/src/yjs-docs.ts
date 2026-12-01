@@ -7,6 +7,7 @@ import * as awarenessProtocol from "y-protocols/awareness";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import {
+  findUnsafeYjsUpdateReason,
   MAX_DOC_STATE_BYTES,
   MAX_YJS_FRAME_BYTES,
   YJS_BATCH_DEBOUNCE_MS,
@@ -665,6 +666,34 @@ export function createYjsDocsManager(deps: {
             if (currentSize + buf.byteLength > MAX_DOC_STATE_BYTES) {
               peer.ws.send(buildCtrlFrame({ kind: "DOC_SIZE_LIMIT_EXCEEDED", docId: opts.docId }));
               peer.ws.close(4009, "DOC_SIZE_LIMIT_EXCEEDED");
+              return;
+            }
+
+            // Chặn XSS / node-mark ngoài schema ngay cả khi client Yjs thô gửi trực tiếp không qua TipTap
+            const probeUnsafe = decoding.createDecoder(new Uint8Array(buf.subarray(dec.pos)));
+            decoding.readVarUint(probeUnsafe);
+            const updatePayload = decoding.readVarUint8Array(probeUnsafe);
+            const unsafeReason = findUnsafeYjsUpdateReason(Y.decodeUpdate, updatePayload);
+            if (unsafeReason) {
+              deps.logger.warn(
+                {
+                  event: "doc_unsafe_crdt_rejected",
+                  workspaceId: peer.workspaceId,
+                  docId: opts.docId,
+                  userId: peer.userId,
+                  reason: unsafeReason,
+                },
+                "Blocked unsafe CRDT payload from raw Yjs client",
+              );
+              peer.ws.send(
+                buildCtrlFrame({
+                  kind: "WRITE_REJECTED",
+                  code: "UNSAFE_CRDT_PAYLOAD",
+                  reason: unsafeReason,
+                  docId: opts.docId,
+                }),
+              );
+              peer.ws.close(4003, "UNSAFE_CRDT_PAYLOAD");
               return;
             }
           }

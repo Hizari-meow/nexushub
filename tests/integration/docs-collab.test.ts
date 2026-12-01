@@ -1026,4 +1026,80 @@ describe("GD4a Collaborative Docs — Spike 02, Multi-GW Yjs, Compaction, ACL & 
     await compactDocumentUpdates(pgEnv.workerPool, wsId, docId);
     expect(await getDocTextFromDb(docId)).toBe(finalText);
   });
+
+  it("blocks raw Yjs CRDT clients from injecting javascript:/data: links, on* attrs, or out-of-schema XML nodes", async () => {
+    const docId = await createDoc("GD4a XSS Raw CRDT Defense");
+    const observer = await createYjsTestPeer({
+      apiBaseUrl,
+      gwUrl: gw1Url,
+      allowedOrigin,
+      docId,
+      jwt: ownerJwt,
+    });
+    observer.insertText(0, "Safe Baseline");
+    await observer.waitForAck();
+
+    const makeMaliciousUpdate = (build: (yd: Y.Doc) => void): Uint8Array => {
+      const xd = new Y.Doc();
+      build(xd);
+      return Y.encodeStateAsUpdate(xd);
+    };
+
+    const payloads: Array<{ name: string; update: Uint8Array }> = [
+      {
+        name: "javascript link mark",
+        update: makeMaliciousUpdate((xd) => {
+          const t = getOrCreateParagraphText(xd);
+          t.insert(0, "Click", { link: { href: "javascript:alert(1)" } });
+        }),
+      },
+      {
+        name: "data URI link mark",
+        update: makeMaliciousUpdate((xd) => {
+          const t = getOrCreateParagraphText(xd);
+          t.insert(0, "DataLink", { link: { href: "data:text/html,<script>alert(1)</script>" } });
+        }),
+      },
+      {
+        name: "out-of-schema script node + onerror attr",
+        update: makeMaliciousUpdate((xd) => {
+          const frag = xd.getXmlFragment("default");
+          const el = new Y.XmlElement("script");
+          el.setAttribute("onerror", "alert(1)");
+          frag.insert(0, [el]);
+        }),
+      },
+      {
+        name: "disallowed onclick format mark",
+        update: makeMaliciousUpdate((xd) => {
+          const t = getOrCreateParagraphText(xd);
+          t.insert(0, "ClickAttr", { onclick: "alert(1)" });
+        }),
+      },
+    ];
+
+    for (const pCase of payloads) {
+      const rogue = await createYjsTestPeer({
+        apiBaseUrl,
+        gwUrl: gw2Url,
+        allowedOrigin,
+        docId,
+        jwt: ownerJwt,
+      });
+      const enc = encoding.createEncoder();
+      encoding.writeVarUint(enc, DOC_MSG_SYNC);
+      syncProtocol.writeUpdate(enc, pCase.update);
+      rogue.ws!.send(encoding.toUint8Array(enc));
+
+      const rej = await rogue.waitForCtrl((c) => c.kind === "WRITE_REJECTED");
+      expect(rej.code, `Expected rejection for ${pCase.name}`).toBe("UNSAFE_CRDT_PAYLOAD");
+      const closed = await rogue.waitForClose();
+      expect(closed.code).toBe(4003);
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+    expect(readDocText(observer.ydoc)).toBe("Safe Baseline");
+    await observer.disconnect();
+    expect(await getDocTextFromDb(docId)).toBe("Safe Baseline");
+  });
 });

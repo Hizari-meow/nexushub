@@ -14,6 +14,8 @@ import {
   PasswordSchema,
   RegisterSchema,
   sanitizePastedDocHtml,
+  sanitizeRenderDocHref,
+  findUnsafeYjsUpdateReason,
   WorkspaceRoleSchema,
   WsEnvelopeSchema,
   type ChatMessageItem,
@@ -222,5 +224,23 @@ describe("@nexushub/shared constants and schemas", () => {
     expect(clean).not.toMatch(/<script|<svg|<img/i);
     expect(clean).toContain('href="https://example.com"');
     expect(clean).toContain("Hello");
+
+    expect(sanitizeRenderDocHref("javascript:alert(1)")).toBe("#blocked-unsafe-uri");
+    expect(sanitizeRenderDocHref("data:text/html,<script>1</script>")).toBe("#blocked-unsafe-uri");
+    expect(sanitizeRenderDocHref("https://nexushub.local/docs/a")).toBe(
+      "https://nexushub.local/docs/a",
+    );
+    expect(
+      findUnsafeYjsUpdateReason(
+        () => ({ structs: [{ content: { type: { nodeName: "script" } } }] }),
+        new Uint8Array([1]),
+      ),
+    ).toBe("disallowed_xml_node:script");
+    expect(
+      findUnsafeYjsUpdateReason(
+        () => ({ structs: [{ parentSub: "onerror", content: { arr: ["alert(1)"] } }] }),
+        new Uint8Array([1]),
+      ),
+    ).toBe("unsafe_attr:onerror");
   });
 });

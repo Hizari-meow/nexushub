@@ -368,17 +368,40 @@ export class WorkspaceService {
     targetUserId: string;
     transferOwnerToUserId?: string;
     ipAddress: string;
-  }): Promise<{ transferredWikiPageCount: number }> {
+  }): Promise<{ transferredWikiPageCount: number; archivedWikiPageCount: number }> {
     if (input.actorUserId === input.targetUserId) {
       throw new BadRequestException({
         code: ErrorCode.VALIDATION_ERROR,
         message: "Không thể tự thu hồi quyền của chính mình",
       });
     }
+    return this.deactivateMemberInternal(input);
+  }
 
-    const { revokedSessionIds, transferredWikiPageCount } = await this.dbService.withTenant(
-      input.workspaceId,
-      async ({ client }) => {
+  async leaveWorkspace(input: {
+    workspaceId: string;
+    userId: string;
+    transferOwnerToUserId?: string;
+    ipAddress: string;
+  }): Promise<{ transferredWikiPageCount: number; archivedWikiPageCount: number }> {
+    return this.deactivateMemberInternal({
+      workspaceId: input.workspaceId,
+      actorUserId: input.userId,
+      targetUserId: input.userId,
+      transferOwnerToUserId: input.transferOwnerToUserId,
+      ipAddress: input.ipAddress,
+    });
+  }
+
+  private async deactivateMemberInternal(input: {
+    workspaceId: string;
+    actorUserId: string;
+    targetUserId: string;
+    transferOwnerToUserId?: string;
+    ipAddress: string;
+  }): Promise<{ transferredWikiPageCount: number; archivedWikiPageCount: number }> {
+    const { revokedSessionIds, transferredWikiPageCount, archivedWikiPageCount } =
+      await this.dbService.withTenant(input.workspaceId, async ({ client }) => {
         const ownedWikiRes = await client.query<{ id: string }>(
           `SELECT id
            FROM documents
@@ -390,9 +413,16 @@ export class WorkspaceService {
         );
 
         let transferredCount = 0;
+        let archivedCount = 0;
         if (ownedWikiRes.rows.length > 0) {
           let replacementOwnerId: string | null;
-          if (input.transferOwnerToUserId && input.transferOwnerToUserId !== input.targetUserId) {
+          if (input.transferOwnerToUserId) {
+            if (input.transferOwnerToUserId === input.targetUserId) {
+              throw new BadRequestException({
+                code: ErrorCode.VALIDATION_ERROR,
+                message: "Người nhận chuyển quyền sở hữu phải khác thành viên bị gỡ",
+              });
+            }
             const explicitTarget = await client.query<{ user_id: string }>(
               `SELECT user_id
                FROM workspace_memberships
@@ -404,10 +434,12 @@ export class WorkspaceService {
             if (!replacementOwnerId) {
               throw new BadRequestException({
                 code: ErrorCode.VALIDATION_ERROR,
-                message: "Người nhận chuyển quyền sở hữu wiki không hợp lệ hoặc không hoạt động",
+                message:
+                  "Người nhận chuyển quyền sở hữu wiki không hợp lệ, không hoạt động hoặc là Guest",
               });
             }
           } else {
+            // Ưu tiên chuyển cho OWNER workspace trước, sau đó ADMIN, rồi MEMBER (tuyệt đối không chọn GUEST)
             const suggested = await client.query<{ user_id: string }>(
               `SELECT user_id
                FROM workspace_memberships
@@ -416,8 +448,8 @@ export class WorkspaceService {
                  AND status = 'ACTIVE'
                  AND role IN ('OWNER', 'ADMIN', 'MEMBER')
                ORDER BY
-                 CASE WHEN user_id = $3 THEN 0 ELSE 1 END,
                  CASE role WHEN 'OWNER' THEN 0 WHEN 'ADMIN' THEN 1 ELSE 2 END,
+                 CASE WHEN user_id = $3 THEN 0 ELSE 1 END,
                  joined_at ASC
                LIMIT 1`,
               [input.workspaceId, input.targetUserId, input.actorUserId],
@@ -425,41 +457,71 @@ export class WorkspaceService {
             replacementOwnerId = suggested.rows[0]?.user_id ?? null;
           }
 
-          if (!replacementOwnerId) {
-            throw new BadRequestException({
-              code: ErrorCode.VALIDATION_ERROR,
-              message:
-                "Cần chuyển quyền sở hữu các trang wiki đang xuất bản cho một thành viên hoạt động khác trước khi thu hồi",
-            });
+          if (replacementOwnerId) {
+            const transferred = await client.query<{ id: string }>(
+              `UPDATE documents
+               SET owner_id = $3, updated_at = now()
+               WHERE workspace_id = $1
+                 AND owner_id = $2
+                 AND type = 'WIKI_PAGE'
+                 AND deleted_at IS NULL
+               RETURNING id`,
+              [input.workspaceId, input.targetUserId, replacementOwnerId],
+            );
+            transferredCount = transferred.rows.length;
+
+            await client.query(
+              `INSERT INTO audit_logs (workspace_id, actor_user_id, action, resource_type, resource_id, metadata, ip_address)
+               VALUES ($1, $2, 'WIKI_OWNERSHIP_AUTO_TRANSFERRED', 'user', $3, $4::jsonb, $5)`,
+              [
+                input.workspaceId,
+                input.actorUserId,
+                input.targetUserId,
+                JSON.stringify({
+                  fromUserId: input.targetUserId,
+                  toUserId: replacementOwnerId,
+                  transferredCount,
+                }),
+                input.ipAddress,
+              ],
+            );
+          } else {
+            // Không còn thành viên hợp lệ nào khác (vd workspace chỉ còn 1 thành viên hoặc chỉ còn Guest):
+            // hạ toàn bộ trang PUBLISHED đang sở hữu về ARCHIVED để tránh mồ côi owner và cho phép vô hiệu hoá.
+            const archived = await client.query<{ document_id: string }>(
+              `UPDATE wiki_pages wp
+               SET status = 'ARCHIVED',
+                   archived_at = COALESCE(wp.archived_at, now()),
+                   is_stale = FALSE,
+                   updated_at = now()
+               FROM documents d
+               WHERE wp.workspace_id = $1
+                 AND d.workspace_id = wp.workspace_id
+                 AND d.id = wp.document_id
+                 AND d.owner_id = $2
+                 AND d.type = 'WIKI_PAGE'
+                 AND d.deleted_at IS NULL
+                 AND wp.status = 'PUBLISHED'
+               RETURNING wp.document_id`,
+              [input.workspaceId, input.targetUserId],
+            );
+            archivedCount = archived.rows.length;
+
+            await client.query(
+              `INSERT INTO audit_logs (workspace_id, actor_user_id, action, resource_type, resource_id, metadata, ip_address)
+               VALUES ($1, $2, 'WIKI_PAGES_ARCHIVED_ON_SOLE_OWNER_REMOVAL', 'user', $3, $4::jsonb, $5)`,
+              [
+                input.workspaceId,
+                input.actorUserId,
+                input.targetUserId,
+                JSON.stringify({
+                  userId: input.targetUserId,
+                  archivedCount,
+                }),
+                input.ipAddress,
+              ],
+            );
           }
-
-          const transferred = await client.query<{ id: string }>(
-            `UPDATE documents
-             SET owner_id = $3, updated_at = now()
-             WHERE workspace_id = $1
-               AND owner_id = $2
-               AND type = 'WIKI_PAGE'
-               AND deleted_at IS NULL
-             RETURNING id`,
-            [input.workspaceId, input.targetUserId, replacementOwnerId],
-          );
-          transferredCount = transferred.rows.length;
-
-          await client.query(
-            `INSERT INTO audit_logs (workspace_id, actor_user_id, action, resource_type, resource_id, metadata, ip_address)
-             VALUES ($1, $2, 'WIKI_OWNERSHIP_AUTO_TRANSFERRED', 'user', $3, $4::jsonb, $5)`,
-            [
-              input.workspaceId,
-              input.actorUserId,
-              input.targetUserId,
-              JSON.stringify({
-                fromUserId: input.targetUserId,
-                toUserId: replacementOwnerId,
-                transferredCount,
-              }),
-              input.ipAddress,
-            ],
-          );
         }
 
         const upd = await client.query<{ role: WorkspaceRole }>(
@@ -485,16 +547,26 @@ export class WorkspaceService {
         );
 
         await client.query(
-          `INSERT INTO audit_logs (workspace_id, actor_user_id, action, resource_type, resource_id, ip_address)
-           VALUES ($1, $2, 'MEMBER_REVOKED', 'user', $3, $4)`,
-          [input.workspaceId, input.actorUserId, input.targetUserId, input.ipAddress],
+          `INSERT INTO audit_logs (workspace_id, actor_user_id, action, resource_type, resource_id, metadata, ip_address)
+           VALUES ($1, $2, $3, 'user', $4, $5::jsonb, $6)`,
+          [
+            input.workspaceId,
+            input.actorUserId,
+            input.actorUserId === input.targetUserId ? "MEMBER_LEFT_WORKSPACE" : "MEMBER_REVOKED",
+            input.targetUserId,
+            JSON.stringify({
+              transferredWikiPageCount: transferredCount,
+              archivedWikiPageCount: archivedCount,
+            }),
+            input.ipAddress,
+          ],
         );
         return {
           revokedSessionIds: sessRes.rows.map((r) => r.id),
           transferredWikiPageCount: transferredCount,
+          archivedWikiPageCount: archivedCount,
         };
-      },
-    );
+      });
 
     await Promise.all([
       this.redis.set(`revoked:user:${input.workspaceId}:${input.targetUserId}`, "1", "EX", 15 * 60),
@@ -520,7 +592,7 @@ export class WorkspaceService {
       }),
     );
 
-    return { transferredWikiPageCount };
+    return { transferredWikiPageCount, archivedWikiPageCount };
   }
 
   async createChannel(input: {

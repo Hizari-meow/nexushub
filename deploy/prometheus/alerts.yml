@@ -1,0 +1,38 @@
+groups:
+  - name: nexushub-core-alerts
+    rules:
+      - alert: NexusHubServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dịch vụ NexusHub {{ $labels.job }} mất kết nối"
+          description: "Target {{ $labels.instance }} không phản hồi /metrics trong 1 phút."
+
+      - alert: NexusHubOutboxDlqDetected
+        expr: increase(nexushub_worker_outbox_dlq_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Có sự kiện Outbox rơi vào DLQ"
+          description: "Worker phát hiện outbox_events chạm giới hạn retry và chuyển sang DLQ."
+
+      - alert: NexusHubDocCompactionLagWarning
+        expr: max_over_time(nexushub_doc_compaction_max_doc_updates[5m]) >= 1000 or increase(nexushub_doc_compaction_lag_warnings_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker nén Yjs (compaction) tụt hậu"
+          description: "Có tài liệu tích luỹ >= 1.000 updates chưa nén hoặc cảnh báo compaction lag kích hoạt."
+
+      - alert: NexusHubGatewayHighSlowConsumerDrops
+        expr: increase(nexushub_gateway_slow_consumer_disconnects_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway ngắt nhiều kết nối chậm (4008 SLOW_CONSUMER)"
+          description: "Số lượng peer bị ngắt vì nghẽn backpressure vượt ngưỡng 10 trong 5 phút."

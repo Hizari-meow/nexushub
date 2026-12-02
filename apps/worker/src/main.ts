@@ -2,12 +2,15 @@ import http from "node:http";
 import { Redis } from "ioredis";
 import { assertNonBypassRlsConnection } from "@nexushub/db";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
+import { assertProductionSecurityConfig } from "@nexushub/shared";
 import { createWorkerPoolFromEnv } from "./worker-pool.js";
 import { ensureFuturePartitions } from "./partition-maintenance.js";
 import { cleanupExpiredIdempotencyKeys } from "./idempotency-cleanup.js";
 import { startDocCompactionLoop } from "./doc-compactor.js";
 import { startOutboxRelayLoop } from "./outbox-relay.js";
 import { startWikiStaleLoop } from "./wiki-stale.js";
+
+assertProductionSecurityConfig("worker");
 
 const logger = createLogger("nexushub-worker");
 const telemetry = initTelemetry("nexushub-worker");
@@ -16,8 +19,19 @@ const metrics = createServiceMetrics("nexushub-worker");
 const workerPool = createWorkerPoolFromEnv();
 const redisHost = process.env.REDIS_HOST ?? "127.0.0.1";
 const redisPort = Number(process.env.REDIS_PORT ?? 6382);
-const redisPub = new Redis({ host: redisHost, port: redisPort, lazyConnect: true });
-const redisSub = new Redis({ host: redisHost, port: redisPort, lazyConnect: true });
+const redisPassword = process.env.REDIS_PASSWORD || undefined;
+const redisPub = new Redis({
+  host: redisHost,
+  port: redisPort,
+  password: redisPassword,
+  lazyConnect: true,
+});
+const redisSub = new Redis({
+  host: redisHost,
+  port: redisPort,
+  password: redisPassword,
+  lazyConnect: true,
+});
 
 const port = Number(process.env.WORKER_PORT ?? 3102);
 let running = true;

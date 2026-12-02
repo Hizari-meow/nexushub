@@ -30,11 +30,19 @@ interface WikiPageItem {
   title: string;
   parentDocumentId: string | null;
   sortOrder: number;
+  childCount: number;
   status: WikiPageStatus;
   ownerId: string;
   ownerName: string;
   isStale: boolean;
   verifyDueAt: string | null;
+}
+
+interface WikiTreeResponse {
+  pages: WikiPageItem[];
+  totalCount: number;
+  hasMore: boolean;
+  nextOffset: number | null;
 }
 
 interface VerificationItem {
@@ -54,62 +62,120 @@ interface MemberItem {
   role: WorkspaceRole;
 }
 
-function renderTreeNodes(
-  pages: WikiPageItem[],
-  workspaceId: string,
-  parentId: string | null = null,
-  depth = 0,
-): ReactNode {
-  const children = pages
-    .filter((p) => (p.parentDocumentId ?? null) === parentId)
-    .sort((a, b) => a.sortOrder - b.sortOrder);
+interface TreeRenderProps {
+  parentKey: string;
+  nodesByParent: Record<string, WikiPageItem[]>;
+  hasMoreByParent: Record<string, boolean>;
+  expandedIds: Record<string, boolean>;
+  loadingParents: Record<string, boolean>;
+  workspaceId: string;
+  depth?: number;
+  onToggleExpand: (pageId: string) => void;
+  onLoadMore: (parentKey: string) => void;
+}
 
-  if (children.length === 0) return null;
+function renderTreeNodes({
+  parentKey,
+  nodesByParent,
+  hasMoreByParent,
+  expandedIds,
+  loadingParents,
+  workspaceId,
+  depth = 0,
+  onToggleExpand,
+  onLoadMore,
+}: TreeRenderProps): ReactNode {
+  const children = nodesByParent[parentKey] ?? [];
+  const hasMore = Boolean(hasMoreByParent[parentKey]);
+  const isLoading = Boolean(loadingParents[parentKey]);
+
+  if (children.length === 0 && !isLoading) return null;
 
   return (
     <ul
       className={depth === 0 ? "space-y-1.5" : "mt-1.5 space-y-1.5 border-l border-slate-200 pl-4"}
     >
-      {children.map((page) => (
-        <li key={page.id} data-testid={`wiki-tree-item-${page.id}`}>
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-white px-3 py-2">
-            <div className="min-w-0 flex-1">
-              <Link
-                href={`/workspaces/${workspaceId}/wiki/${page.id}`}
-                data-testid={`wiki-page-link-${page.title}`}
-                className="font-medium text-slate-900 hover:text-blue-600 hover:underline"
-              >
-                {page.title}
-              </Link>
-              <p className="text-[11px] text-slate-500">
-                Chủ sở hữu: {page.ownerName} · Thứ tự: {page.sortOrder}
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                  page.status === "PUBLISHED"
-                    ? "bg-emerald-50 text-emerald-700"
-                    : page.status === "ARCHIVED"
-                      ? "bg-slate-200 text-slate-700"
-                      : "bg-amber-50 text-amber-700"
-                }`}
-              >
-                {page.status}
-              </span>
-              {page.isStale ? (
+      {children.map((page) => {
+        const isExpanded = Boolean(expandedIds[page.id]);
+        const isChildLoading = Boolean(loadingParents[page.id]);
+        return (
+          <li key={page.id} data-testid={`wiki-tree-item-${page.id}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-white px-3 py-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {page.childCount > 0 ? (
+                  <button
+                    type="button"
+                    data-testid={`wiki-toggle-children-${page.id}`}
+                    onClick={() => onToggleExpand(page.id)}
+                    className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    {isChildLoading ? "..." : `${isExpanded ? "▼" : "▶"} ${page.childCount} con`}
+                  </button>
+                ) : null}
+                <div className="min-w-0 flex-1">
+                  <Link
+                    href={`/workspaces/${workspaceId}/wiki/${page.id}`}
+                    data-testid={`wiki-page-link-${page.title}`}
+                    className="font-medium text-slate-900 hover:text-blue-600 hover:underline"
+                  >
+                    {page.title}
+                  </Link>
+                  <p className="text-[11px] text-slate-500">
+                    Chủ sở hữu: {page.ownerName} · Thứ tự: {page.sortOrder}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
                 <span
-                  data-testid={`wiki-stale-badge-${page.id}`}
-                  className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-semibold text-red-700"
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    page.status === "PUBLISHED"
+                      ? "bg-emerald-50 text-emerald-700"
+                      : page.status === "ARCHIVED"
+                        ? "bg-slate-200 text-slate-700"
+                        : "bg-amber-50 text-amber-700"
+                  }`}
                 >
-                  Cần xác minh (Quá hạn)
+                  {page.status}
                 </span>
-              ) : null}
+                {page.isStale ? (
+                  <span
+                    data-testid={`wiki-stale-badge-${page.id}`}
+                    className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-semibold text-red-700"
+                  >
+                    Cần xác minh (Quá hạn)
+                  </span>
+                ) : null}
+              </div>
             </div>
-          </div>
-          {renderTreeNodes(pages, workspaceId, page.id, depth + 1)}
+            {isExpanded
+              ? renderTreeNodes({
+                  parentKey: page.id,
+                  nodesByParent,
+                  hasMoreByParent,
+                  expandedIds,
+                  loadingParents,
+                  workspaceId,
+                  depth: depth + 1,
+                  onToggleExpand,
+                  onLoadMore,
+                })
+              : null}
+          </li>
+        );
+      })}
+      {hasMore ? (
+        <li>
+          <button
+            type="button"
+            data-testid={`wiki-load-more-${parentKey}`}
+            disabled={isLoading}
+            onClick={() => onLoadMore(parentKey)}
+            className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          >
+            {isLoading ? "Đang tải..." : "Tải thêm trang..."}
+          </button>
         </li>
-      ))}
+      ) : null}
     </ul>
   );
 }
@@ -121,7 +187,12 @@ export default function WikiHomePage() {
 
   const [spaces, setSpaces] = useState<WikiSpace[]>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string>("");
-  const [pages, setPages] = useState<WikiPageItem[]>([]);
+  const [nodesByParent, setNodesByParent] = useState<Record<string, WikiPageItem[]>>({});
+  const [hasMoreByParent, setHasMoreByParent] = useState<Record<string, boolean>>({});
+  const [nextOffsetByParent, setNextOffsetByParent] = useState<Record<string, number>>({});
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [loadingParents, setLoadingParents] = useState<Record<string, boolean>>({});
+  const [totalRootCount, setTotalRootCount] = useState(0);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [queue, setQueue] = useState<VerificationItem[]>([]);
   const [members, setMembers] = useState<MemberItem[]>([]);
@@ -157,18 +228,72 @@ export default function WikiHomePage() {
     }
   }, [selectedSpaceId, workspaceId]);
 
-  const loadTree = useCallback(
-    async (spaceId: string, archived: boolean) => {
+  const loadTreeBranch = useCallback(
+    async (spaceId: string, archived: boolean, parentKey: string, offset = 0, append = false) => {
       if (!spaceId) {
-        setPages([]);
+        setNodesByParent({});
+        setHasMoreByParent({});
+        setTotalRootCount(0);
         return;
       }
-      const treeRes = await apiRequest<{ pages: WikiPageItem[] }>(
-        `/api/v1/workspaces/${workspaceId}/wiki/spaces/${spaceId}/tree?includeArchived=${archived ? "true" : "false"}`,
-      );
-      setPages(treeRes.pages);
+      setLoadingParents((prev) => ({ ...prev, [parentKey]: true }));
+      try {
+        const treeRes = await apiRequest<WikiTreeResponse>(
+          `/api/v1/workspaces/${workspaceId}/wiki/spaces/${spaceId}/tree?includeArchived=${archived ? "true" : "false"}&parentId=${encodeURIComponent(parentKey)}&limit=50&offset=${offset}`,
+        );
+        setNodesByParent((prev) => ({
+          ...prev,
+          [parentKey]: append ? [...(prev[parentKey] ?? []), ...treeRes.pages] : treeRes.pages,
+        }));
+        setHasMoreByParent((prev) => ({ ...prev, [parentKey]: treeRes.hasMore }));
+        if (treeRes.nextOffset !== null) {
+          setNextOffsetByParent((prev) => ({ ...prev, [parentKey]: treeRes.nextOffset! }));
+        }
+        if (parentKey === "root") {
+          setTotalRootCount(treeRes.totalCount);
+        }
+      } finally {
+        setLoadingParents((prev) => ({ ...prev, [parentKey]: false }));
+      }
     },
     [workspaceId],
+  );
+
+  const loadTree = useCallback(
+    async (spaceId: string, archived: boolean) => {
+      setNodesByParent({});
+      setHasMoreByParent({});
+      setNextOffsetByParent({});
+      setExpandedIds({});
+      await loadTreeBranch(spaceId, archived, "root", 0, false);
+    },
+    [loadTreeBranch],
+  );
+
+  const handleToggleExpand = useCallback(
+    (pageId: string) => {
+      const nextExpanded = !expandedIds[pageId];
+      setExpandedIds((prev) => ({ ...prev, [pageId]: nextExpanded }));
+      if (nextExpanded && !nodesByParent[pageId] && selectedSpaceId) {
+        void loadTreeBranch(selectedSpaceId, includeArchived, pageId, 0, false).catch((err) => {
+          setError(err instanceof Error ? err.message : "Không tải được nhánh trang con");
+        });
+      }
+    },
+    [expandedIds, includeArchived, loadTreeBranch, nodesByParent, selectedSpaceId],
+  );
+
+  const handleLoadMoreBranch = useCallback(
+    (parentKey: string) => {
+      if (!selectedSpaceId) return;
+      const offset = nextOffsetByParent[parentKey] ?? nodesByParent[parentKey]?.length ?? 0;
+      void loadTreeBranch(selectedSpaceId, includeArchived, parentKey, offset, true).catch(
+        (err) => {
+          setError(err instanceof Error ? err.message : "Không tải thêm được trang");
+        },
+      );
+    },
+    [includeArchived, loadTreeBranch, nextOffsetByParent, nodesByParent, selectedSpaceId],
   );
 
   useEffect(() => {
@@ -288,6 +413,8 @@ export default function WikiHomePage() {
   }
 
   const activeSpace = spaces.find((s) => s.id === selectedSpaceId) ?? null;
+  const loadedPages = Object.values(nodesByParent).flat();
+  const rootPages = nodesByParent.root ?? [];
 
   return (
     <main className="mx-auto flex min-h-screen max-w-6xl flex-col gap-5 px-6 py-6">
@@ -368,7 +495,7 @@ export default function WikiHomePage() {
                 className="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs"
               >
                 <option value="">(Gốc Space)</option>
-                {pages.map((p) => (
+                {loadedPages.map((p) => (
                   <option key={p.id} value={p.id}>
                     Con của: {p.title}
                   </option>
@@ -396,12 +523,21 @@ export default function WikiHomePage() {
 
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
             <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-slate-600">
-              Cây trang Wiki ({pages.length})
+              Cây trang Wiki ({totalRootCount} gốc · đã tải {loadedPages.length})
             </h2>
-            {pages.length === 0 ? (
+            {rootPages.length === 0 && !loadingParents.root ? (
               <p className="text-xs text-slate-500">Chưa có trang nào trong không gian này.</p>
             ) : (
-              renderTreeNodes(pages, workspaceId)
+              renderTreeNodes({
+                parentKey: "root",
+                nodesByParent,
+                hasMoreByParent,
+                expandedIds,
+                loadingParents,
+                workspaceId,
+                onToggleExpand: handleToggleExpand,
+                onLoadMore: handleLoadMoreBranch,
+              })
             )}
           </div>
         </section>

@@ -1,6 +1,8 @@
+/* global document, HTMLUListElement */
 import crypto from "node:crypto";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
+import { chromium } from "@playwright/test";
 import { Pool } from "pg";
 import { Redis } from "ioredis";
 import { createApiApp, WikiService } from "@nexushub/api";
@@ -207,6 +209,139 @@ async function main() {
       }
     }
 
+    // 4) Đo payload JSON (byte) & thời gian tải API + dựng DOM cây trang trong Chromium thật (1.000 vs 10.000 trang: full vs lazy root + expand branch)
+    const full1kData = await wikiService.getSpaceTree({
+      workspaceId: wsId,
+      spaceId: spacePublicId,
+      userId: ownerId,
+      wsRole: "OWNER",
+    });
+    const full10kData = await wikiService.getSpaceTree({
+      workspaceId: wsId,
+      spaceId: space10kId,
+      userId: ownerId,
+      wsRole: "OWNER",
+    });
+
+    const lazyRoot1kServerMs: number[] = [];
+    const lazyRoot10kServerMs: number[] = [];
+    let lazyRoot1kData!: Awaited<ReturnType<typeof wikiService.getSpaceTree>>;
+    let lazyRoot10kData!: Awaited<ReturnType<typeof wikiService.getSpaceTree>>;
+    for (let i = 0; i < 5; i++) {
+      const t0 = performance.now();
+      lazyRoot1kData = await wikiService.getSpaceTree({
+        workspaceId: wsId,
+        spaceId: spacePublicId,
+        userId: ownerId,
+        wsRole: "OWNER",
+        parentId: "root",
+        limit: 50,
+        offset: 0,
+      });
+      lazyRoot1kServerMs.push(performance.now() - t0);
+
+      const t1 = performance.now();
+      lazyRoot10kData = await wikiService.getSpaceTree({
+        workspaceId: wsId,
+        spaceId: space10kId,
+        userId: ownerId,
+        wsRole: "OWNER",
+        parentId: "root",
+        limit: 50,
+        offset: 0,
+      });
+      lazyRoot10kServerMs.push(performance.now() - t1);
+    }
+
+    const parentWithChildren = lazyRoot10kData.pages.find((p) => p.childCount > 0) ?? lazyRoot10kData.pages[0];
+    const lazyBranch10kData = parentWithChildren
+      ? await wikiService.getSpaceTree({
+          workspaceId: wsId,
+          spaceId: space10kId,
+          userId: ownerId,
+          wsRole: "OWNER",
+          parentId: parentWithChildren.id,
+          limit: 50,
+          offset: 0,
+        })
+      : { pages: [] };
+
+    const full1kPayloadBytes = Buffer.byteLength(JSON.stringify(full1kData));
+    const full10kPayloadBytes = Buffer.byteLength(JSON.stringify(full10kData));
+    const lazyRoot1kPayloadBytes = Buffer.byteLength(JSON.stringify(lazyRoot1kData));
+    const lazyRoot10kPayloadBytes = Buffer.byteLength(JSON.stringify(lazyRoot10kData));
+    const lazyBranch10kPayloadBytes = Buffer.byteLength(JSON.stringify(lazyBranch10kData));
+
+    const browser = await chromium.launch({ headless: true });
+    const browserRender = {
+      eager1kMs: 0,
+      eager10kMs: 0,
+      lazyRoot1kMs: 0,
+      lazyRoot10kMs: 0,
+    };
+    try {
+      const page = await browser.newPage();
+      await page.setContent(`<!doctype html><html><body><div id="root"></div></body></html>`);
+
+      const measureRender = async (
+        items: Array<{ id: string; parentDocumentId: string | null; title: string; sortOrder: number }>,
+      ) => {
+        return page.evaluate((nodes) => {
+          const t0 = performance.now();
+          const byParent = new Map<string, typeof nodes>();
+          for (const n of nodes) {
+            const k = n.parentDocumentId ?? "__root__";
+            const list = byParent.get(k);
+            if (list) list.push(n);
+            else byParent.set(k, [n]);
+          }
+          const buildUl = (parentKey: string, depth: number): HTMLUListElement | null => {
+            const list = byParent.get(parentKey);
+            if (!list || list.length === 0) return null;
+            const ul = document.createElement("ul");
+            for (const item of list) {
+              const li = document.createElement("li");
+              li.textContent = `${item.title} (${depth})`;
+              if (depth < 8) {
+                const sub = buildUl(item.id, depth + 1);
+                if (sub) li.appendChild(sub);
+              }
+              ul.appendChild(li);
+            }
+            return ul;
+          };
+          const container = document.getElementById("root")!;
+          container.textContent = "";
+          const tree = buildUl("__root__", 0);
+          if (tree) container.appendChild(tree);
+          // Ép Chromium hoàn tất layout/paint đồng bộ để đo cả chi phí dựng DOM + layout
+          void container.getBoundingClientRect();
+          return Number((performance.now() - t0).toFixed(2));
+        }, items);
+      };
+
+      // Warmup JIT
+      await measureRender(lazyRoot1kData.pages);
+      await measureRender(full1kData.pages);
+
+      const eager1kRuns: number[] = [];
+      const eager10kRuns: number[] = [];
+      const lazyRoot1kRuns: number[] = [];
+      const lazyRoot10kRuns: number[] = [];
+      for (let r = 0; r < 5; r++) {
+        eager1kRuns.push(await measureRender(full1kData.pages));
+        eager10kRuns.push(await measureRender(full10kData.pages));
+        lazyRoot1kRuns.push(await measureRender(lazyRoot1kData.pages));
+        lazyRoot10kRuns.push(await measureRender(lazyRoot10kData.pages));
+      }
+      browserRender.eager1kMs = median(eager1kRuns);
+      browserRender.eager10kMs = median(eager10kRuns);
+      browserRender.lazyRoot1kMs = median(lazyRoot1kRuns);
+      browserRender.lazyRoot10kMs = median(lazyRoot10kRuns);
+    } finally {
+      await browser.close();
+    }
+
     console.log(
       JSON.stringify(
         {
@@ -220,6 +355,17 @@ async function main() {
           },
           treeLoad1kMs: { median: median(tree1kMs), range: rangeOf(tree1kMs) },
           treeLoad10kMs: { median: median(tree10kMs), range: rangeOf(tree10kMs) },
+          lazyRoot1kServerMs: { median: median(lazyRoot1kServerMs), range: rangeOf(lazyRoot1kServerMs) },
+          lazyRoot10kServerMs: { median: median(lazyRoot10kServerMs), range: rangeOf(lazyRoot10kServerMs) },
+          payloadBytes: {
+            full1kBytes: full1kPayloadBytes,
+            full10kBytes: full10kPayloadBytes,
+            lazyRoot1kBytes: lazyRoot1kPayloadBytes,
+            lazyRoot10kBytes: lazyRoot10kPayloadBytes,
+            lazyBranch10kBytes: lazyBranch10kPayloadBytes,
+            lazyBranchChildCount: lazyBranch10kData.pages.length,
+          },
+          chromiumTreeDomRenderMs: browserRender,
           backlinks1kOwnerMs: { median: median(backlinksOwnerMs), range: rangeOf(backlinksOwnerMs) },
           backlinks1kGuestFilteredMs: { median: median(backlinksGuestMs), range: rangeOf(backlinksGuestMs) },
           workerStaleScan10kPages5kDueMs: { median: median(workerScanMs), range: rangeOf(workerScanMs) },

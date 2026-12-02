@@ -1,6 +1,10 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
+  assertProductionSecurityConfig,
+  assertSeedDemoAllowed,
   ChannelReorderBuffer,
   createWsHeartbeatWatchdog,
   CreateChannelSchema,
@@ -242,5 +246,95 @@ describe("@nexushub/shared constants and schemas", () => {
         new Uint8Array([1]),
       ),
     ).toBe("unsafe_attr:onerror");
+  });
+
+  it("refuses seed:demo when NODE_ENV=production unless explicit opt-in flag & confirmation env are set", () => {
+    expect(() => assertSeedDemoAllowed({ NODE_ENV: "development" }, [])).not.toThrow();
+    expect(() => assertSeedDemoAllowed({ NODE_ENV: "production" }, [])).toThrow(/REFUSED/);
+    expect(() =>
+      assertSeedDemoAllowed({ NODE_ENV: "production" }, ["--allow-production-demo-seed"]),
+    ).toThrow(/REFUSED/);
+    expect(() =>
+      assertSeedDemoAllowed(
+        {
+          NODE_ENV: "production",
+          ALLOW_DEMO_SEED_IN_PRODUCTION: "YES_CREATE_DEMO_USERS",
+        },
+        ["--allow-production-demo-seed"],
+      ),
+    ).not.toThrow();
+
+    // Kiểm tra script scripts/seed-demo.ts thực sự thoát khác 0 ngay tức thì khi NODE_ENV=production
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..", "..");
+    let exitStatus = 0;
+    let stderrOutput = "";
+    try {
+      execFileSync(
+        process.execPath,
+        ["--experimental-strip-types", path.join(repoRoot, "scripts/seed-demo.ts")],
+        {
+          cwd: repoRoot,
+          env: { ...process.env, NODE_ENV: "production" },
+          encoding: "utf8",
+          stdio: "pipe",
+        },
+      );
+    } catch (err) {
+      const e = err as { status?: number; stderr?: string };
+      exitStatus = e.status ?? 1;
+      stderrOutput = e.stderr ?? "";
+    }
+    expect(exitStatus).not.toBe(0);
+    expect(stderrOutput).toContain("REFUSED");
+  });
+
+  it("refuses weak/default secrets or COOKIE_SECURE=false outside dev/test and accepts strong secrets", () => {
+    // Dev/test bỏ qua để chạy kiểm thử cục bộ nhanh
+    expect(() => assertProductionSecurityConfig("api", { NODE_ENV: "development" })).not.toThrow();
+
+    // Production thiếu biến -> từ chối
+    expect(() => assertProductionSecurityConfig("api", { NODE_ENV: "production" })).toThrow(
+      /SECURITY CONFIG ERROR/,
+    );
+
+    const strongEnv: Record<string, string | undefined> = {
+      NODE_ENV: "production",
+      JWT_SECRET: "a9F2k8Lm3Qp7Vx4Zn1Wc6Yt5Rb0Hd8Jg2Ks4",
+      INTERNAL_API_SECRET: "internal-9X2mQ7vP4kL8zR1w",
+      REDIS_PASSWORD: "redis-Prod-7V4mQ9xL2kP8",
+      PG_APP_PASS: "pgapp-Prod-6N3kM9xV2qW7",
+      PG_AUTH_PASS: "pgauth-Prod-5B8jR2zK4pL9",
+      PG_WORKER_PASS: "pgwork-Prod-8C4nT7vX1mQ6",
+      PG_SCHEMA_OWNER_PASS: "pgmig-Prod-3D9hY6bN2wS5",
+      COOKIE_SECURE: "true",
+      ALLOWED_WS_ORIGINS: "https://chat.example.com",
+    };
+
+    expect(() => assertProductionSecurityConfig("api", strongEnv)).not.toThrow();
+    expect(() => assertProductionSecurityConfig("gateway", strongEnv)).not.toThrow();
+    expect(() => assertProductionSecurityConfig("worker", strongEnv)).not.toThrow();
+    expect(() => assertProductionSecurityConfig("migrate", strongEnv)).not.toThrow();
+
+    // Dùng lại bí mật dev hoặc placeholder -> từ chối
+    expect(() =>
+      assertProductionSecurityConfig("api", {
+        ...strongEnv,
+        JWT_SECRET: "nexushub_dev_jwt_secret_minimum_32_bytes_key",
+      }),
+    ).toThrow(/JWT_SECRET/);
+
+    expect(() =>
+      assertProductionSecurityConfig("worker", {
+        ...strongEnv,
+        PG_WORKER_PASS: "worker_sys_dev_pass",
+      }),
+    ).toThrow(/PG_WORKER_PASS/);
+
+    expect(() =>
+      assertProductionSecurityConfig("api", {
+        ...strongEnv,
+        COOKIE_SECURE: "false",
+      }),
+    ).toThrow(/COOKIE_SECURE/);
   });
 });

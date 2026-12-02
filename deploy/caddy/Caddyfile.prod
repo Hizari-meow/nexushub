@@ -1,0 +1,49 @@
+{
+	email {$ACME_EMAIL:ops@example.com}
+}
+
+{$NEXUSHUB_SITE_ADDRESS:localhost} {
+	encode zstd gzip
+
+	# Giới hạn kích thước request toàn cục ở Reverse Proxy (ADR-0006 / BƯỚC 1)
+	request_body {
+		max_size 2MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Khoá tuyệt đối mọi endpoint nội bộ và Prometheus metrics từ ngoài Internet
+	@blocked path /internal* /api/v1/internal* /metrics
+	handle @blocked {
+		respond "Not Found" 404
+	}
+
+	# Định tuyến WebSocket (/ws/chat và /ws/docs/:docId) tới Gateway
+	@ws path /ws/*
+	handle @ws {
+		reverse_proxy gateway:3101 {
+			transport http {
+				read_timeout 120s
+				write_timeout 120s
+			}
+		}
+	}
+
+	# Định tuyến REST API trực tiếp tới API Modular Monolith
+	@api path /api/v1/* /healthz /readyz
+	handle @api {
+		reverse_proxy api:3100
+	}
+
+	# Định tuyến giao diện Web Next.js Standalone
+	handle {
+		reverse_proxy web:3005
+	}
+}

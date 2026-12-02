@@ -172,14 +172,31 @@ export class WikiController {
     @Param("wsId") wsId: string,
     @Param("spaceId") spaceId: string,
     @Query("includeArchived") includeArchived: string | undefined,
+    @Query("parentId") parentId: string | undefined,
+    @Query("limit") limitRaw: string | undefined,
+    @Query("offset") offsetRaw: string | undefined,
     @Req() req: AuthenticatedRequest,
   ) {
+    const parsedParent =
+      parentId === "root" ? "root" : parentId ? UuidSchema.parse(parentId) : undefined;
+    const parsedLimit =
+      limitRaw !== undefined && limitRaw !== ""
+        ? Math.max(1, Math.min(1000, Number.parseInt(limitRaw, 10) || 200))
+        : 200;
+    const parsedOffset =
+      offsetRaw !== undefined && offsetRaw !== ""
+        ? Math.max(0, Number.parseInt(offsetRaw, 10) || 0)
+        : 0;
+
     return this.wikiService.getSpaceTree({
       workspaceId: UuidSchema.parse(wsId),
       spaceId: UuidSchema.parse(spaceId),
       userId: req.auth!.sub,
       wsRole: req.auth!.role!,
       includeArchived: includeArchived === "true",
+      parentId: parsedParent,
+      limit: parsedLimit,
+      offset: parsedOffset,
     });
   }
 

@@ -29,6 +29,8 @@ async function proxyRequest(
     "x-csrf-token",
     "origin",
     "referer",
+    "x-forwarded-for",
+    "x-real-ip",
   ]) {
     const val = req.headers.get(headerName);
     if (val) {

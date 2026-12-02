@@ -143,7 +143,35 @@ export class WorkspaceController {
       transferOwnerToUserId: transferTo,
       ipAddress: extractClientIp(req),
     });
-    return { status: "revoked", transferredWikiPageCount: res.transferredWikiPageCount };
+    return {
+      status: "revoked",
+      transferredWikiPageCount: res.transferredWikiPageCount,
+      archivedWikiPageCount: res.archivedWikiPageCount,
+    };
+  }
+
+  @Post("workspaces/:wsId/leave")
+  @HttpCode(200)
+  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
+  async leaveWorkspace(
+    @Param("wsId") wsId: string,
+    @Body() body: { transferOwnerToUserId?: string } | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const transferTo = body?.transferOwnerToUserId
+      ? UuidSchema.parse(body.transferOwnerToUserId)
+      : undefined;
+    const res = await this.workspaceService.leaveWorkspace({
+      workspaceId: UuidSchema.parse(wsId),
+      userId: req.auth!.sub,
+      transferOwnerToUserId: transferTo,
+      ipAddress: extractClientIp(req),
+    });
+    return {
+      status: "left",
+      transferredWikiPageCount: res.transferredWikiPageCount,
+      archivedWikiPageCount: res.archivedWikiPageCount,
+    };
   }
 
   @Post("workspaces/:wsId/channels")

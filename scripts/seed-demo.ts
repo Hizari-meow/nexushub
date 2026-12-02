@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
 import { createApiApp } from "@nexushub/api";
+import { assertSeedDemoAllowed } from "@nexushub/shared";
 
 async function registerOrLogin(
   apiBaseUrl: string,
@@ -30,6 +31,8 @@ async function registerOrLogin(
 }
 
 async function main() {
+  assertSeedDemoAllowed(process.env, process.argv.slice(2));
+
   const pgHost = process.env.PG_HOST ?? "127.0.0.1";
   const pgPort = Number(process.env.PG_PORT ?? 5436);
   const pgDb = process.env.PG_DB ?? "nexushub";

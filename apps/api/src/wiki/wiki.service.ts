@@ -46,6 +46,7 @@ export interface WikiPageTreeItem {
   title: string;
   parentDocumentId: string | null;
   sortOrder: number;
+  childCount: number;
   status: WikiPageStatus;
   ownerId: string;
   ownerName: string;
@@ -753,7 +754,17 @@ export class WikiService {
     userId: string;
     wsRole: WorkspaceRole;
     includeArchived?: boolean;
+    parentId?: string;
+    limit?: number;
+    offset?: number;
   }) {
+    const includeArchived = Boolean(input.includeArchived);
+    const parentMode = input.parentId === "root" ? "root" : input.parentId ? "child" : "all";
+    const parentUuid = parentMode === "child" ? input.parentId! : null;
+    const limit =
+      input.limit !== undefined ? Math.max(1, Math.min(20_000, Math.floor(input.limit))) : null;
+    const offset = input.offset !== undefined ? Math.max(0, Math.floor(input.offset)) : 0;
+
     return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
       const ctx = await this.ensureSpaceVisibleTx(
         client,
@@ -762,6 +773,45 @@ export class WikiService {
         input.userId,
         input.wsRole,
       );
+
+      const whereClauses = [
+        `wp.workspace_id = $1`,
+        `wp.space_id = $2`,
+        `d.deleted_at IS NULL`,
+        `($3::boolean = TRUE OR wp.status <> 'ARCHIVED')`,
+      ];
+      const baseParams: unknown[] = [input.workspaceId, input.spaceId, includeArchived];
+
+      if (parentMode === "root") {
+        whereClauses.push(`wp.parent_document_id IS NULL`);
+      } else if (parentMode === "child") {
+        baseParams.push(parentUuid);
+        whereClauses.push(`wp.parent_document_id = $${baseParams.length}::uuid`);
+      }
+
+      const whereSql = whereClauses.join("\n            AND ");
+      const isPaginatedOrFiltered = limit !== null || parentMode !== "all";
+      let totalCount = 0;
+      if (isPaginatedOrFiltered) {
+        const countRes = await client.query<{ c: string }>(
+          `SELECT count(*)::text AS c
+           FROM wiki_pages wp
+           JOIN documents d ON d.id = wp.document_id AND d.workspace_id = wp.workspace_id
+           WHERE ${whereSql}`,
+          baseParams,
+        );
+        totalCount = Number(countRes.rows[0]?.c ?? 0);
+      }
+
+      const pageParams = [...baseParams];
+      let limitSql = "";
+      if (limit !== null) {
+        pageParams.push(limit + 1);
+        const limIdx = pageParams.length;
+        pageParams.push(offset);
+        const offIdx = pageParams.length;
+        limitSql = `\n         LIMIT $${limIdx} OFFSET $${offIdx}`;
+      }
 
       const res = await client.query<{
         id: string;
@@ -789,16 +839,47 @@ export class WikiService {
                 wp.verify_due_at, wp.is_stale, wp.archived_at, wp.created_at, d.updated_at
          FROM wiki_pages wp
          JOIN documents d ON d.id = wp.document_id AND d.workspace_id = wp.workspace_id
-         WHERE wp.workspace_id = $1
-           AND wp.space_id = $2
-           AND d.deleted_at IS NULL
-           AND ($3::boolean = TRUE OR wp.status <> 'ARCHIVED')
-         ORDER BY wp.sort_order ASC, wp.created_at ASC`,
-        [input.workspaceId, input.spaceId, Boolean(input.includeArchived)],
+         WHERE ${whereSql}
+         ORDER BY wp.sort_order ASC, wp.created_at ASC${limitSql}`,
+        pageParams,
       );
 
+      const hasMore = limit !== null && res.rows.length > limit;
+      const rows = hasMore ? res.rows.slice(0, limit) : res.rows;
+      if (!isPaginatedOrFiltered) {
+        totalCount = rows.length;
+      }
+
+      const childCountMap = new Map<string, number>();
+      if (isPaginatedOrFiltered && rows.length > 0) {
+        const childCntRes = await client.query<{ parent_document_id: string; cnt: number }>(
+          `SELECT wp.parent_document_id, count(*)::int AS cnt
+           FROM wiki_pages wp
+           JOIN documents d ON d.id = wp.document_id AND d.workspace_id = wp.workspace_id
+           WHERE wp.workspace_id = $1
+             AND wp.space_id = $2
+             AND d.deleted_at IS NULL
+             AND ($3::boolean = TRUE OR wp.status <> 'ARCHIVED')
+             AND wp.parent_document_id = ANY($4::uuid[])
+           GROUP BY wp.parent_document_id`,
+          [input.workspaceId, input.spaceId, includeArchived, rows.map((r) => r.id)],
+        );
+        for (const c of childCntRes.rows) {
+          childCountMap.set(c.parent_document_id, Number(c.cnt));
+        }
+      } else {
+        for (const r of rows) {
+          if (r.parent_document_id) {
+            childCountMap.set(
+              r.parent_document_id,
+              (childCountMap.get(r.parent_document_id) ?? 0) + 1,
+            );
+          }
+        }
+      }
+
       // Tải riêng ACL của user, guest grants (nếu là GUEST) và display_name theo lô distinct UUID
-      // để tránh PostgreSQL lặp Nested Loop RLS qua 5 bảng cho mỗi dòng khi cây có 10.000+ trang.
+      // trong cùng withTenantTx để giữ FORCE RLS và không phát sinh N+1 query.
       const aclRes = await client.query<{ document_id: string; role: DocRole }>(
         `SELECT document_id, role FROM doc_acls WHERE workspace_id = $1 AND user_id = $2`,
         [input.workspaceId, input.userId],
@@ -824,7 +905,7 @@ export class WikiService {
       }
 
       const distinctUserIds = new Set<string>();
-      for (const r of res.rows) {
+      for (const r of rows) {
         distinctUserIds.add(r.owner_id);
         if (r.verified_by) distinctUserIds.add(r.verified_by);
       }
@@ -838,7 +919,7 @@ export class WikiService {
       }
 
       const pages: WikiPageTreeItem[] = [];
-      for (const r of res.rows) {
+      for (const r of rows) {
         const myRole = computeEffectiveDocRoleFromRow({
           userId: input.userId,
           wsRole: input.wsRole,
@@ -860,6 +941,7 @@ export class WikiService {
           title: r.title,
           parentDocumentId: r.parent_document_id,
           sortOrder: Number(r.sort_order ?? 0),
+          childCount: childCountMap.get(r.id) ?? 0,
           status: r.status,
           ownerId: r.owner_id,
           ownerName: userNameMap.get(r.owner_id) ?? "Thành viên",
@@ -891,8 +973,32 @@ export class WikiService {
           canEdit: ctx.canEdit,
         },
         pages,
+        totalCount,
+        hasMore,
+        nextOffset: hasMore ? offset + rows.length : null,
       };
     });
+  }
+
+  private async assertEligibleWikiOwnerTx(
+    client: PoolClient,
+    workspaceId: string,
+    userId: string,
+  ): Promise<void> {
+    const res = await client.query<{ status: string; role: WorkspaceRole }>(
+      `SELECT status, role
+       FROM workspace_memberships
+       WHERE workspace_id = $1 AND user_id = $2
+       LIMIT 1`,
+      [workspaceId, userId],
+    );
+    const member = res.rows[0];
+    if (!member || member.status !== "ACTIVE" || member.role === "GUEST") {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: "Chủ sở hữu trang wiki phải là thành viên hoạt động (không phải khách mời)",
+      });
+    }
   }
 
   async createPage(input: {
@@ -924,16 +1030,7 @@ export class WikiService {
         });
       }
 
-      const ownerCheck = await client.query<{ status: string }>(
-        `SELECT status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
-        [input.workspaceId, targetOwnerId],
-      );
-      if (!ownerCheck.rows[0] || ownerCheck.rows[0].status !== "ACTIVE") {
-        throw new BadRequestException({
-          code: ErrorCode.VALIDATION_ERROR,
-          message: "Chủ sở hữu trang wiki phải là thành viên đang hoạt động",
-        });
-      }
+      await this.assertEligibleWikiOwnerTx(client, input.workspaceId, targetOwnerId);
 
       const parentId = input.parentDocumentId ?? null;
       if (parentId) {
@@ -1259,7 +1356,12 @@ export class WikiService {
     pageId: string;
     userId: string;
     wsRole: WorkspaceRole;
-  }): Promise<{ targetId: string; backlinks: WikiBacklinkItem[]; visibleCount: number }> {
+  }): Promise<{
+    targetId: string;
+    backlinks: WikiBacklinkItem[];
+    backlinksCount: number;
+    visibleCount: number;
+  }> {
     return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
       const { role, doc } = await this.docsService.resolveEffectiveDocRoleTx(client, {
         workspaceId: input.workspaceId,
@@ -1283,6 +1385,7 @@ export class WikiService {
       return {
         targetId: input.pageId,
         backlinks,
+        backlinksCount: backlinks.length,
         visibleCount: backlinks.length,
       };
     });
@@ -1502,16 +1605,7 @@ export class WikiService {
       }
 
       if (input.ownerId) {
-        const mRes = await client.query<{ status: string }>(
-          `SELECT status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
-          [input.workspaceId, input.ownerId],
-        );
-        if (!mRes.rows[0] || mRes.rows[0].status !== "ACTIVE") {
-          throw new BadRequestException({
-            code: ErrorCode.VALIDATION_ERROR,
-            message: "Chủ sở hữu mới không phải thành viên đang hoạt động",
-          });
-        }
+        await this.assertEligibleWikiOwnerTx(client, input.workspaceId, input.ownerId);
       }
 
       await client.query(
@@ -2016,17 +2110,7 @@ export class WikiService {
     }
 
     return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
-      const targetCheck = await client.query<{ status: string; role: WorkspaceRole }>(
-        `SELECT status, role FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
-        [input.workspaceId, input.toUserId],
-      );
-      const targetMember = targetCheck.rows[0];
-      if (!targetMember || targetMember.status !== "ACTIVE" || targetMember.role === "GUEST") {
-        throw new BadRequestException({
-          code: ErrorCode.VALIDATION_ERROR,
-          message: "Chủ sở hữu mới phải là thành viên hoạt động (không phải khách mời)",
-        });
-      }
+      await this.assertEligibleWikiOwnerTx(client, input.workspaceId, input.toUserId);
 
       const upd =
         input.pageIds && input.pageIds.length > 0

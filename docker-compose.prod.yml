@@ -1,0 +1,297 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PG_OWNER_USER:-nexushub_owner}
+      POSTGRES_PASSWORD: ${PG_OWNER_PASS:?PG_OWNER_PASS is required}
+      POSTGRES_DB: ${PG_DB:-nexushub}
+    volumes:
+      - nexushub_pg_data:/var/lib/postgresql/data
+      - nexushub_pg_backups:/backups
+    networks:
+      - internal
+    mem_limit: 1024m
+    cpus: "1.50"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_OWNER_USER:-nexushub_owner} -d ${PG_DB:-nexushub}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--requirepass",
+        "${REDIS_PASSWORD:?REDIS_PASSWORD is required}",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "512mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - nexushub_redis_data:/data
+    networks:
+      - internal
+    mem_limit: 512m
+    cpus: "0.50"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Bước migrate tách riêng chạy dưới role không phải superuser (nexushub_schema_owner).
+  # Lần bootstrap đầu tiên (DB trống), truyền PG_OWNER_PASS để tạo role + đồng bộ mật khẩu mạnh từ .env.production.
+  migrate:
+    image: nexushub/api:prod
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    profiles: ["migrate"]
+    restart: "no"
+    command: ["node", "node_modules/@nexushub/db/dist/migrate-cli.js"]
+    environment:
+      NODE_ENV: production
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: ${PG_DB:-nexushub}
+      PG_OWNER_USER: ${PG_OWNER_USER:-nexushub_owner}
+      PG_OWNER_PASS: ${PG_OWNER_PASS:-}
+      PG_SCHEMA_OWNER_USER: ${PG_SCHEMA_OWNER_USER:-nexushub_schema_owner}
+      PG_SCHEMA_OWNER_PASS: ${PG_SCHEMA_OWNER_PASS:?PG_SCHEMA_OWNER_PASS is required}
+      PG_APP_PASS: ${PG_APP_PASS:?PG_APP_PASS is required}
+      PG_AUTH_PASS: ${PG_AUTH_PASS:?PG_AUTH_PASS is required}
+      PG_WORKER_PASS: ${PG_WORKER_PASS:?PG_WORKER_PASS is required}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    mem_limit: 256m
+    cpus: "0.50"
+
+  api:
+    image: nexushub/api:prod
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    environment:
+      NODE_ENV: production
+      API_PORT: "3100"
+      TRUST_PROXY: "1"
+      API_MAX_BODY_SIZE: ${API_MAX_BODY_SIZE:-1mb}
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: ${PG_DB:-nexushub}
+      PG_APP_USER: ${PG_APP_USER:-app_rls_user}
+      PG_APP_PASS: ${PG_APP_PASS:?PG_APP_PASS is required}
+      PG_AUTH_USER: ${PG_AUTH_USER:-auth_lookup_user}
+      PG_AUTH_PASS: ${PG_AUTH_PASS:?PG_AUTH_PASS is required}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:?INTERNAL_API_SECRET is required}
+      COOKIE_SECURE: "true"
+      ALLOWED_WS_ORIGINS: ${ALLOWED_WS_ORIGINS:?ALLOWED_WS_ORIGINS is required}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+    mem_limit: 768m
+    cpus: "1.00"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3100/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  gateway:
+    image: nexushub/gateway:prod
+    build:
+      context: .
+      dockerfile: apps/gateway/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    environment:
+      NODE_ENV: production
+      GATEWAY_PORT: "3101"
+      API_PORT: "3100"
+      INTERNAL_API_URL: http://api:3100
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:?INTERNAL_API_SECRET is required}
+      ALLOWED_WS_ORIGINS: ${ALLOWED_WS_ORIGINS:?ALLOWED_WS_ORIGINS is required}
+      WS_CHANNEL_REVALIDATE_INTERVAL_MS: ${WS_CHANNEL_REVALIDATE_INTERVAL_MS:-30000}
+      YJS_BATCH_DEBOUNCE_MS: ${YJS_BATCH_DEBOUNCE_MS:-400}
+      YJS_MAX_ROOMS_PER_GATEWAY: ${YJS_MAX_ROOMS_PER_GATEWAY:-1000}
+      YJS_ROOM_IDLE_TTL_MS: ${YJS_ROOM_IDLE_TTL_MS:-300000}
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+    mem_limit: 1024m
+    cpus: "1.00"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3101/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  worker:
+    image: nexushub/worker:prod
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    environment:
+      NODE_ENV: production
+      WORKER_PORT: "3102"
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: ${PG_DB:-nexushub}
+      PG_WORKER_USER: ${PG_WORKER_USER:-worker_system_user}
+      PG_WORKER_PASS: ${PG_WORKER_PASS:?PG_WORKER_PASS is required}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+    mem_limit: 512m
+    cpus: "0.50"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3102/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  web:
+    image: nexushub/web:prod
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+      - /app/apps/web/.next/cache:size=64M
+    environment:
+      NODE_ENV: production
+      PORT: "3005"
+      HOSTNAME: "0.0.0.0"
+      API_INTERNAL_ORIGIN: http://api:3100
+      GATEWAY_PUBLIC_URL: ${GATEWAY_PUBLIC_URL:?GATEWAY_PUBLIC_URL is required}
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - edge
+    mem_limit: 512m
+    cpus: "0.75"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3005/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      NEXUSHUB_SITE_ADDRESS: ${NEXUSHUB_SITE_ADDRESS:?NEXUSHUB_SITE_ADDRESS is required}
+      ACME_EMAIL: ${ACME_EMAIL:-ops@example.com}
+    volumes:
+      - ./deploy/caddy/Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - nexushub_caddy_data:/data
+      - nexushub_caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
+    networks:
+      - edge
+    mem_limit: 256m
+    cpus: "0.50"
+
+networks:
+  edge:
+    driver: bridge
+  internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  nexushub_pg_data:
+  nexushub_pg_backups:
+  nexushub_redis_data:
+  nexushub_caddy_data:
+  nexushub_caddy_config:

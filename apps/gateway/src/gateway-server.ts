@@ -6,6 +6,8 @@ import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import {
   PRESENCE_DEBOUNCE_MS,
   PRESENCE_TTL_SECONDS,
+  resolveStrongInternalApiSecret,
+  resolveStrongJwtSecret,
   UuidSchema,
   WS_HEARTBEAT_INTERVAL_MS,
   WsChannelSubscribeSchema,
@@ -44,25 +46,11 @@ interface AuthenticatedSocketState {
 }
 
 function resolveJwtSecret(): Uint8Array {
-  const secret = process.env.JWT_SECRET;
-  if (secret && secret.length >= 32) {
-    return new TextEncoder().encode(secret);
-  }
-  const nodeEnv = process.env.NODE_ENV ?? "development";
-  if (nodeEnv === "development" || nodeEnv === "test") {
-    return new TextEncoder().encode("nexushub_dev_jwt_secret_minimum_32_bytes_key");
-  }
-  throw new Error("JWT_SECRET (minimum 32 chars) is required outside development/test");
+  return resolveStrongJwtSecret();
 }
 
 function resolveInternalApiSecret(): string {
-  const secret = process.env.INTERNAL_API_SECRET;
-  if (secret && secret.length >= 16) return secret;
-  const nodeEnv = process.env.NODE_ENV ?? "development";
-  if (nodeEnv === "development" || nodeEnv === "test") {
-    return "nexushub_dev_internal_api_secret_key";
-  }
-  throw new Error("INTERNAL_API_SECRET (minimum 16 chars) is required outside development/test");
+  return resolveStrongInternalApiSecret();
 }
 
 function sendEnvelope(ws: WebSocket, type: string, payload: Record<string, unknown>): void {

@@ -78,3 +78,85 @@ Các endpoint `/internal/v1/*` phục vụ giao tiếp nội bộ giữa Gateway
 | **Yjs Write & Awareness Rate Limit** | `YJS_RATE_LIMIT_MAX` / `YJS_AWARENESS_RATE_LIMIT_MAX` | Write: **`240` updates / `5 s`** (~`48/s`, từ chối bằng `RATE_LIMITED` không ngắt socket); Awareness: tối đa `4 KiB`/frame (`4009 AWARENESS_TOO_LARGE`) & **`30` frames / `5 s`** (`AWARENESS_RATE_LIMITED`) | [`apps/gateway/src/yjs-docs.ts`](../../apps/gateway/src/yjs-docs.ts) |
 | **Yjs Active Rooms & Idle Eviction** | `YJS_MAX_ROOMS_PER_GATEWAY` / `YJS_ROOM_IDLE_TTL_MS` / `YJS_BATCH_DEBOUNCE_MS` | Tối đa **`1.000` phòng mở**/Gateway (vượt trả `ROOM_LIMIT_EXCEEDED`, đóng `4013`); flush DB theo lô **`400 ms`**; thu hồi phòng không hoạt động sau TTL (mặc định **`300.000 ms` (`5 phút`)**, luôn flush trước khi huỷ) | [`apps/gateway/src/yjs-docs.ts`](../../apps/gateway/src/yjs-docs.ts) |
 | **Worker Yjs Compaction Triggers & Lag Alert** | `DOC_COMPACT_INTERVAL_MS` / `DOC_COMPACT_MIN_UPDATES` / `DOC_COMPACT_MIN_BYTES` / `DOC_COMPACT_LAG_WARN_*` | Chạy mỗi **`30.000 ms`**; kích hoạt gộp snapshot khi **`>= 20` updates HOẶC `>= 262.144` bytes (`256 KiB`)**; phát cảnh báo log + tăng metric `nexushub_doc_compaction_lag_warnings_total` nếu tụt hậu (`>= 1.000` updates/tài liệu, `>= 4 MiB`/tài liệu, hoặc tuổi backlog `>= 300 s`) | [`apps/worker/src/doc-compactor.ts`](../../apps/worker/src/doc-compactor.ts), [`packages/observability/src/index.ts`](../../packages/observability/src/index.ts) |
+
+---
+
+## 6. Triển khai Production Trên 1 Máy Chủ Linux (`docker-compose.prod.yml` + Caddy HTTPS)
+
+Kiến trúc triển khai không phụ thuộc nhà cung cấp cloud (chạy trên mọi VPS / máy chủ Linux cài Docker Engine + Docker Compose v2 có mở cổng TCP `80`, `443` và bản ghi DNS `A`/`AAAA` trỏ về IP máy chủ):
+
+- **4 Multi-stage Dockerfiles (`node:22-alpine`, user không phải root `uid=100(nexushub)`, tích hợp `HEALTHCHECK`):**
+  - [apps/api/Dockerfile](../../apps/api/Dockerfile): kích thước đo thật **`347 MB`** (`72.6 MB` content size). Giới hạn `mem_limit: 768m`, `cpus: 1.00`, `read_only: true`.
+  - [apps/gateway/Dockerfile](../../apps/gateway/Dockerfile): kích thước đo thật **`292 MB`** (`67.6 MB` content size). Giới hạn `mem_limit: 1024m`, `cpus: 1.00`, `read_only: true`.
+  - [apps/worker/Dockerfile](../../apps/worker/Dockerfile): kích thước đo thật **`316 MB`** (`69.7 MB` content size). Giới hạn `mem_limit: 512m`, `cpus: 0.50`, `read_only: true`.
+  - [apps/web/Dockerfile](../../apps/web/Dockerfile): kích thước đo thật **`314 MB`** (`76.8 MB` content size, Next.js `standalone`). Giới hạn `mem_limit: 512m`, `cpus: 0.75`, `read_only: true`.
+- **Cô lập mạng trong [docker-compose.prod.yml](../../docker-compose.prod.yml):**
+  - Chỉ **duy nhất `caddy`** mở cổng ra host (`80`, `443`).
+  - PostgreSQL (`postgres`), Redis (`redis`), `worker` nằm hoàn toàn trong mạng `internal: true` — không mở cổng ra host/Internet.
+  - [deploy/caddy/Caddyfile.prod](../../deploy/caddy/Caddyfile.prod) tự cấp TLS HTTPS (Let's Encrypt), giới hạn `request_body { max_size 2MB }` (API Express thêm `API_MAX_BODY_SIZE=1mb`), chèn đủ security headers (`Strict-Transport-Security`, `Content-Security-Policy` với `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`), và **trả `404` ngay tại lớp biên** cho `/internal*`, `/api/v1/internal*`, `/metrics`.
+
+### Các bước cài đặt lần đầu trên Linux Server sạch
+
+```bash
+# 1. Cài Docker Engine + Compose v2 trên máy chủ Linux và clone mã nguồn
+git clone https://github.com/<org>/nexushub.git /opt/nexushub
+cd /opt/nexushub
+
+# 2. Tạo file .env.production từ mẫu và sinh bí mật ngẫu nhiên mạnh
+cp .env.production.example .env.production
+chmod 600 .env.production
+# Sinh các chuỗi bí mật điền vào .env.production (KHÔNG dùng lại bất kỳ chuỗi *_dev_* nào):
+openssl rand -hex 32                     # -> JWT_SECRET
+openssl rand -base64 32 | tr -d '\n'     # -> INTERNAL_API_SECRET
+openssl rand -base64 24 | tr -d '/+=\n'  # chạy riêng cho mỗi biến PG_OWNER_PASS, PG_SCHEMA_OWNER_PASS, PG_APP_PASS, PG_AUTH_PASS, PG_WORKER_PASS, REDIS_PASSWORD
+
+# 3. Build image và khởi động PostgreSQL + Redis trước
+docker compose -f docker-compose.prod.yml --env-file .env.production build
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --wait postgres redis
+
+# 4. Chạy migration như một bước tách biệt dưới nexushub_schema_owner (lần đầu bootstrap đồng bộ luôn mật khẩu mạnh cho các role DB)
+docker compose -f docker-compose.prod.yml --env-file .env.production run --rm migrate
+
+# 5. Khởi động toàn bộ dịch vụ ứng dụng + Caddy HTTPS reverse proxy
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d
+
+# 6. Tạo Quản trị viên (Owner) & Workspace đầu tiên (TUYỆT ĐỐI KHÔNG chạy pnpm seed:demo trên production!)
+BASE_URL="https://chat.example.com" \
+ADMIN_EMAIL="admin@company.com" \
+ADMIN_NAME="Company Admin" \
+ADMIN_PASSWORD="<16+ ký tự mạnh>" \
+WORKSPACE_NAME="Company HQ" \
+WORKSPACE_SLUG="company-hq" \
+node --experimental-strip-types scripts/bootstrap-admin.ts
+
+# 7. Chạy Smoke Test từ ngoài qua HTTPS (kiểm tra security headers, khoá /internal/*, cookie __Host-, WebSocket)
+TARGET_BASE_URL="https://chat.example.com" node scripts/smoke-test-prod.mjs
+```
+
+> [!CAUTION]
+> Khi `NODE_ENV=production`, lệnh `pnpm seed:demo` tự động từ chối chạy với exit code `1` trừ khi truyền đồng thời cờ `--allow-production-demo-seed` và biến `ALLOW_DEMO_SEED_IN_PRODUCTION=YES_CREATE_DEMO_USERS`. Trên máy chủ thật chỉ dùng [scripts/bootstrap-admin.ts](../../scripts/bootstrap-admin.ts).
+
+---
+
+## 7. Sao lưu (`pg_dump`), Kiểm thử Khôi phục & RPO/RTO
+
+- **Sao lưu định kỳ:** Cài cron trên máy chủ chạy hằng ngày (hoặc mỗi 6 giờ tuỳ tải) với [scripts/backup-pg.sh](../../scripts/backup-pg.sh):
+  ```cron
+  0 */6 * * * cd /opt/nexushub && BACKUP_DIR=/var/backups/nexushub BACKUP_RETENTION_DAYS=14 ./scripts/backup-pg.sh >> /var/log/nexushub-backup.log 2>&1
+  ```
+  Script xuất file định dạng custom (`pg_dump -Fc --no-owner`, **giữ nguyên `GRANT`/`REVOKE` phân quyền role tối thiểu**), tạo checksum `.sha256` và kiểm thử đọc mục lục bằng `pg_restore --list`. Khuyến nghị đồng bộ `/var/backups/nexushub` sang ổ cứng / object storage ngoài máy chủ chính.
+- **Kết quả bài kiểm tra khôi phục THẬT (chạy bởi [scripts/verify-backup-restore.mjs](../../scripts/verify-backup-restore.mjs)):**
+  - Dump `nexushub_src` (`postgres:16-alpine` đã migrate đủ 18 file + seed dữ liệu mẫu đa tenant) → tạo database **mới hoàn toàn** (`nexushub_restored`) → `pg_restore --no-owner --role=nexushub_schema_owner -1`.
+  - Kết quả đo được: kích thước dump **`174.948` bytes**, thời gian dump **`293,14 ms`**, thời gian khôi phục **`1.045,77 ms`**, đối khớp `100%` số dòng (`workspaces=2, users=1, channels=1, documents=1, wiki_pages=1`), **`0` vi phạm `CI-RLS-CHECK`** (cả bảng cha `FORCE RLS` lẫn `0` quyền trực tiếp trên partition con `messages_*`), và kiểm chứng `app_rls_user` cô lập tenant trên DB vừa khôi phục đạt `passed`.
+- **Giả định RPO / RTO trung thực cho mô hình 1 máy chủ Linux:**
+  - **RPO (Recovery Point Objective):** Tối đa **6 giờ** nếu cron chạy `0 */6 * * *` (hoặc **24 giờ** nếu chạy hằng ngày), vì chỉ dùng `pg_dump` định kỳ chứ chưa bật streaming WAL archiving / PITR liên tục.
+  - **RTO (Recovery Time Objective):** Dự kiến **15–45 phút** cho sự cố database đơn thuần trên dữ liệu quy mô vừa (`< 10 GB`: tải dump + restore + chạy `CI-RLS-CHECK` + smoke test). Nếu hư hỏng toàn bộ máy chủ VPS cần dựng máy mới và cấp lại DNS/TLS, RTO giả định **1–2 giờ**. _(Chưa chạy diễn tập thảm hoạ mất VPS thật ngoài môi trường container cục bộ.)_
+
+---
+
+## 8. Quan sát Tối thiểu (Healthcheck, Logs, Metrics & Alerts)
+
+- **Healthchecks:** Cả 4 container đều cài `HEALTHCHECK`; `/healthz` (liveness) và `/readyz` (kiểm tra PostgreSQL + Redis thực sự) chỉ mở nội bộ hoặc qua reverse proxy.
+- **Structured JSON Logs (`@nexushub/observability`):** Tự động che (`redact`) trường nhạy cảm (`authorization`, `password`, `refreshToken`, `secret`, `x-internal-secret`, `cookie`).
+- **Prometheus Metrics & Alert Rules:** Mỗi service xuất `/metrics` trên mạng nội bộ (`api:3100`, `gateway:3101`, `worker:3102`); mẫu cấu hình scrape và cảnh báo cơ bản (`NexusHubServiceDown`, `NexusHubOutboxDlqDetected`, `NexusHubDocCompactionLagWarning`, `NexusHubGatewayHighSlowConsumerDrops`) nằm tại [deploy/prometheus/prometheus.prod.yml](../../deploy/prometheus/prometheus.prod.yml) và [deploy/prometheus/alerts.yml](../../deploy/prometheus/alerts.yml).
+- **Xử lý sự cố:** Xem [docs/04-operations/runbook.md](./runbook.md).

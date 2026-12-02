@@ -449,10 +449,12 @@ describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backli
 
     // Owner thấy đủ cả 2 backlink (count = 2)
     const ownerBacklinks = await apiJson<{
+      backlinksCount: number;
       visibleCount: number;
       backlinks: Array<{ sourceDocumentId: string; sourceTitle: string }>;
     }>(ownerJwt, "GET", `/api/v1/workspaces/${wsId}/wiki/pages/${targetPageId}/backlinks`);
     expect(ownerBacklinks.status).toBe(200);
+    expect(ownerBacklinks.data.backlinksCount).toBe(2);
     expect(ownerBacklinks.data.visibleCount).toBe(2);
     expect(ownerBacklinks.data.backlinks.map((b) => b.sourceTitle)).toEqual(
       expect.arrayContaining(["Public Handbook Referrer", "Secret M&A Memo Referrer"]),
@@ -460,6 +462,7 @@ describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backli
 
     // Thành viên ngoài Restricted Space CHỈ thấy 1 backlink (cả title lẫn count không rò rỉ Secret M&A)
     const memberBacklinks = await apiJson<{
+      backlinksCount: number;
       visibleCount: number;
       backlinks: Array<{ sourceDocumentId: string; sourceTitle: string }>;
     }>(
@@ -468,6 +471,7 @@ describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backli
       `/api/v1/workspaces/${wsId}/wiki/pages/${targetPageId}/backlinks`,
     );
     expect(memberBacklinks.status).toBe(200);
+    expect(memberBacklinks.data.backlinksCount).toBe(1);
     expect(memberBacklinks.data.visibleCount).toBe(1);
     expect(memberBacklinks.data.backlinks.map((b) => b.sourceTitle)).toEqual([
       "Public Handbook Referrer",
@@ -478,10 +482,12 @@ describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backli
       targetPageId,
     ]);
     const guestBacklinks = await apiJson<{
+      backlinksCount: number;
       visibleCount: number;
       backlinks: Array<{ sourceTitle: string }>;
     }>(guest.jwt, "GET", `/api/v1/workspaces/${wsId}/wiki/pages/${targetPageId}/backlinks`);
     expect(guestBacklinks.status).toBe(200);
+    expect(guestBacklinks.data.backlinksCount).toBe(0);
     expect(guestBacklinks.data.visibleCount).toBe(0);
     expect(guestBacklinks.data.backlinks).toEqual([]);
 

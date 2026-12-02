@@ -1356,7 +1356,12 @@ export class WikiService {
     pageId: string;
     userId: string;
     wsRole: WorkspaceRole;
-  }): Promise<{ targetId: string; backlinks: WikiBacklinkItem[]; visibleCount: number }> {
+  }): Promise<{
+    targetId: string;
+    backlinks: WikiBacklinkItem[];
+    backlinksCount: number;
+    visibleCount: number;
+  }> {
     return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
       const { role, doc } = await this.docsService.resolveEffectiveDocRoleTx(client, {
         workspaceId: input.workspaceId,
@@ -1380,6 +1385,7 @@ export class WikiService {
       return {
         targetId: input.pageId,
         backlinks,
+        backlinksCount: backlinks.length,
         visibleCount: backlinks.length,
       };
     });

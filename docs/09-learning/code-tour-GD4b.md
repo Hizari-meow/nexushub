@@ -60,7 +60,7 @@ sequenceDiagram
 
 5. **Backlinks Hai chiều Không Rò rỉ Cả Tiêu đề Lẫn Số lượng ([docs.service.ts](../../apps/api/src/docs/docs.service.ts) & [wiki.service.ts](../../apps/api/src/wiki/wiki.service.ts) — `syncWikiLinksTx`, `getVisibleBacklinksTx`):**
    - `extractWikiLinkTargetsFromYDoc` quét cả mark link (`href` chứa `/wiki/<uuid>` hoặc `[[uuid]]`) lẫn plain text để đồng bộ bảng `wiki_page_links` khi lưu/khôi phục Yjs.
-   - Khi đọc `GET /wiki/pages/:pageId/backlinks`, server kiểm tra người gọi đọc được trang đích (`404` nếu không), sau đó lọc từng trang nguồn bằng đúng `computeEffectiveDocRoleFromRow` và chỉ trả `visibleCount: backlinks.length` — tuyệt đối không trả tổng thô chưa lọc cho Guest hoặc thành viên ngoài `RESTRICTED` space.
+   - Khi đọc `GET /wiki/pages/:pageId/backlinks`, server kiểm tra người gọi đọc được trang đích (`404` nếu không), sau đó lọc từng trang nguồn bằng đúng `computeEffectiveDocRoleFromRow` và chỉ trả `backlinksCount` (đồng bộ cùng trường `backlinksCount` trên `GET /wiki/pages/:pageId`, giữ alias `visibleCount`) = `backlinks.length` — tuyệt đối không trả tổng thô chưa lọc cho Guest hoặc thành viên ngoài `RESTRICTED` space.
 
 6. **Worker Stale Scanner Quyền Tối thiểu ([wiki-stale.ts](../../apps/worker/src/wiki-stale.ts) — `markStaleWikiPages` & [0017_wiki_gd4b.sql](../../packages/db/migrations/0017_wiki_gd4b.sql)):**
    - `worker_system_user` chỉ được cấp `SELECT (document_id, workspace_id, status, is_stale, verify_due_at)` và `UPDATE (is_stale, updated_at)` trên `wiki_pages` với chính sách RLS chỉ thấy dòng `PUBLISHED`. Bất kỳ lệnh `SELECT * FROM wiki_pages` hoặc đọc `wiki_spaces` đều bị từ chối `permission denied`.

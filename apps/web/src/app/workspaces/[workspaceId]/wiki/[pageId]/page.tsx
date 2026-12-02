@@ -107,7 +107,7 @@ export default function WikiPageDetailView() {
     setMoveParentId(res.parentDocumentId ?? "");
     try {
       const tree = await apiRequest<{ pages: TreeCandidate[] }>(
-        `/api/v1/workspaces/${workspaceId}/wiki/spaces/${res.spaceId}/tree`,
+        `/api/v1/workspaces/${workspaceId}/wiki/spaces/${res.spaceId}/tree?limit=200`,
       );
       const others = tree.pages.filter((p) => p.id !== pageId);
       setSiblings(others);

@@ -8,7 +8,7 @@ import * as syncProtocol from "y-protocols/sync";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createApiApp, resolveInternalApiSecret } from "@nexushub/api";
+import { createApiApp, resolveInternalApiSecret, WikiService } from "@nexushub/api";
 import {
   createGatewayServer,
   DOC_MSG_ACK,
@@ -1304,5 +1304,148 @@ describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backli
       [soloWsId],
     );
     expect(archivedAudit.rows[0]?.metadata.archivedCount).toBe(215);
+  });
+
+  it("supports lazy branch & paginated tree loading inside a single withTenantTx (FORCE RLS preserved, zero N+1)", async () => {
+    const spaceRes = await apiJson<{ id: string }>(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/spaces`,
+      { name: "Lazy Paginated Tree Space", aclMode: "WORKSPACE" },
+    );
+    const spaceId = spaceRes.data.id;
+
+    // Tạo 4 trang gốc và 6 trang con dưới Root #1
+    const roots: string[] = [];
+    for (let i = 1; i <= 4; i++) {
+      const r = await apiJson<{ id: string }>(
+        ownerJwt,
+        "POST",
+        `/api/v1/workspaces/${wsId}/wiki/pages`,
+        { spaceId, title: `Lazy Root ${i}`, status: "PUBLISHED" },
+      );
+      roots.push(r.data.id);
+    }
+    const childIds = Array.from({ length: 6 }, () => crypto.randomUUID());
+    await pgEnv.ownerPool.query(
+      `INSERT INTO documents (id, workspace_id, title, type, owner_id, acl_mode, default_role)
+       SELECT id, $1, 'Child Page ' || ord, 'WIKI_PAGE', $2, 'INHERIT_SPACE', 'EDITOR'
+       FROM unnest($3::uuid[]) WITH ORDINALITY AS t(id, ord)`,
+      [wsId, ownerId, childIds],
+    );
+    await pgEnv.ownerPool.query(
+      `INSERT INTO wiki_pages (document_id, workspace_id, space_id, parent_document_id, sort_order, status, published_at, verified_at, verified_by, verify_due_at)
+       SELECT id, $1, $2, $3, ord::int, 'PUBLISHED', now(), now(), $4, now() + interval '30 days'
+       FROM unnest($5::uuid[]) WITH ORDINALITY AS t(id, ord)`,
+      [wsId, spaceId, roots[0], ownerId, childIds],
+    );
+
+    // Tạo workspace thứ 2 (tenant khác) có trang cùng bảng để kiểm chứng FORCE RLS
+    const otherWsId = crypto.randomUUID();
+    await pgEnv.ownerPool.query(
+      `INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, 'Other Tenant WS')`,
+      [otherWsId, `other-rls-${Date.now()}`],
+    );
+    await pgEnv.ownerPool.query(
+      `INSERT INTO wiki_spaces (id, workspace_id, slug, name, acl_mode, verify_interval_days, created_by)
+       VALUES ($1, $2, 'other-sp', 'Other Space', 'WORKSPACE', 30, $3)`,
+      [crypto.randomUUID(), otherWsId, ownerId],
+    );
+
+    // 1. Phân trang root: limit=2, offset=0 -> hasMore=true, childCount[Root 1]=6
+    const p1 = await apiJson<{
+      pages: Array<{ id: string; title: string; childCount: number }>;
+      totalCount: number;
+      hasMore: boolean;
+      nextOffset: number | null;
+    }>(
+      ownerJwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/tree?parentId=root&limit=2&offset=0`,
+    );
+    expect(p1.status).toBe(200);
+    expect(p1.data.pages).toHaveLength(2);
+    expect(p1.data.totalCount).toBe(4);
+    expect(p1.data.hasMore).toBe(true);
+    expect(p1.data.nextOffset).toBe(2);
+    expect(p1.data.pages[0]!.childCount).toBe(6);
+
+    const p2 = await apiJson<{
+      pages: Array<{ id: string; title: string; childCount: number }>;
+      hasMore: boolean;
+      nextOffset: number | null;
+    }>(
+      ownerJwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/tree?parentId=root&limit=2&offset=${p1.data.nextOffset}`,
+    );
+    expect(p2.status).toBe(200);
+    expect(p2.data.pages).toHaveLength(2);
+    expect(p2.data.hasMore).toBe(false);
+    expect(p2.data.nextOffset).toBeNull();
+
+    // 2. Tải nhánh con theo yêu cầu cho Root #1
+    const c1 = await apiJson<{
+      pages: Array<{ id: string; parentDocumentId: string | null }>;
+      totalCount: number;
+      hasMore: boolean;
+    }>(
+      ownerJwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/tree?parentId=${roots[0]}&limit=4&offset=0`,
+    );
+    expect(c1.status).toBe(200);
+    expect(c1.data.pages).toHaveLength(4);
+    expect(c1.data.totalCount).toBe(6);
+    expect(c1.data.hasMore).toBe(true);
+    expect(c1.data.pages.every((c) => c.parentDocumentId === roots[0])).toBe(true);
+
+    // 3. Chứng minh toàn bộ truy vấn đã tách chạy trong MỘT withTenantTx (app.workspace_id active -> FORCE RLS) và KHÔNG N+1
+    const wikiService = apiApp.get(WikiService);
+    const executedSql: Array<{ sql: string }> = [];
+    const origConnect = apiAppPool.connect.bind(apiAppPool);
+    apiAppPool.connect = (async () => {
+      const client = await origConnect();
+      const origQuery = client.query.bind(client) as (...args: unknown[]) => unknown;
+      (client as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+        const text =
+          typeof args[0] === "string" ? args[0] : ((args[0] as { text?: string })?.text ?? "");
+        executedSql.push({ sql: text.replace(/\s+/g, " ").trim() });
+        return origQuery(...args);
+      };
+      return client;
+    }) as typeof apiAppPool.connect;
+
+    try {
+      await wikiService.getSpaceTree({
+        workspaceId: wsId,
+        spaceId,
+        userId: ownerId,
+        wsRole: "OWNER",
+      });
+    } finally {
+      apiAppPool.connect = origConnect;
+    }
+
+    // Toàn bộ truy vấn gói giữa BEGIN + SET LOCAL app.workspace_id ... COMMIT và số lượng hằng số (không N+1)
+    expect(executedSql[0]?.sql).toBe("BEGIN");
+    expect(executedSql[1]?.sql).toContain("set_config('app.workspace_id'");
+    expect(executedSql[executedSql.length - 1]?.sql).toBe("COMMIT");
+    expect(executedSql.length).toBeLessThanOrEqual(10);
+
+    // Cross-tenant query dưới app_rls_user trên otherWsId khi bối cảnh SET LOCAL đang là wsId trả về 0 dòng
+    const rlsClient = await apiAppPool.connect();
+    try {
+      await rlsClient.query("BEGIN");
+      await rlsClient.query(`SELECT set_config('app.workspace_id', $1, true)`, [wsId]);
+      const leakCheck = await rlsClient.query(
+        `SELECT id FROM wiki_spaces WHERE workspace_id = $1`,
+        [otherWsId],
+      );
+      expect(leakCheck.rows).toHaveLength(0);
+      await rlsClient.query("ROLLBACK");
+    } finally {
+      rlsClient.release();
+    }
   });
 });

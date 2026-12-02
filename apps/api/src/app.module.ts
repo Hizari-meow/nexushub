@@ -35,6 +35,13 @@ export interface AppModuleOptions {
   redis?: Redis;
 }
 
+export function createApiRedisFromEnv(): Redis {
+  const host = process.env.REDIS_HOST ?? "127.0.0.1";
+  const port = Number(process.env.REDIS_PORT ?? 6382);
+  const password = process.env.REDIS_PASSWORD || undefined;
+  return new Redis({ host, port, password, lazyConnect: true });
+}
+
 @Module({
   controllers: [
     HealthController,
@@ -57,11 +64,7 @@ export interface AppModuleOptions {
     },
     {
       provide: API_REDIS,
-      useFactory: () => {
-        const host = process.env.REDIS_HOST ?? "127.0.0.1";
-        const port = Number(process.env.REDIS_PORT ?? 6382);
-        return new Redis({ host, port, lazyConnect: true });
-      },
+      useFactory: () => createApiRedisFromEnv(),
     },
     {
       provide: API_METRICS,
@@ -122,11 +125,7 @@ export class AppModule {
           ? { provide: API_REDIS, useValue: options.redis }
           : {
               provide: API_REDIS,
-              useFactory: () => {
-                const host = process.env.REDIS_HOST ?? "127.0.0.1";
-                const port = Number(process.env.REDIS_PORT ?? 6382);
-                return new Redis({ host, port, lazyConnect: true });
-              },
+              useFactory: () => createApiRedisFromEnv(),
             },
         {
           provide: API_METRICS,

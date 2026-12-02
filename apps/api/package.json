@@ -26,6 +26,7 @@
     "@nexushub/shared": "workspace:*",
     "argon2": "0.45.2",
     "cookie-parser": "1.4.7",
+    "drizzle-orm": "^0.45.4",
     "ioredis": "^5.5.0",
     "jose": "6.2.17",
     "lib0": "0.2.99",

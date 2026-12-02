@@ -1,3 +1,4 @@
+/* global document, HTMLUListElement */
 import crypto from "node:crypto";
 import os from "node:os";
 import { performance } from "node:perf_hooks";

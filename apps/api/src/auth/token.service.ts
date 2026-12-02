@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import { Injectable } from "@nestjs/common";
 import { SignJWT, jwtVerify } from "jose";
-import { ACCESS_TOKEN_TTL_SECONDS, type WorkspaceRole } from "@nexushub/shared";
+import {
+  ACCESS_TOKEN_TTL_SECONDS,
+  resolveStrongJwtSecret,
+  type WorkspaceRole,
+} from "@nexushub/shared";
 
 export interface AccessTokenClaims {
   sub: string;
@@ -13,21 +17,9 @@ export interface AccessTokenClaims {
   jti: string;
 }
 
-function resolveJwtSecret(): Uint8Array {
-  const secret = process.env.JWT_SECRET;
-  if (secret && secret.length >= 32) {
-    return new TextEncoder().encode(secret);
-  }
-  const nodeEnv = process.env.NODE_ENV ?? "development";
-  if (nodeEnv === "development" || nodeEnv === "test") {
-    return new TextEncoder().encode("nexushub_dev_jwt_secret_minimum_32_bytes_key");
-  }
-  throw new Error("JWT_SECRET (minimum 32 chars) is required outside development/test");
-}
-
 @Injectable()
 export class TokenService {
-  private readonly secretKey = resolveJwtSecret();
+  private readonly secretKey = resolveStrongJwtSecret();
 
   /**
    * Cấp Access Token JWT ngắn hạn (15 phút) với claim tối thiểu (không nhét PII/email).

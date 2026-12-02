@@ -14,6 +14,7 @@ import {
 } from "@nestjs/common";
 import {
   ErrorCode,
+  resolveStrongInternalApiSecret,
   SendMessageSchema,
   UuidSchema,
   WorkspaceRoleSchema,
@@ -22,13 +23,7 @@ import {
 import { ChatService } from "./chat.service.js";
 
 export function resolveInternalApiSecret(): string {
-  const secret = process.env.INTERNAL_API_SECRET;
-  if (secret && secret.length >= 16) return secret;
-  const nodeEnv = process.env.NODE_ENV ?? "development";
-  if (nodeEnv === "development" || nodeEnv === "test") {
-    return "nexushub_dev_internal_api_secret_key";
-  }
-  throw new Error("INTERNAL_API_SECRET (min 16 chars) is required outside development/test");
+  return resolveStrongInternalApiSecret();
 }
 
 function assertInternalSecret(provided: string | undefined): void {

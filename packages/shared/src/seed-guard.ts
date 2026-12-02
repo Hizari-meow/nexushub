@@ -3,7 +3,7 @@
  * trên môi trường production (tạo user với mật khẩu công khai).
  */
 export function assertSeedDemoAllowed(
-  env: NodeJS.ProcessEnv = process.env,
+  env: Record<string, string | undefined> = process.env,
   argv: string[] = process.argv.slice(2),
 ): void {
   const nodeEnv = (env.NODE_ENV ?? "").trim().toLowerCase();

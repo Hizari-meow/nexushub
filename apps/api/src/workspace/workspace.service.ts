@@ -415,7 +415,7 @@ export class WorkspaceService {
         let transferredCount = 0;
         let archivedCount = 0;
         if (ownedWikiRes.rows.length > 0) {
-          let replacementOwnerId: string | null = null;
+          let replacementOwnerId: string | null;
           if (input.transferOwnerToUserId) {
             if (input.transferOwnerToUserId === input.targetUserId) {
               throw new BadRequestException({

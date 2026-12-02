@@ -2,31 +2,17 @@ import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from "@ne
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool, type PoolClient } from "pg";
 import { assertNonBypassRlsConnection, schema, withTenantTx, type TenantDb } from "@nexushub/db";
+import { resolveRequiredDbPassword } from "@nexushub/shared";
 
 export const DB_APP_POOL = Symbol("DB_APP_POOL");
 export const DB_AUTH_POOL = Symbol("DB_AUTH_POOL");
-
-function resolvePoolPassword(envKey: string, devFallback: string, hasFullUrl: boolean): string {
-  const val = process.env[envKey];
-  if (val && val.length > 0) return val;
-  if (hasFullUrl) return "";
-  const nodeEnv = process.env.NODE_ENV ?? "development";
-  if (nodeEnv === "development" || nodeEnv === "test") {
-    return devFallback;
-  }
-  throw new Error(`Missing ${envKey} outside development/test`);
-}
 
 export function createAppPoolFromEnv(): Pool {
   const host = process.env.PG_HOST ?? "127.0.0.1";
   const port = Number(process.env.PG_PORT ?? 5436);
   const db = process.env.PG_DB ?? "nexushub";
   const user = process.env.PG_APP_USER ?? "app_rls_user";
-  const password = resolvePoolPassword(
-    "PG_APP_PASS",
-    "app_rls_dev_pass",
-    Boolean(process.env.DATABASE_APP_URL),
-  );
+  const password = resolveRequiredDbPassword("PG_APP_PASS", "app_rls_dev_pass", "DATABASE_APP_URL");
   const url =
     process.env.DATABASE_APP_URL ??
     `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port}/${db}`;
@@ -38,10 +24,10 @@ export function createAuthPoolFromEnv(): Pool {
   const port = Number(process.env.PG_PORT ?? 5436);
   const db = process.env.PG_DB ?? "nexushub";
   const user = process.env.PG_AUTH_USER ?? "auth_lookup_user";
-  const password = resolvePoolPassword(
+  const password = resolveRequiredDbPassword(
     "PG_AUTH_PASS",
     "auth_lookup_dev_pass",
-    Boolean(process.env.DATABASE_AUTH_URL),
+    "DATABASE_AUTH_URL",
   );
   const url =
     process.env.DATABASE_AUTH_URL ??

@@ -1,8 +1,10 @@
 import "reflect-metadata";
 import { createLogger, initTelemetry } from "@nexushub/observability";
+import { assertProductionSecurityConfig } from "@nexushub/shared";
 import { createApiApp } from "./bootstrap.js";
 
 async function bootstrap(): Promise<void> {
+  assertProductionSecurityConfig("api");
   const telemetry = initTelemetry("nexushub-api");
   const logger = createLogger("nexushub-api");
   const app = await createApiApp();

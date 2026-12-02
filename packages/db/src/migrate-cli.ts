@@ -1,38 +1,18 @@
+import { assertProductionSecurityConfig, resolveRequiredDbPassword } from "@nexushub/shared";
 import { Pool } from "pg";
 import { runMigrations } from "./migrate.js";
 
-const nodeEnv = process.env.NODE_ENV ?? "development";
-const isLocalDevOrTest = nodeEnv === "development" || nodeEnv === "test";
-
-function resolveCredential(envKey: string, devFallback: string, hasFullUrl: boolean): string {
-  const val = process.env[envKey];
-  if (val && val.length > 0) return val;
-  if (hasFullUrl) return "";
-  if (isLocalDevOrTest) return devFallback;
-  throw new Error(
-    `Missing required environment variable ${envKey} when NODE_ENV=${nodeEnv} (no hardcoded fallback allowed outside dev/test)`,
-  );
-}
+assertProductionSecurityConfig("migrate");
 
 const host = process.env.PG_HOST ?? "127.0.0.1";
 const port = Number(process.env.PG_PORT ?? 5436);
 const db = process.env.PG_DB ?? "nexushub";
 
-const ownerUser = process.env.PG_OWNER_USER ?? "nexushub_owner";
-const ownerPass = resolveCredential(
-  "PG_OWNER_PASS",
-  "nexushub_owner_dev_pass",
-  Boolean(process.env.DATABASE_OWNER_URL),
-);
-const ownerUrl =
-  process.env.DATABASE_OWNER_URL ??
-  `postgres://${encodeURIComponent(ownerUser)}:${encodeURIComponent(ownerPass)}@${host}:${port}/${db}`;
-
 const schemaOwnerUser = process.env.PG_SCHEMA_OWNER_USER ?? "nexushub_schema_owner";
-const schemaOwnerPass = resolveCredential(
+const schemaOwnerPass = resolveRequiredDbPassword(
   "PG_SCHEMA_OWNER_PASS",
   "nexushub_schema_dev_pass",
-  Boolean(process.env.DATABASE_MIGRATE_URL),
+  "DATABASE_MIGRATE_URL",
 );
 const schemaOwnerUrl =
   process.env.DATABASE_MIGRATE_URL ??
@@ -72,11 +52,35 @@ const alreadyBootstrapped = await canUseSchemaOwner(probeSchemaPool);
 await probeSchemaPool.end();
 
 if (!alreadyBootstrapped) {
+  const ownerUser = process.env.PG_OWNER_USER ?? "nexushub_owner";
+  const ownerPass = resolveRequiredDbPassword(
+    "PG_OWNER_PASS",
+    "nexushub_owner_dev_pass",
+    "DATABASE_OWNER_URL",
+  );
+  const ownerUrl =
+    process.env.DATABASE_OWNER_URL ??
+    `postgres://${encodeURIComponent(ownerUser)}:${encodeURIComponent(ownerPass)}@${host}:${port}/${db}`;
+
   const ownerPool = new Pool({ connectionString: ownerUrl, max: 2 });
   try {
     bootstrapApplied = await runMigrations(ownerPool, {
       filter: (filename) => BOOTSTRAP_FILES.has(filename),
     });
+
+    // Đồng bộ mật khẩu mạnh cho các role ứng dụng nếu biến môi trường production được truyền lúc khởi tạo DB mới
+    const roleCredentials: Array<[string, string | undefined]> = [
+      ["app_rls_user", process.env.PG_APP_PASS],
+      ["auth_lookup_user", process.env.PG_AUTH_PASS],
+      ["worker_system_user", process.env.PG_WORKER_PASS],
+      ["nexushub_schema_owner", process.env.PG_SCHEMA_OWNER_PASS],
+    ];
+    for (const [roleName, passVal] of roleCredentials) {
+      if (passVal && passVal.length > 0) {
+        const safeLiteral = `'${passVal.replaceAll("'", "''")}'`;
+        await ownerPool.query(`ALTER ROLE ${roleName} WITH LOGIN PASSWORD ${safeLiteral}`);
+      }
+    }
   } finally {
     await ownerPool.end();
   }

@@ -1,0 +1,40 @@
+{
+  "spikeId": "SPIKE-03B",
+  "lockedBeforeRunAt": "2026-12-02T18:53:00+07:00",
+  "immutableRule": "Written strictly BEFORE executing SPIKE-03B. Do NOT modify thresholds after observing benchmark numbers. If Meilisearch exceeds thresholds OR lands in the borderline zone, STOP and ask the user to choose.",
+  "corpus": {
+    "totalDocuments": 50000,
+    "targetWorkspaceDocuments": 45000,
+    "otherWorkspaceDocuments": 5000,
+    "mix": {
+      "MESSAGE": 34000,
+      "WIKI_PAGE": 10000,
+      "DOC": 6000
+    }
+  },
+  "aclScopeTiers": [100, 300, 500],
+  "minIterations": 3,
+  "queriesPerScopePerIteration": 120,
+  "meilisearchThresholds": {
+    "p95MaxMs": 100,
+    "p99MaxMs": 200,
+    "maxFilterOrQueryLengthErrors": 0,
+    "borderlineGuardrail": {
+      "p95BorderlineMinMs": 85,
+      "p99BorderlineMinMs": 170,
+      "actionIfExceededOrBorderline": "STOP_AND_ASK_USER"
+    }
+  },
+  "vietnameseQualitySuite": {
+    "minLabeledQueries": 50,
+    "actualLabeledQueries": 56,
+    "categories": [
+      "unaccented",
+      "d_stroke",
+      "typo_tolerance",
+      "compound_words"
+    ],
+    "queriesPerCategory": 14,
+    "passCriterion": "Expected golden target document appears in Top-5 authorized hits (rank <= 5) AND 0 unauthorized trap documents returned."
+  }
+}

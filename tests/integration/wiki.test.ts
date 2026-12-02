@@ -1448,4 +1448,222 @@ describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backli
       rlsClient.release();
     }
   });
+
+  it("enforces Yjs downgrade/revoke via periodic revalidation and Redis reconnect when ctrl:revoke pub/sub is lost", async () => {
+    const bob = await registerAndJoin("wiki-lost-ctrl-bob@acme.local", "Lost Ctrl Bob");
+
+    const openSpaceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Lost Ctrl Open Space",
+        aclMode: "WORKSPACE",
+      })
+    ).data.id;
+    const restrictedSpaceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Lost Ctrl Restricted Space",
+        aclMode: "RESTRICTED",
+      })
+    ).data.id;
+    await apiJson(
+      ownerJwt,
+      "PUT",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${restrictedSpaceId}/members`,
+      { userId: bob.userId, role: "EDITOR" },
+    );
+
+    const archivedTargetId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: openSpaceId,
+        title: "Lost Ctrl Archive Page",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+    const revokedTargetId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: restrictedSpaceId,
+        title: "Lost Ctrl Space Member Page",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+
+    const connectDocWs = async (gwBase: string, jwt: string, docId: string) => {
+      const tk = (await apiJson<{ ticket: string }>(jwt, "POST", `/api/v1/ws-ticket`)).data.ticket;
+      const ws = new WsClient(`${gwBase}/ws/docs/${docId}?ticket=${encodeURIComponent(tk)}`, {
+        headers: { Origin: allowedOrigin },
+      });
+      const ctrls: Array<{ kind: string; newRole?: DocRole }> = [];
+      let resolveClose!: (v: { code: number }) => void;
+      const closedPromise = new Promise<{ code: number }>((res) => {
+        resolveClose = res;
+      });
+      ws.on("close", (code) => resolveClose({ code }));
+
+      await new Promise<void>((resolve, reject) => {
+        const yd = new Y.Doc();
+        ws.on("error", reject);
+        ws.on("message", (raw) => {
+          const dec = decoding.createDecoder(new Uint8Array(Buffer.from(raw as Buffer)));
+          const t = decoding.readVarUint(dec);
+          if (t === DOC_MSG_SYNC) {
+            const enc = encoding.createEncoder();
+            encoding.writeVarUint(enc, DOC_MSG_SYNC);
+            syncProtocol.readSyncMessage(dec, enc, yd, "gw");
+            if (encoding.length(enc) > 1) ws.send(encoding.toUint8Array(enc));
+            resolve();
+          } else if (t === DOC_MSG_CTRL) {
+            ctrls.push(
+              JSON.parse(decoding.readVarString(dec)) as { kind: string; newRole?: DocRole },
+            );
+          } else if (t === DOC_MSG_ACK) {
+            // ack ignored
+          }
+        });
+      });
+      return { ws, ctrls, closedPromise };
+    };
+
+    // 1. Chứng minh vòng kiểm tra lại quyền định kỳ (mặc định 30s, rút xuống 250ms trong test) hạ/ngắt quyền khi mất ctrl:revoke
+    const periodicRedis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const periodicSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const periodicGw = createGatewayServer({
+      gwId: "test-gd6-periodic-gw",
+      redis: periodicRedis,
+      redisSub: periodicSub,
+      logger: createLogger("test-gd6-periodic-gw"),
+      metrics: createServiceMetrics("test-gd6-periodic-gw"),
+      internalApiUrl: apiBaseUrl,
+      internalApiSecret: resolveInternalApiSecret(),
+      allowedOrigins: [allowedOrigin],
+      heartbeatIntervalMs: 60_000,
+      channelRevalidateIntervalMs: 250,
+    });
+    await new Promise<void>((r) => periodicGw.server.listen(0, "127.0.0.1", r));
+    const periodicUrl = `ws://127.0.0.1:${(periodicGw.server.address() as AddressInfo).port}`;
+
+    try {
+      const sArch = await connectDocWs(periodicUrl, bob.jwt, archivedTargetId);
+      const sRev = await connectDocWs(periodicUrl, bob.jwt, revokedTargetId);
+
+      // Giả lập mất kênh pub/sub ctrl:revoke trên Gateway này trước khi API đổi trạng thái/ACL
+      await periodicSub.unsubscribe(`ws:${wsId}:ctrl`);
+
+      // (a) Archive trang -> ctrl:revoke bị mất, vòng kiểm tra định kỳ vẫn hạ Bob xuống VIEWER và chặn ghi Yjs
+      await apiJson(
+        ownerJwt,
+        "POST",
+        `/api/v1/workspaces/${wsId}/wiki/pages/${archivedTargetId}/archive`,
+      );
+      await waitForCondition(
+        () => sArch.ctrls.some((c) => c.kind === "DOC_ROLE_CHANGED" && c.newRole === "VIEWER"),
+        3000,
+      );
+
+      // Thử gửi update Yjs sau khi đã bị hạ xuống VIEWER -> bị đóng 4003
+      const blockedDoc = new Y.Doc();
+      blockedDoc
+        .getXmlFragment("default")
+        .insert(0, [new Y.XmlText("Write after periodic downgrade")]);
+      const enc = encoding.createEncoder();
+      encoding.writeVarUint(enc, DOC_MSG_SYNC);
+      syncProtocol.writeUpdate(enc, Y.encodeStateAsUpdate(blockedDoc));
+      sArch.ws.send(encoding.toUint8Array(enc));
+      const archClosed = await Promise.race([
+        sArch.closedPromise,
+        new Promise<never>((_, rej) =>
+          setTimeout(() => rej(new Error("Archive write close timeout")), 2000),
+        ),
+      ]);
+      expect(archClosed.code).toBe(4003);
+
+      // (b) Gỡ quyền Space RESTRICTED -> ctrl:revoke bị mất, vòng kiểm tra định kỳ vẫn đóng 4003 DOC_ACCESS_REVOKED
+      await apiJson(
+        ownerJwt,
+        "DELETE",
+        `/api/v1/workspaces/${wsId}/wiki/spaces/${restrictedSpaceId}/members/${bob.userId}`,
+      );
+      const revClosed = await Promise.race([
+        sRev.closedPromise,
+        new Promise<never>((_, rej) =>
+          setTimeout(() => rej(new Error("Periodic revoke close timeout")), 3000),
+        ),
+      ]);
+      expect(revClosed.code).toBe(4003);
+    } finally {
+      await periodicGw.close();
+      await periodicSub.quit().catch(() => undefined);
+      await periodicRedis.quit().catch(() => undefined);
+    }
+
+    // Khôi phục lại quyền & trạng thái để test kịch bản 2 (Redis reconnect với timer dài 10 phút)
+    await apiJson(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${archivedTargetId}/unarchive`,
+    );
+    await apiJson(
+      ownerJwt,
+      "PUT",
+      `/api/v1/workspaces/${wsId}/wiki/spaces/${restrictedSpaceId}/members`,
+      { userId: bob.userId, role: "EDITOR" },
+    );
+
+    const reconnRedis = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    const reconnSub = new Redis({ host: redisEnv.host, port: redisEnv.port });
+    reconnSub.on("error", () => undefined);
+    const reconnGw = createGatewayServer({
+      gwId: "test-gd6-reconn-gw",
+      redis: reconnRedis,
+      redisSub: reconnSub,
+      logger: createLogger("test-gd6-reconn-gw"),
+      metrics: createServiceMetrics("test-gd6-reconn-gw"),
+      internalApiUrl: apiBaseUrl,
+      internalApiSecret: resolveInternalApiSecret(),
+      allowedOrigins: [allowedOrigin],
+      heartbeatIntervalMs: 60_000,
+      channelRevalidateIntervalMs: 600_000,
+    });
+    await new Promise<void>((r) => reconnGw.server.listen(0, "127.0.0.1", r));
+    const reconnUrl = `ws://127.0.0.1:${(reconnGw.server.address() as AddressInfo).port}`;
+
+    try {
+      const sArch2 = await connectDocWs(reconnUrl, bob.jwt, archivedTargetId);
+      const sRev2 = await connectDocWs(reconnUrl, bob.jwt, revokedTargetId);
+
+      // Ngắt kết nối Redis subscriber tạm thời -> mọi ctrl:revoke lúc này đều bị rớt
+      await new Promise<void>((resolve) => {
+        reconnSub.once("close", () => resolve());
+        reconnSub.disconnect(false);
+      });
+
+      await apiJson(
+        ownerJwt,
+        "POST",
+        `/api/v1/workspaces/${wsId}/wiki/pages/${archivedTargetId}/archive`,
+      );
+      await apiJson(
+        ownerJwt,
+        "DELETE",
+        `/api/v1/workspaces/${wsId}/wiki/spaces/${restrictedSpaceId}/members/${bob.userId}`,
+      );
+
+      // Kết nối lại Redis -> hook "ready" của Gateway tự rà soát lại quyền ngay lập tức
+      await reconnSub.connect();
+      await waitForCondition(
+        () => sArch2.ctrls.some((c) => c.kind === "DOC_ROLE_CHANGED" && c.newRole === "VIEWER"),
+        3000,
+      );
+      const revClosed2 = await Promise.race([
+        sRev2.closedPromise,
+        new Promise<never>((_, rej) =>
+          setTimeout(() => rej(new Error("Reconnect revoke timeout")), 3000),
+        ),
+      ]);
+      expect(revClosed2.code).toBe(4003);
+      sArch2.ws.close();
+    } finally {
+      await reconnGw.close();
+      await reconnSub.quit().catch(() => undefined);
+      await reconnRedis.quit().catch(() => undefined);
+    }
+  });
 });

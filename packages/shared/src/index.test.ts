@@ -1,6 +1,9 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
+  assertSeedDemoAllowed,
   ChannelReorderBuffer,
   createWsHeartbeatWatchdog,
   CreateChannelSchema,
@@ -242,5 +245,45 @@ describe("@nexushub/shared constants and schemas", () => {
         new Uint8Array([1]),
       ),
     ).toBe("unsafe_attr:onerror");
+  });
+
+  it("refuses seed:demo when NODE_ENV=production unless explicit opt-in flag & confirmation env are set", () => {
+    expect(() => assertSeedDemoAllowed({ NODE_ENV: "development" }, [])).not.toThrow();
+    expect(() => assertSeedDemoAllowed({ NODE_ENV: "production" }, [])).toThrow(/REFUSED/);
+    expect(() =>
+      assertSeedDemoAllowed({ NODE_ENV: "production" }, ["--allow-production-demo-seed"]),
+    ).toThrow(/REFUSED/);
+    expect(() =>
+      assertSeedDemoAllowed(
+        {
+          NODE_ENV: "production",
+          ALLOW_DEMO_SEED_IN_PRODUCTION: "YES_CREATE_DEMO_USERS",
+        },
+        ["--allow-production-demo-seed"],
+      ),
+    ).not.toThrow();
+
+    // Kiểm tra script scripts/seed-demo.ts thực sự thoát khác 0 ngay tức thì khi NODE_ENV=production
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..", "..");
+    let exitStatus = 0;
+    let stderrOutput = "";
+    try {
+      execFileSync(
+        process.execPath,
+        ["--experimental-strip-types", path.join(repoRoot, "scripts/seed-demo.ts")],
+        {
+          cwd: repoRoot,
+          env: { ...process.env, NODE_ENV: "production" },
+          encoding: "utf8",
+          stdio: "pipe",
+        },
+      );
+    } catch (err) {
+      const e = err as { status?: number; stderr?: string };
+      exitStatus = e.status ?? 1;
+      stderrOutput = e.stderr ?? "";
+    }
+    expect(exitStatus).not.toBe(0);
+    expect(stderrOutput).toContain("REFUSED");
   });
 });

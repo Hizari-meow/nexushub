@@ -310,3 +310,4 @@ export {
   sanitizeRenderDocHref,
   type YjsDecodedStructLike,
 } from "./doc-sanitize.js";
+export * from "./seed-guard.js";

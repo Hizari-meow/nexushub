@@ -58,7 +58,8 @@ pnpm dev:web
 ```
 
 - Truy cập Web UI tại `http://127.0.0.1:3005/login`.
-- **Tài khoản Demo tạo sẵn bởi `pnpm seed:demo` (`workspace: nexushub-demo`):**
+- **Cảnh báo bảo mật (`seed:demo`):** Lệnh `pnpm seed:demo` tạo 2 tài khoản mật khẩu demo công khai và **tự động từ chối chạy khi `NODE_ENV=production`** (trừ khi truyền tường minh cả cờ `--allow-production-demo-seed` và `ALLOW_DEMO_SEED_IN_PRODUCTION=YES_CREATE_DEMO_USERS` cho môi trường staging thử nghiệm). Trên production thật, **tuyệt đối không dùng `seed:demo`** — hãy dùng `scripts/bootstrap-admin.ts` để tạo tài khoản quản trị và workspace đầu tiên.
+- **Tài khoản Demo tạo sẵn cục bộ bởi `pnpm seed:demo` (`workspace: nexushub-demo`):**
   - **Owner:** `alice.demo@nexushub.local` / `nexushub demo passphrase`
   - **Member:** `bob.demo@nexushub.local` / `nexushub demo passphrase`
 

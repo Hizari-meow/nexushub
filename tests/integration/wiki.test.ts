@@ -752,4 +752,361 @@ describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backli
     ]);
     expect(closed.code).toBe(4003);
   });
+
+  it("enforces exhaustive authz matrix across all Wiki entry points (REST docs, WS, versions, backlinks, spaces/tree)", async () => {
+    const author = await registerAndJoin("wiki-matrix-author@acme.local", "Matrix Author");
+    const wsAdmin = await registerAndJoin(
+      "wiki-matrix-admin@acme.local",
+      "Matrix WS Admin",
+      "ADMIN",
+    );
+    const outsiderMember = await registerAndJoin(
+      "wiki-matrix-outsider@acme.local",
+      "Matrix Outsider Member",
+    );
+    const revocableMember = await registerAndJoin(
+      "wiki-matrix-revoked@acme.local",
+      "Matrix Revoked Member",
+    );
+    const ungrantedGuest = await registerAndJoin(
+      "wiki-matrix-guest@acme.local",
+      "Matrix Ungranted Guest",
+      "GUEST",
+      [],
+    );
+
+    const openSpaceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Matrix Open Space",
+        aclMode: "WORKSPACE",
+      })
+    ).data.id;
+
+    const restrictedSpaceId = (
+      await apiJson<{ id: string }>(author.jwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Matrix Restricted Space",
+        aclMode: "RESTRICTED",
+      })
+    ).data.id;
+
+    // 1. Tạo trang PUBLISHED + DRAFT trong RESTRICTED space và trang ARCHIVED trong OPEN space
+    const restrictedPubId = (
+      await apiJson<{ id: string }>(author.jwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: restrictedSpaceId,
+        title: "Secret Restricted Page",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+    const restrictedDraftId = (
+      await apiJson<{ id: string }>(author.jwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: restrictedSpaceId,
+        title: "Secret Restricted Draft",
+        status: "DRAFT",
+      })
+    ).data.id;
+
+    const openDraftId = (
+      await apiJson<{ id: string }>(author.jwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: openSpaceId,
+        title: "Open Space Author Draft",
+        status: "DRAFT",
+      })
+    ).data.id;
+
+    const openArchivedId = (
+      await apiJson<{ id: string }>(author.jwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+        spaceId: openSpaceId,
+        title: "Open Space Archived Page",
+        status: "PUBLISHED",
+      })
+    ).data.id;
+
+    // Tạo named version + backlink trên openArchivedId trước khi archive
+    const archVer = (
+      await apiJson<{ id: string }>(
+        author.jwt,
+        "POST",
+        `/api/v1/workspaces/${wsId}/docs/${openArchivedId}/versions`,
+        { name: "Before Archive v1" },
+      )
+    ).data;
+    const archVerRes = await apiJson(
+      author.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/docs/${openArchivedId}/versions/${archVer.id}`,
+    );
+    expect(archVerRes.status).toBe(200);
+
+    const secretVer = (
+      await apiJson<{ id: string }>(
+        author.jwt,
+        "POST",
+        `/api/v1/workspaces/${wsId}/docs/${restrictedPubId}/versions`,
+        { name: "Restricted v1" },
+      )
+    ).data;
+
+    // Backlink từ restrictedPubId -> openArchivedId
+    await apiJson(
+      author.jwt,
+      "PUT",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${restrictedPubId}/links`,
+      {
+        targetDocumentIds: [openArchivedId],
+      },
+    );
+
+    await apiJson(
+      author.jwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${openArchivedId}/archive`,
+    );
+
+    const openWsAndAwaitClose = async (jwt: string, docId: string): Promise<number> => {
+      const tkRes = await apiJson<{ ticket?: string }>(jwt, "POST", `/api/v1/ws-ticket`);
+      if (tkRes.status !== 200 || !tkRes.data.ticket) {
+        return tkRes.status;
+      }
+      const ws = new WsClient(
+        `${gwUrl}/ws/docs/${docId}?ticket=${encodeURIComponent(tkRes.data.ticket)}`,
+        {
+          headers: { Origin: allowedOrigin },
+        },
+      );
+      return new Promise<number>((resolve) => {
+        ws.on("close", (code) => resolve(code));
+        ws.on("error", () => resolve(4003));
+      });
+    };
+
+    const assertAllEntryPointsRejected = async (
+      jwt: string,
+      pageId: string,
+      spaceId: string,
+      versionId: string,
+      expectedHttpStatus: number,
+      opts?: { expectAclForbidden?: boolean },
+    ) => {
+      const docGet = await apiJson(jwt, "GET", `/api/v1/workspaces/${wsId}/docs/${pageId}`);
+      expect(docGet.status).toBe(expectedHttpStatus);
+
+      const docAcl = await apiJson(jwt, "PUT", `/api/v1/workspaces/${wsId}/docs/${pageId}/acls`, {
+        userId: outsiderMember.userId,
+        role: "EDITOR",
+      });
+      expect(docAcl.status).toBe(
+        expectedHttpStatus === 401 ? 401 : opts?.expectAclForbidden ? 403 : expectedHttpStatus,
+      );
+
+      const pageGet = await apiJson(jwt, "GET", `/api/v1/workspaces/${wsId}/wiki/pages/${pageId}`);
+      expect(pageGet.status).toBe(expectedHttpStatus);
+
+      const verList = await apiJson(
+        jwt,
+        "GET",
+        `/api/v1/workspaces/${wsId}/docs/${pageId}/versions`,
+      );
+      expect(verList.status).toBe(expectedHttpStatus);
+
+      const verPreview = await apiJson(
+        jwt,
+        "GET",
+        `/api/v1/workspaces/${wsId}/docs/${pageId}/versions/${versionId}`,
+      );
+      expect(verPreview.status).toBe(expectedHttpStatus);
+
+      const verRestore = await apiJson(
+        jwt,
+        "POST",
+        `/api/v1/workspaces/${wsId}/docs/${pageId}/versions/${versionId}/restore`,
+      );
+      expect(verRestore.status).toBe(expectedHttpStatus);
+
+      const backlinks = await apiJson(
+        jwt,
+        "GET",
+        `/api/v1/workspaces/${wsId}/wiki/pages/${pageId}/backlinks`,
+      );
+      expect(backlinks.status).toBe(expectedHttpStatus);
+
+      const treeRes = await apiJson<{ items?: Array<{ id: string }> }>(
+        jwt,
+        "GET",
+        `/api/v1/workspaces/${wsId}/wiki/spaces/${spaceId}/tree?includeArchived=true`,
+      );
+      if (treeRes.status === 200) {
+        expect((treeRes.data.items ?? []).some((n) => n.id === pageId)).toBe(false);
+      } else {
+        expect(treeRes.status).toBe(expectedHttpStatus);
+      }
+
+      const wsCode = await openWsAndAwaitClose(jwt, pageId);
+      expect(wsCode === 4003 || wsCode === 401).toBe(true);
+    };
+
+    // 2. Outsider ngoài RESTRICTED space (kể cả MEMBER và ADMIN không thuộc space) -> 404 / WS 4003
+    for (const outsiderJwt of [outsiderMember.jwt, wsAdmin.jwt]) {
+      const spacesRes = await apiJson<{ items: Array<{ id: string }> }>(
+        outsiderJwt,
+        "GET",
+        `/api/v1/workspaces/${wsId}/wiki/spaces`,
+      );
+      expect(spacesRes.status).toBe(200);
+      expect(spacesRes.data.items.some((s) => s.id === restrictedSpaceId)).toBe(false);
+
+      await assertAllEntryPointsRejected(
+        outsiderJwt,
+        restrictedPubId,
+        restrictedSpaceId,
+        secretVer.id,
+        404,
+      );
+      await assertAllEntryPointsRejected(
+        outsiderJwt,
+        restrictedDraftId,
+        restrictedSpaceId,
+        secretVer.id,
+        404,
+      );
+    }
+
+    // 3. Guest chưa được cấp grant -> không thấy space, 404 mọi đường vào (kể cả khi biết docId)
+    const guestSpaces = await apiJson<{ items: Array<{ id: string }> }>(
+      ungrantedGuest.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/spaces`,
+    );
+    expect(guestSpaces.status).toBe(200);
+    expect(guestSpaces.data.items).toHaveLength(0);
+    await assertAllEntryPointsRejected(
+      ungrantedGuest.jwt,
+      restrictedPubId,
+      restrictedSpaceId,
+      secretVer.id,
+      404,
+      { expectAclForbidden: true },
+    );
+    await assertAllEntryPointsRejected(
+      ungrantedGuest.jwt,
+      openArchivedId,
+      openSpaceId,
+      archVer.id,
+      404,
+      { expectAclForbidden: true },
+    );
+
+    // 4. Thành viên khác không phải tác giả/admin trên trang DRAFT trong OPEN space -> 404 mọi nơi
+    await assertAllEntryPointsRejected(
+      outsiderMember.jwt,
+      openDraftId,
+      openSpaceId,
+      archVer.id,
+      404,
+    );
+
+    // 5. Trang ARCHIVED: thành viên có quyền đọc xem được GET/preview/backlinks dạng VIEWER (chỉ đọc), bị từ chối MỌI ghi
+    const archDocView = await apiJson<{ myRole: string }>(
+      outsiderMember.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/docs/${openArchivedId}`,
+    );
+    expect(archDocView.status).toBe(200);
+    expect(archDocView.data.myRole).toBe("VIEWER");
+
+    const archPageView = await apiJson<{ myRole: string; status: string }>(
+      outsiderMember.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${openArchivedId}`,
+    );
+    expect(archPageView.status).toBe(200);
+    expect(archPageView.data.myRole).toBe("VIEWER");
+    expect(archPageView.data.status).toBe("ARCHIVED");
+
+    expect(
+      (
+        await apiJson(
+          outsiderMember.jwt,
+          "GET",
+          `/api/v1/workspaces/${wsId}/docs/${openArchivedId}/versions/${archVer.id}`,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await apiJson(
+          outsiderMember.jwt,
+          "GET",
+          `/api/v1/workspaces/${wsId}/wiki/pages/${openArchivedId}/backlinks`,
+        )
+      ).status,
+    ).toBe(200);
+
+    // Ghi đều bị chặn 403 trên trang ARCHIVED (kể cả workspace admin thử gọi route /docs/:id hoặc restore)
+    expect(
+      (
+        await apiJson(
+          outsiderMember.jwt,
+          "POST",
+          `/api/v1/workspaces/${wsId}/docs/${openArchivedId}/versions`,
+          { name: "Blocked v2" },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(
+          author.jwt,
+          "POST",
+          `/api/v1/workspaces/${wsId}/docs/${openArchivedId}/versions/${archVer.id}/restore`,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(
+          wsAdmin.jwt,
+          "PUT",
+          `/api/v1/workspaces/${wsId}/docs/${openArchivedId}/acls`,
+          { userId: outsiderMember.userId, role: "EDITOR" },
+        )
+      ).status,
+    ).toBe(403);
+
+    // WS gửi Yjs update vào trang ARCHIVED bị đóng 4003 FORBIDDEN_WRITE
+    const archTk = (await apiJson<{ ticket: string }>(author.jwt, "POST", `/api/v1/ws-ticket`)).data
+      .ticket;
+    const archWs = new WsClient(
+      `${gwUrl}/ws/docs/${openArchivedId}?ticket=${encodeURIComponent(archTk)}`,
+      { headers: { Origin: allowedOrigin } },
+    );
+    const archWriteClose = await new Promise<number>((resolve, reject) => {
+      const yd = new Y.Doc();
+      yd.getXmlFragment("default").insert(0, [new Y.XmlText("Illegal edit on archived")]);
+      archWs.on("open", () => {
+        const enc = encoding.createEncoder();
+        encoding.writeVarUint(enc, DOC_MSG_SYNC);
+        syncProtocol.writeUpdate(enc, Y.encodeStateAsUpdate(yd));
+        archWs.send(encoding.toUint8Array(enc));
+      });
+      archWs.on("close", (code) => resolve(code));
+      archWs.on("error", reject);
+    });
+    expect(archWriteClose).toBe(4003);
+
+    // 6. Thành viên bị thu hồi khỏi workspace -> bị từ chối 401 ở mọi API + không lấy được ws-ticket
+    const revokeRes = await apiJson(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/members/${revocableMember.userId}/revoke`,
+      {},
+    );
+    expect(revokeRes.status).toBe(200);
+    await assertAllEntryPointsRejected(
+      revocableMember.jwt,
+      openArchivedId,
+      openSpaceId,
+      archVer.id,
+      401,
+    );
+  });
 });

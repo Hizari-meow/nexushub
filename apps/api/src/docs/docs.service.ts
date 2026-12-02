@@ -151,7 +151,12 @@ export function computeEffectiveDocRoleFromRow(input: {
       if (input.ownerId === input.userId) return "OWNER";
       if (input.explicitRole) return input.explicitRole;
       if (input.spaceMemberRole === "ADMIN") return "OWNER";
-      if (input.wsRole === "OWNER" || input.wsRole === "ADMIN") return "OWNER";
+      if (
+        input.spaceAclMode !== "RESTRICTED" &&
+        (input.wsRole === "OWNER" || input.wsRole === "ADMIN")
+      ) {
+        return "OWNER";
+      }
       return "NONE";
     }
 
@@ -614,6 +619,12 @@ export class DocsService {
           message: "Không tìm thấy tài liệu",
         });
       }
+      if (doc.wikiStatus === "ARCHIVED") {
+        throw new ForbiddenException({
+          code: ErrorCode.FORBIDDEN,
+          message: "Trang wiki đã lưu trữ ở chế độ chỉ đọc",
+        });
+      }
       if (role !== "OWNER" && input.actorWsRole !== "OWNER" && input.actorWsRole !== "ADMIN") {
         throw new ForbiddenException({
           code: ErrorCode.FORBIDDEN,
@@ -661,6 +672,12 @@ export class DocsService {
         throw new NotFoundException({
           code: ErrorCode.NOT_FOUND,
           message: "Không tìm thấy tài liệu",
+        });
+      }
+      if (doc.wikiStatus === "ARCHIVED") {
+        throw new ForbiddenException({
+          code: ErrorCode.FORBIDDEN,
+          message: "Trang wiki đã lưu trữ ở chế độ chỉ đọc",
         });
       }
       if (

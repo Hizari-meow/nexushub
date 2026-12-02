@@ -708,6 +708,12 @@ export class DocsService {
           message: "Thành viên không hoạt động trong workspace",
         });
       }
+      if (input.role === "OWNER" && targetWs.role === "GUEST") {
+        throw new BadRequestException({
+          code: ErrorCode.VALIDATION_ERROR,
+          message: "Khách mời (Guest) không thể được gán quyền chủ sở hữu tài liệu",
+        });
+      }
 
       if (input.role === "NONE") {
         await client.query(

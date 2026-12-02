@@ -895,6 +895,27 @@ export class WikiService {
     });
   }
 
+  private async assertEligibleWikiOwnerTx(
+    client: PoolClient,
+    workspaceId: string,
+    userId: string,
+  ): Promise<void> {
+    const res = await client.query<{ status: string; role: WorkspaceRole }>(
+      `SELECT status, role
+       FROM workspace_memberships
+       WHERE workspace_id = $1 AND user_id = $2
+       LIMIT 1`,
+      [workspaceId, userId],
+    );
+    const member = res.rows[0];
+    if (!member || member.status !== "ACTIVE" || member.role === "GUEST") {
+      throw new BadRequestException({
+        code: ErrorCode.VALIDATION_ERROR,
+        message: "Chủ sở hữu trang wiki phải là thành viên hoạt động (không phải khách mời)",
+      });
+    }
+  }
+
   async createPage(input: {
     workspaceId: string;
     spaceId: string;
@@ -924,16 +945,7 @@ export class WikiService {
         });
       }
 
-      const ownerCheck = await client.query<{ status: string }>(
-        `SELECT status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
-        [input.workspaceId, targetOwnerId],
-      );
-      if (!ownerCheck.rows[0] || ownerCheck.rows[0].status !== "ACTIVE") {
-        throw new BadRequestException({
-          code: ErrorCode.VALIDATION_ERROR,
-          message: "Chủ sở hữu trang wiki phải là thành viên đang hoạt động",
-        });
-      }
+      await this.assertEligibleWikiOwnerTx(client, input.workspaceId, targetOwnerId);
 
       const parentId = input.parentDocumentId ?? null;
       if (parentId) {
@@ -1502,16 +1514,7 @@ export class WikiService {
       }
 
       if (input.ownerId) {
-        const mRes = await client.query<{ status: string }>(
-          `SELECT status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
-          [input.workspaceId, input.ownerId],
-        );
-        if (!mRes.rows[0] || mRes.rows[0].status !== "ACTIVE") {
-          throw new BadRequestException({
-            code: ErrorCode.VALIDATION_ERROR,
-            message: "Chủ sở hữu mới không phải thành viên đang hoạt động",
-          });
-        }
+        await this.assertEligibleWikiOwnerTx(client, input.workspaceId, input.ownerId);
       }
 
       await client.query(
@@ -2016,17 +2019,7 @@ export class WikiService {
     }
 
     return this.dbService.withTenant(input.workspaceId, async ({ client }) => {
-      const targetCheck = await client.query<{ status: string; role: WorkspaceRole }>(
-        `SELECT status, role FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
-        [input.workspaceId, input.toUserId],
-      );
-      const targetMember = targetCheck.rows[0];
-      if (!targetMember || targetMember.status !== "ACTIVE" || targetMember.role === "GUEST") {
-        throw new BadRequestException({
-          code: ErrorCode.VALIDATION_ERROR,
-          message: "Chủ sở hữu mới phải là thành viên hoạt động (không phải khách mời)",
-        });
-      }
+      await this.assertEligibleWikiOwnerTx(client, input.workspaceId, input.toUserId);
 
       const upd =
         input.pageIds && input.pageIds.length > 0

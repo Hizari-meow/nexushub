@@ -1109,4 +1109,200 @@ describe("GD4b Wiki Integration — Spaces, Tree Lifecycle, Stale Worker, Backli
       401,
     );
   });
+
+  it("handles owner removal fallbacks (transfers to Workspace OWNER first, archives on single-member workspace, rejects Guest owner in API & DB, 200+ pages + audit)", async () => {
+    const guestUser = await registerAndJoin(
+      "wiki-fallback-guest@acme.local",
+      "Fallback Guest",
+      "GUEST",
+      [],
+    );
+    const adminActor = await registerAndJoin(
+      "wiki-fallback-admin1@acme.local",
+      "Revoking Admin",
+      "ADMIN",
+    );
+    const targetAdmin = await registerAndJoin(
+      "wiki-fallback-admin2@acme.local",
+      "Departing Admin",
+      "ADMIN",
+    );
+
+    const fbSpaceId = (
+      await apiJson<{ id: string }>(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/spaces`, {
+        name: "Owner Fallback Space",
+        aclMode: "WORKSPACE",
+      })
+    ).data.id;
+
+    // 1. Cấm GUEST làm owner ở cả API (create/update/transfer/revoke) và PostgreSQL trigger
+    const guestCreate = await apiJson(ownerJwt, "POST", `/api/v1/workspaces/${wsId}/wiki/pages`, {
+      spaceId: fbSpaceId,
+      title: "Guest Owned Illegal",
+      status: "PUBLISHED",
+      ownerId: guestUser.userId,
+    });
+    expect(guestCreate.status).toBe(400);
+
+    const samplePageId = (
+      await apiJson<{ id: string }>(
+        targetAdmin.jwt,
+        "POST",
+        `/api/v1/workspaces/${wsId}/wiki/pages`,
+        { spaceId: fbSpaceId, title: "Target Admin Owned Page", status: "PUBLISHED" },
+      )
+    ).data.id;
+
+    const guestPatch = await apiJson(
+      ownerJwt,
+      "PATCH",
+      `/api/v1/workspaces/${wsId}/wiki/pages/${samplePageId}`,
+      { ownerId: guestUser.userId },
+    );
+    expect(guestPatch.status).toBe(400);
+
+    const guestTransfer = await apiJson(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/wiki/transfer-ownership`,
+      { fromUserId: targetAdmin.userId, toUserId: guestUser.userId },
+    );
+    expect(guestTransfer.status).toBe(400);
+
+    const guestRevokeTarget = await apiJson(
+      ownerJwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/members/${targetAdmin.userId}/revoke`,
+      { transferOwnerToUserId: guestUser.userId },
+    );
+    expect(guestRevokeTarget.status).toBe(400);
+
+    // Ràng buộc DB từ chối trực tiếp UPDATE owner_id sang GUEST
+    await expect(
+      pgEnv.ownerPool.query(`UPDATE documents SET owner_id = $1 WHERE id = $2`, [
+        guestUser.userId,
+        samplePageId,
+      ]),
+    ).rejects.toThrow(/WIKI_OWNER_CANNOT_BE_GUEST|23514/);
+
+    // 2. Khi adminActor gỡ targetAdmin mà KHÔNG chỉ định transferOwnerToUserId -> ưu tiên chuyển cho Workspace OWNER (không phải adminActor!)
+    const autoTransferRes = await apiJson<{
+      transferredWikiPageCount: number;
+      archivedWikiPageCount: number;
+    }>(
+      adminActor.jwt,
+      "POST",
+      `/api/v1/workspaces/${wsId}/members/${targetAdmin.userId}/revoke`,
+      {},
+    );
+    expect(autoTransferRes.status).toBe(200);
+    expect(autoTransferRes.data.transferredWikiPageCount).toBeGreaterThanOrEqual(1);
+    expect(autoTransferRes.data.archivedWikiPageCount).toBe(0);
+
+    const transferredDoc = await pgEnv.ownerPool.query<{ owner_id: string }>(
+      `SELECT owner_id FROM documents WHERE id = $1`,
+      [samplePageId],
+    );
+    expect(transferredDoc.rows[0]?.owner_id).toBe(ownerId);
+
+    const transferAudit = await pgEnv.ownerPool.query<{ metadata: { toUserId: string } }>(
+      `SELECT metadata FROM audit_logs
+       WHERE workspace_id = $1 AND resource_id = $2 AND action = 'WIKI_OWNERSHIP_AUTO_TRANSFERRED'
+       ORDER BY created_at DESC LIMIT 1`,
+      [wsId, targetAdmin.userId],
+    );
+    expect(transferAudit.rows[0]?.metadata.toUserId).toBe(ownerId);
+
+    // 3. Workspace chỉ có MỘT thành viên (+1 Guest không đủ điều kiện) với 215 trang PUBLISHED -> rời workspace đưa về ARCHIVED + ghi audit
+    const soloUserRes = await (
+      await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "solo-wiki-owner@acme.local",
+          password: "solo owner strong passphrase",
+          displayName: "Solo Owner",
+        }),
+      })
+    ).json();
+    const soloWsRes = await apiJson<{ workspace: { id: string }; accessToken: string }>(
+      (soloUserRes as { accessToken: string }).accessToken,
+      "POST",
+      "/api/v1/workspaces",
+      { name: "Solo Wiki Workspace", slug: `solo-wiki-${Date.now()}` },
+    );
+    expect(soloWsRes.status).toBe(201);
+    const soloWsId = soloWsRes.data.workspace.id;
+    const soloJwt = soloWsRes.data.accessToken;
+    const soloOwnerId = (soloUserRes as { user: { id: string } }).user.id;
+
+    // Tạo thêm 1 Guest trong solo workspace để chứng minh Guest bị bỏ qua làm người nhận
+    const guestInSoloReg = (await (
+      await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "solo-guest@acme.local",
+          password: "solo guest strong passphrase",
+          displayName: "Solo Guest",
+        }),
+      })
+    ).json()) as { accessToken: string; user: { id: string } };
+    const soloInv = (
+      await apiJson<{ token: string }>(soloJwt, "POST", `/api/v1/workspaces/${soloWsId}/invites`, {
+        role: "GUEST",
+        scopedResourceGrants: { channelIds: [], docIds: [], wikiSpaceIds: [] },
+      })
+    ).data;
+    await apiJson(guestInSoloReg.accessToken, "POST", "/api/v1/invites/accept", {
+      token: soloInv.token,
+    });
+
+    const soloSpaceId = (
+      await apiJson<{ id: string }>(soloJwt, "POST", `/api/v1/workspaces/${soloWsId}/wiki/spaces`, {
+        name: "Solo Knowledge",
+        aclMode: "WORKSPACE",
+      })
+    ).data.id;
+
+    const soloPageIds = Array.from({ length: 215 }, () => crypto.randomUUID());
+    await pgEnv.ownerPool.query(
+      `INSERT INTO documents (id, workspace_id, title, type, owner_id, acl_mode, default_role)
+       SELECT id, $1, 'Solo Bulk Page ' || ord, 'WIKI_PAGE', $2, 'INHERIT_SPACE', 'EDITOR'
+       FROM unnest($3::uuid[]) WITH ORDINALITY AS t(id, ord)`,
+      [soloWsId, soloOwnerId, soloPageIds],
+    );
+    await pgEnv.ownerPool.query(
+      `INSERT INTO wiki_pages (document_id, workspace_id, space_id, sort_order, status, published_at, verified_at, verified_by, verify_due_at)
+       SELECT id, $1, $3, ord::int, 'PUBLISHED', now(), now(), $2, now() + interval '30 days'
+       FROM unnest($4::uuid[]) WITH ORDINALITY AS t(id, ord)`,
+      [soloWsId, soloOwnerId, soloSpaceId, soloPageIds],
+    );
+
+    const leaveRes = await apiJson<{
+      status: string;
+      transferredWikiPageCount: number;
+      archivedWikiPageCount: number;
+    }>(soloJwt, "POST", `/api/v1/workspaces/${soloWsId}/leave`, {});
+    expect(leaveRes.status).toBe(200);
+    expect(leaveRes.data.transferredWikiPageCount).toBe(0);
+    expect(leaveRes.data.archivedWikiPageCount).toBe(215);
+
+    const remainingPub = await pgEnv.ownerPool.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM wiki_pages WHERE workspace_id = $1 AND status = 'PUBLISHED'`,
+      [soloWsId],
+    );
+    expect(Number(remainingPub.rows[0]!.c)).toBe(0);
+
+    const archivedAudit = await pgEnv.ownerPool.query<{
+      action: string;
+      metadata: { archivedCount: number };
+    }>(
+      `SELECT action, metadata FROM audit_logs
+       WHERE workspace_id = $1 AND action = 'WIKI_PAGES_ARCHIVED_ON_SOLE_OWNER_REMOVAL'
+       LIMIT 1`,
+      [soloWsId],
+    );
+    expect(archivedAudit.rows[0]?.metadata.archivedCount).toBe(215);
+  });
 });

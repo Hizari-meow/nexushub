@@ -7,6 +7,7 @@ import {
   Inject,
   Injectable,
   Optional,
+  ServiceUnavailableException,
 } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import {
@@ -96,7 +97,7 @@ export class SearchService {
 
   constructor(
     @Inject(DatabaseService) private readonly dbService: DatabaseService,
-    @Inject(RateLimitService) private readonly rateLimitService: RateLimitService,
+    @Optional() @Inject(RateLimitService) private readonly rateLimitService?: RateLimitService,
     @Optional()
     @Inject(SEARCH_MEILI_CONFIG)
     private readonly meiliOverride?: SearchMeiliConfigOverride,
@@ -251,7 +252,7 @@ export class SearchService {
                SELECT 1 FROM guest_resource_grants gr
                WHERE gr.workspace_id = $1
                  AND gr.user_id = $2
-                 AND gr.resource_type = 'DOCUMENT'
+                 AND gr.resource_type = 'DOC'
                  AND gr.resource_id = da.document_id
              )
            )
@@ -260,7 +261,7 @@ export class SearchService {
          FROM guest_resource_grants gr
          WHERE gr.workspace_id = $1
            AND gr.user_id = $2
-           AND gr.resource_type = 'DOCUMENT'
+           AND gr.resource_type = 'DOC'
            AND am.role = 'GUEST'
        ) tok`,
       [workspaceId, userId],
@@ -342,7 +343,7 @@ export class SearchService {
 
       const docRes = await client.query<{ doc_id: string }>(
         role === "GUEST"
-          ? `SELECT resource_id::text AS doc_id FROM guest_resource_grants WHERE workspace_id = $1 AND user_id = $2 AND resource_type = 'DOCUMENT'`
+          ? `SELECT resource_id::text AS doc_id FROM guest_resource_grants WHERE workspace_id = $1 AND user_id = $2 AND resource_type = 'DOC'`
           : `SELECT document_id::text AS doc_id FROM doc_acls WHERE workspace_id = $1 AND user_id = $2 AND role <> 'NONE'`,
         [workspaceId, userId],
       );
@@ -537,7 +538,7 @@ export class SearchService {
                   SELECT 1 FROM guest_resource_grants gr
                   WHERE gr.workspace_id = d.workspace_id
                     AND gr.user_id = $3
-                    AND gr.resource_type = 'DOCUMENT'
+                    AND gr.resource_type = 'DOC'
                     AND gr.resource_id = d.id
                 ) AS has_guest_grant,
                 wp.status AS wiki_status,
@@ -690,7 +691,7 @@ export class SearchService {
                 SELECT 1 FROM guest_resource_grants gr
                 WHERE gr.workspace_id = d.workspace_id
                   AND gr.user_id = $2
-                  AND gr.resource_type = 'DOCUMENT'
+                  AND gr.resource_type = 'DOC'
                   AND gr.resource_id = d.id
               ) AS has_guest_grant,
               wp.space_id,
@@ -844,6 +845,7 @@ export class SearchService {
   }
 
   async checkRateLimitOrThrow(workspaceId: string, userId: string): Promise<void> {
+    if (!this.rateLimitService) return;
     const maxPerWindow = Number(process.env.SEARCH_RATE_LIMIT_MAX ?? 60);
     const windowSec = Number(process.env.SEARCH_RATE_LIMIT_WINDOW_SEC ?? 60);
     const res = await this.rateLimitService.consumeFixedWindow({
@@ -922,172 +924,186 @@ export class SearchService {
       await this.checkRateLimitOrThrow(params.workspaceId, params.userId);
     }
 
-    const meiliRuntime = await this.getMeiliRuntime();
-    const sqlMode = params.sqlMode ?? "optimized";
+    try {
+      const meiliRuntime = await this.getMeiliRuntime();
+      const sqlMode = params.sqlMode ?? "optimized";
 
-    const executeSearchPipeline = async (
-      readScopes: () => Promise<{ role: WorkspaceRole; scopes: string[] } | null>,
-      runPostCheck: (hits: MeiliSearchHit[]) => Promise<Map<string, PostCheckedData>>,
-      runArchivedLookup: (wsRole: WorkspaceRole, needed: number) => Promise<SearchResultItem[]>,
-    ): Promise<SearchResponseDto> => {
-      const scopeInfo = await readScopes();
-      if (!scopeInfo) {
-        throw new ForbiddenException({
-          code: ErrorCode.FORBIDDEN,
-          message: "Tài khoản không còn quyền truy cập Workspace",
-        });
-      }
-      if (scopeInfo.scopes.length === 0) {
-        return { items: [], nextCursor: null, hasMore: false };
-      }
-
-      const filterExpr = SearchService.buildServerEnforcedFilter({
-        workspaceId: params.workspaceId,
-        aclTokens: scopeInfo.scopes,
-        typeFilter,
-      });
-
-      // Lớp bảo vệ bổ sung: ký Tenant Token HS256 khoá cứng workspace_id ở tầng Meilisearch (ADR-0010 §2.3)
-      const bearerTokenOverride = meiliRuntime.searchKeyUid
-        ? createMeiliWorkspaceTenantToken({
-            searchKey: meiliRuntime.searchKey,
-            searchKeyUid: meiliRuntime.searchKeyUid,
-            workspaceId: params.workspaceId,
-            indexUid: meiliRuntime.indexUid,
-            ttlSeconds: 60,
-          })
-        : undefined;
-
-      const batchSize = Math.min(60, Math.max(limit * 3, 20));
-      let rawOffset = startRawOffset;
-      const collected: Array<{ item: SearchResultItem; nextRawOffsetAfterItem: number }> = [];
-      let meiliExhausted = false;
-
-      for (let round = 0; round < MAX_SEARCH_FETCH_ROUNDS; round++) {
-        const rawRes = await meiliRuntime.client.search(
-          {
-            q: cleanQuery,
-            filter: filterExpr,
-            offset: rawOffset,
-            limit: batchSize,
-            attributesToHighlight: ["title", "content"],
-            highlightPreTag: this.openSentinel,
-            highlightPostTag: this.closeSentinel,
-            attributesToCrop: ["content"],
-            cropLength: 36,
-          },
-          {
-            indexUid: meiliRuntime.indexUid,
-            bearerTokenOverride,
-          },
-        );
-
-        const hits = rawRes.hits;
-        if (hits.length === 0) {
-          meiliExhausted = true;
-          break;
-        }
-
-        const verifiedMap = await runPostCheck(hits);
-
-        for (let i = 0; i < hits.length; i++) {
-          const hit = hits[i]!;
-          const verified = verifiedMap.get(String(hit.id));
-          if (!verified) continue;
-          collected.push({
-            item: this.formatVerifiedHit(hit, verified, cleanQuery),
-            nextRawOffsetAfterItem: rawOffset + i + 1,
+      const executeSearchPipeline = async (
+        readScopes: () => Promise<{ role: WorkspaceRole; scopes: string[] } | null>,
+        runPostCheck: (hits: MeiliSearchHit[]) => Promise<Map<string, PostCheckedData>>,
+        runArchivedLookup: (wsRole: WorkspaceRole, needed: number) => Promise<SearchResultItem[]>,
+      ): Promise<SearchResponseDto> => {
+        const scopeInfo = await readScopes();
+        if (!scopeInfo) {
+          throw new ForbiddenException({
+            code: ErrorCode.FORBIDDEN,
+            message: "Tài khoản không còn quyền truy cập Workspace",
           });
         }
-
-        rawOffset += hits.length;
-        if (hits.length < batchSize) {
-          meiliExhausted = true;
-          break;
+        if (scopeInfo.scopes.length === 0) {
+          return { items: [], nextCursor: null, hasMore: false };
         }
-        // Thu thập tối đa `limit + 1` mục đã hậu kiểm để biết chắc còn kết quả hợp lệ phía sau hay không
-        if (collected.length > limit) {
-          break;
-        }
-      }
 
-      const pageItems = collected.slice(0, limit).map((c) => c.item);
-      const hasMoreVerifiedInMemory = collected.length > limit;
-      const hasMoreFromMeili = !meiliExhausted && collected.length >= limit;
-      const hasMore = hasMoreVerifiedInMemory || hasMoreFromMeili;
+        const filterExpr = SearchService.buildServerEnforcedFilter({
+          workspaceId: params.workspaceId,
+          aclTokens: scopeInfo.scopes,
+          typeFilter,
+        });
 
-      const nextOffset =
-        pageItems.length > 0 ? collected[pageItems.length - 1]!.nextRawOffsetAfterItem : rawOffset;
+        // Lớp bảo vệ bổ sung: ký Tenant Token HS256 khoá cứng workspace_id ở tầng Meilisearch (ADR-0010 §2.3)
+        const bearerTokenOverride = meiliRuntime.searchKeyUid
+          ? createMeiliWorkspaceTenantToken({
+              searchKey: meiliRuntime.searchKey,
+              searchKeyUid: meiliRuntime.searchKeyUid,
+              workspaceId: params.workspaceId,
+              indexUid: meiliRuntime.indexUid,
+              ttlSeconds: 60,
+            })
+          : undefined;
 
-      // Bổ sung kết quả trang Wiki ARCHIVED (nếu người dùng chủ động bật cờ `includeArchived=true`)
-      if (
-        params.includeArchived &&
-        startRawOffset === 0 &&
-        pageItems.length < limit &&
-        (typeFilter === "ALL" || typeFilter === "WIKI_PAGE")
-      ) {
-        const seenIds = new Set(pageItems.map((it) => it.id));
-        const archivedItems = await runArchivedLookup(scopeInfo.role, limit - pageItems.length);
-        for (const arch of archivedItems) {
-          if (!seenIds.has(arch.id) && pageItems.length < limit) {
-            pageItems.push(arch);
-            seenIds.add(arch.id);
+        const batchSize = Math.min(60, Math.max(limit * 3, 20));
+        let rawOffset = startRawOffset;
+        const collected: Array<{ item: SearchResultItem; nextRawOffsetAfterItem: number }> = [];
+        let meiliExhausted = false;
+
+        const qForMeili = cleanQuery.replace(/đ/g, "d").replace(/Đ/g, "D");
+
+        for (let round = 0; round < MAX_SEARCH_FETCH_ROUNDS; round++) {
+          const rawRes = await meiliRuntime.client.search(
+            {
+              q: qForMeili,
+              filter: filterExpr,
+              offset: rawOffset,
+              limit: batchSize,
+              attributesToHighlight: ["title", "content"],
+              highlightPreTag: this.openSentinel,
+              highlightPostTag: this.closeSentinel,
+              attributesToCrop: ["content"],
+              cropLength: 36,
+            },
+            {
+              indexUid: meiliRuntime.indexUid,
+              bearerTokenOverride,
+            },
+          );
+
+          const hits = rawRes.hits;
+          if (hits.length === 0) {
+            meiliExhausted = true;
+            break;
+          }
+
+          const verifiedMap = await runPostCheck(hits);
+
+          for (let i = 0; i < hits.length; i++) {
+            const hit = hits[i]!;
+            const verified = verifiedMap.get(String(hit.id));
+            if (!verified) continue;
+            collected.push({
+              item: this.formatVerifiedHit(hit, verified, cleanQuery),
+              nextRawOffsetAfterItem: rawOffset + i + 1,
+            });
+          }
+
+          rawOffset += hits.length;
+          if (hits.length < batchSize) {
+            meiliExhausted = true;
+            break;
+          }
+          // Thu thập tối đa `limit + 1` mục đã hậu kiểm để biết chắc còn kết quả hợp lệ phía sau hay không
+          if (collected.length > limit) {
+            break;
           }
         }
+
+        const pageItems = collected.slice(0, limit).map((c) => c.item);
+        const hasMoreVerifiedInMemory = collected.length > limit;
+        const hasMoreFromMeili = !meiliExhausted && collected.length >= limit;
+        const hasMore = hasMoreVerifiedInMemory || hasMoreFromMeili;
+
+        const nextOffset =
+          pageItems.length > 0
+            ? collected[pageItems.length - 1]!.nextRawOffsetAfterItem
+            : rawOffset;
+
+        // Bổ sung kết quả trang Wiki ARCHIVED (nếu người dùng chủ động bật cờ `includeArchived=true`)
+        if (
+          params.includeArchived &&
+          startRawOffset === 0 &&
+          pageItems.length < limit &&
+          (typeFilter === "ALL" || typeFilter === "WIKI_PAGE")
+        ) {
+          const seenIds = new Set(pageItems.map((it) => it.id));
+          const archivedItems = await runArchivedLookup(scopeInfo.role, limit - pageItems.length);
+          for (const arch of archivedItems) {
+            if (!seenIds.has(arch.id) && pageItems.length < limit) {
+              pageItems.push(arch);
+              seenIds.add(arch.id);
+            }
+          }
+        }
+
+        return {
+          items: pageItems,
+          nextCursor: hasMore ? encodeSearchCursor(nextOffset) : null,
+          hasMore,
+        };
+      };
+
+      if (sqlMode === "legacy_multi_query") {
+        return await executeSearchPipeline(
+          () => this.readEffectiveScopesLegacyMultiQuery(params.workspaceId, params.userId),
+          (hits) =>
+            this.dbService.withTenant(params.workspaceId, ({ client }) =>
+              this.postCheckHitsTx(client, params.workspaceId, params.userId, hits),
+            ),
+          (wsRole, needed) =>
+            this.dbService.withTenant(params.workspaceId, ({ client }) =>
+              this.searchArchivedWikiPagesTx(
+                client,
+                params.workspaceId,
+                params.userId,
+                wsRole,
+                cleanQuery,
+                needed,
+              ),
+            ),
+        );
       }
 
-      return {
-        items: pageItems,
-        nextCursor: hasMore ? encodeSearchCursor(nextOffset) : null,
-        hasMore,
-      };
-    };
-
-    if (sqlMode === "legacy_multi_query") {
-      return executeSearchPipeline(
-        () => this.readEffectiveScopesLegacyMultiQuery(params.workspaceId, params.userId),
-        (hits) =>
-          this.dbService.withTenant(params.workspaceId, ({ client }) =>
-            this.postCheckHitsTx(client, params.workspaceId, params.userId, hits),
-          ),
-        (wsRole, needed) =>
-          this.dbService.withTenant(params.workspaceId, ({ client }) =>
-            this.searchArchivedWikiPagesTx(
-              client,
-              params.workspaceId,
-              params.userId,
-              wsRole,
-              cleanQuery,
-              needed,
+      // Chế độ tối ưu mặc định (Điều kiện #2):
+      // Dùng chung 1 PoolClient cho (1) câu SQL đơn đọc phạm vi quyền và (2) giao dịch READ COMMITTED mới để hậu kiểm fail-closed.
+      return await this.dbService.withDedicatedClient(({ runTenantTx }) =>
+        executeSearchPipeline(
+          () =>
+            runTenantTx(params.workspaceId, (client) =>
+              this.readEffectiveScopesSingleSqlTx(client, params.workspaceId, params.userId),
             ),
-          ),
+          (hits) =>
+            runTenantTx(params.workspaceId, (client) =>
+              this.postCheckHitsTx(client, params.workspaceId, params.userId, hits),
+            ),
+          (wsRole, needed) =>
+            runTenantTx(params.workspaceId, (client) =>
+              this.searchArchivedWikiPagesTx(
+                client,
+                params.workspaceId,
+                params.userId,
+                wsRole,
+                cleanQuery,
+                needed,
+              ),
+            ),
+        ),
       );
+    } catch (err) {
+      if (err instanceof HttpException) {
+        throw err;
+      }
+      throw new ServiceUnavailableException({
+        code: "SERVICE_UNAVAILABLE",
+        message: "Dịch vụ tìm kiếm hoặc hậu kiểm phân quyền tạm thời không khả dụng",
+      });
     }
-
-    // Chế độ tối ưu mặc định (Điều kiện #2):
-    // Dùng chung 1 PoolClient cho (1) câu SQL đơn đọc phạm vi quyền và (2) giao dịch READ COMMITTED mới để hậu kiểm fail-closed.
-    return this.dbService.withDedicatedClient(({ runTenantTx }) =>
-      executeSearchPipeline(
-        () =>
-          runTenantTx(params.workspaceId, (client) =>
-            this.readEffectiveScopesSingleSqlTx(client, params.workspaceId, params.userId),
-          ),
-        (hits) =>
-          runTenantTx(params.workspaceId, (client) =>
-            this.postCheckHitsTx(client, params.workspaceId, params.userId, hits),
-          ),
-        (wsRole, needed) =>
-          runTenantTx(params.workspaceId, (client) =>
-            this.searchArchivedWikiPagesTx(
-              client,
-              params.workspaceId,
-              params.userId,
-              wsRole,
-              cleanQuery,
-              needed,
-            ),
-          ),
-      ),
-    );
   }
 }

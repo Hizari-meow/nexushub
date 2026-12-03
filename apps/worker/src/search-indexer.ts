@@ -646,6 +646,7 @@ export async function startSearchIndexerLoop(deps: {
   indexUid?: string;
 }): Promise<{
   triggerDrain: () => Promise<void>;
+  waitForIdle: () => Promise<void>;
   setPaused: (paused: boolean) => void;
   stop: () => Promise<void>;
 }> {
@@ -659,33 +660,40 @@ export async function startSearchIndexerLoop(deps: {
   let paused = false;
   let draining = false;
   let dirty = false;
+  let activeDrainPromise: Promise<void> | null = null;
 
   const drain = async (): Promise<void> => {
     if (stopped || paused) return;
     if (draining) {
       dirty = true;
+      if (activeDrainPromise) await activeDrainPromise;
       return;
     }
     draining = true;
-    try {
-      do {
-        dirty = false;
-        const count = await processSearchOutboxBatch({
-          searchIndexerPool: deps.searchIndexerPool,
-          meiliClient: deps.meiliClient,
-          batchSize,
-          indexUid,
-          waitForMeiliTasks: true,
-        });
-        if (count === batchSize) {
-          dirty = true;
-        }
-      } while (dirty && !stopped && !paused);
-    } catch (err) {
-      deps.logger.error({ err }, "Search indexer drain error");
-    } finally {
-      draining = false;
-    }
+    const run = (async () => {
+      try {
+        do {
+          dirty = false;
+          const count = await processSearchOutboxBatch({
+            searchIndexerPool: deps.searchIndexerPool,
+            meiliClient: deps.meiliClient,
+            batchSize,
+            indexUid,
+            waitForMeiliTasks: true,
+          });
+          if (count === batchSize) {
+            dirty = true;
+          }
+        } while (dirty && !stopped && !paused);
+      } catch (err) {
+        deps.logger.error({ err }, "Search indexer drain error");
+      } finally {
+        draining = false;
+        activeDrainPromise = null;
+      }
+    })();
+    activeDrainPromise = run;
+    await run;
   };
 
   const onMessage = (channel: string) => {
@@ -710,6 +718,11 @@ export async function startSearchIndexerLoop(deps: {
   return {
     triggerDrain: async () => {
       await drain();
+    },
+    waitForIdle: async () => {
+      if (activeDrainPromise) {
+        await activeDrainPromise;
+      }
     },
     setPaused: (next: boolean) => {
       paused = next;

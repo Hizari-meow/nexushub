@@ -79,7 +79,7 @@ services:
       [
         "node",
         "-e",
-        "import('@nexushub/shared').then(async s=>{s.assertProductionSecurityConfig('meili-bootstrap');const r=await s.bootstrapMeiliScopedKeys({host:s.resolveMeiliUrlFromEnv(),masterKey:process.env.MEILI_MASTER_KEY});console.log(JSON.stringify({status:'ok',indexUid:r.indexUid,MEILI_SEARCH_KEY_UID:r.searchKeyUid,MEILI_SEARCH_KEY:r.searchKey,MEILI_INDEXER_KEY:r.indexerKey},null,2));}).catch(e=>{console.error(e);process.exit(1)})",
+        "Promise.all([import('@nexushub/shared'),import('@nexushub/shared/meili-client')]).then(async ([s,m])=>{s.assertProductionSecurityConfig('meili-bootstrap');const r=await m.bootstrapMeiliScopedKeys({host:m.resolveMeiliUrlFromEnv(),masterKey:process.env.MEILI_MASTER_KEY});console.log(JSON.stringify({status:'ok',indexUid:r.indexUid,MEILI_SEARCH_KEY_UID:r.searchKeyUid,MEILI_SEARCH_KEY:r.searchKey,MEILI_INDEXER_KEY:r.indexerKey},null,2));}).catch(e=>{console.error(e);process.exit(1)})",
       ]
     environment:
       NODE_ENV: production

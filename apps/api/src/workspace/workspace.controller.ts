@@ -7,7 +7,6 @@ import {
   Inject,
   Param,
   Post,
-  Query,
   Req,
   Res,
   UseGuards,
@@ -221,21 +220,6 @@ export class WorkspaceController {
       UuidSchema.parse(channelId),
       req.auth!.sub,
       req.auth!.role!,
-    );
-  }
-
-  @Get("workspaces/:wsId/search")
-  @Roles("OWNER", "ADMIN", "MEMBER", "GUEST")
-  async searchPlaceholder(
-    @Param("wsId") wsId: string,
-    @Query("q") q: string | undefined,
-    @Req() req: AuthenticatedRequest,
-  ) {
-    return this.workspaceService.searchResourcesPlaceholder(
-      UuidSchema.parse(wsId),
-      req.auth!.sub,
-      req.auth!.role!,
-      q ?? "",
     );
   }
 }

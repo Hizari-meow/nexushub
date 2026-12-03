@@ -5,6 +5,7 @@ import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import { Pool } from "pg";
 import { GenericContainer } from "testcontainers";
 import { runMigrations } from "@nexushub/db";
+import { bootstrapMeiliScopedKeys } from "@nexushub/shared/meili-client";
 
 const BOOTSTRAP_FILES = new Set([
   "0001_roles_and_core.sql",
@@ -90,6 +91,10 @@ async function main() {
     const redisPort = String(redisContainer.getMappedPort(6379));
     const meiliUrl = `http://${meiliContainer.getHost()}:${meiliContainer.getMappedPort(7700)}`;
     await waitForHttp(`${meiliUrl}/health`);
+    const meiliKeys = await bootstrapMeiliScopedKeys({
+      host: meiliUrl,
+      masterKey: meiliMasterKey,
+    });
 
     const ownerPool = new Pool({ connectionString: pgContainer.getConnectionUri(), max: 5 });
     await runMigrations(ownerPool, { filter: (f) => BOOTSTRAP_FILES.has(f) });
@@ -120,7 +125,6 @@ async function main() {
       REDIS_HOST: redisHost,
       REDIS_PORT: redisPort,
       MEILI_URL: meiliUrl,
-      MEILI_MASTER_KEY: meiliMasterKey,
       API_PORT: String(apiPort),
       GATEWAY_PORT: String(gatewayPort),
       WORKER_PORT: String(workerPort),
@@ -129,11 +133,25 @@ async function main() {
       JWT_SECRET: "nexushub_e2e_jwt_secret_minimum_32_bytes_key",
       INTERNAL_API_SECRET: "nexushub_e2e_internal_api_secret_key",
     };
+    delete commonEnv.MEILI_MASTER_KEY;
 
-    apiProc = spawn("node", ["apps/api/dist/main.js"], { stdio: "inherit", env: commonEnv });
+    apiProc = spawn("node", ["apps/api/dist/main.js"], {
+      stdio: "inherit",
+      env: {
+        ...commonEnv,
+        MEILI_SEARCH_KEY: meiliKeys.searchKey,
+        MEILI_SEARCH_KEY_UID: meiliKeys.searchKeyUid,
+      },
+    });
     await waitForHttp(`http://127.0.0.1:${apiPort}/readyz`);
 
-    workerProc = spawn("node", ["apps/worker/dist/main.js"], { stdio: "inherit", env: commonEnv });
+    workerProc = spawn("node", ["apps/worker/dist/main.js"], {
+      stdio: "inherit",
+      env: {
+        ...commonEnv,
+        MEILI_INDEXER_KEY: meiliKeys.indexerKey,
+      },
+    });
     await waitForHttp(`http://127.0.0.1:${workerPort}/readyz`);
 
     gatewayProc = spawn("node", ["apps/gateway/dist/main.js"], {

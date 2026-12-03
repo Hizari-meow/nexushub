@@ -280,6 +280,11 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
     await expect(assertNonBypassRlsConnection(env.authPool, "auth_lookup_user")).resolves.toEqual({
       roleName: "auth_lookup_user",
     });
+    await expect(
+      assertNonBypassRlsConnection(env.searchIndexerPool, "search_indexer_user"),
+    ).resolves.toEqual({
+      roleName: "search_indexer_user",
+    });
     await expect(assertNonBypassRlsConnection(env.ownerPool)).rejects.toThrow(
       /SUPERUSER and BYPASSRLS bypass FORCE ROW LEVEL SECURITY/,
     );
@@ -727,5 +732,78 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
        RETURNING document_id`,
     );
     expect(staleRes.rows.map((r) => r.document_id)).toContain(pageDoc1);
+  });
+
+  it("enforces GD5 search_indexer_user least-privilege: zero password_hash read, zero domain write, FORCE RLS without workspace_id, and column-locked search_outbox_events", async () => {
+    // 1. Cấm đọc password_hash và các cột bảo mật đăng nhập trên users (chỉ id, email, display_name, status)
+    await expect(
+      env.searchIndexerPool.query(`SELECT password_hash FROM users LIMIT 1`),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      env.searchIndexerPool.query(`SELECT failed_login_attempts FROM users LIMIT 1`),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      env.searchIndexerPool.query(`SELECT locked_until FROM users LIMIT 1`),
+    ).rejects.toThrow(/permission denied/);
+    const safeUserCols = await env.searchIndexerPool.query<{ id: string }>(
+      `SELECT id, email, display_name, status FROM users LIMIT 1`,
+    );
+    expect(safeUserCols.rows.length).toBeGreaterThanOrEqual(1);
+
+    // 2. Cấm mọi thao tác ghi (INSERT/UPDATE/DELETE) lên các bảng miền nghiệp vụ
+    await expect(
+      env.searchIndexerPool.query(`DELETE FROM messages WHERE workspace_id = $1`, [wsA]),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      env.searchIndexerPool.query(`UPDATE channels SET name = 'hacked' WHERE id = $1`, [chA]),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      env.searchIndexerPool.query(`UPDATE documents SET title = 'hacked' WHERE workspace_id = $1`, [
+        wsA,
+      ]),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      env.searchIndexerPool.query(`UPDATE workspaces SET name = 'hacked' WHERE id = $1`, [wsA]),
+    ).rejects.toThrow(/permission denied/);
+
+    // 3. Đọc trực tiếp không SET LOCAL app.workspace_id trả 0 dòng do FORCE RLS
+    const bareMsgs = await env.searchIndexerPool.query(`SELECT id FROM messages`);
+    expect(bareMsgs.rows).toHaveLength(0);
+    const bareChs = await env.searchIndexerPool.query(`SELECT id FROM channels`);
+    expect(bareChs.rows).toHaveLength(0);
+    const bareDocs = await env.searchIndexerPool.query(`SELECT id FROM documents`);
+    expect(bareDocs.rows).toHaveLength(0);
+    const bareWiki = await env.searchIndexerPool.query(`SELECT document_id FROM wiki_pages`);
+    expect(bareWiki.rows).toHaveLength(0);
+    const bareMems = await env.searchIndexerPool.query(`SELECT id FROM workspace_memberships`);
+    expect(bareMems.rows).toHaveLength(0);
+
+    // 4. Khi có SET LOCAL app.workspace_id = wsA thì chỉ thấy dữ liệu wsA, tuyệt đối không thấy wsB
+    const scopedClient = await env.searchIndexerPool.connect();
+    try {
+      await scopedClient.query("BEGIN");
+      await scopedClient.query("SELECT set_config('app.workspace_id', $1, true)", [wsA]);
+      const wsAMsgs = await scopedClient.query<{ workspace_id: string }>(
+        `SELECT workspace_id FROM messages`,
+      );
+      expect(wsAMsgs.rows.length).toBeGreaterThanOrEqual(1);
+      expect(wsAMsgs.rows.every((r) => r.workspace_id === wsA)).toBe(true);
+      await scopedClient.query("COMMIT");
+    } finally {
+      scopedClient.release();
+    }
+
+    // 5. Cấm sửa cột định danh của search_outbox_events (chỉ được cập nhật status/processed_at/retry_count/last_error/available_at)
+    await expect(
+      env.searchIndexerPool.query(
+        `UPDATE search_outbox_events SET workspace_id = $1 WHERE workspace_id = $2`,
+        [wsB, wsA],
+      ),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      env.searchIndexerPool.query(`DELETE FROM search_outbox_events WHERE workspace_id = $1`, [
+        wsA,
+      ]),
+    ).rejects.toThrow(/permission denied/);
   });
 });

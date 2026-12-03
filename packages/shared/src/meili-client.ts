@@ -213,6 +213,23 @@ export class MeiliHttpClient {
     return task.taskUid;
   }
 
+  async getDocumentOrNull(
+    docId: string,
+    indexUid = MEILI_SEARCH_INDEX_UID,
+  ): Promise<MeiliIndexedDocument | null> {
+    try {
+      return await this.request<MeiliIndexedDocument>(
+        "GET",
+        `/indexes/${encodeURIComponent(indexUid)}/documents/${encodeURIComponent(docId)}`,
+      );
+    } catch (err) {
+      if (err instanceof MeiliHttpError && err.status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
   async deleteDocument(docId: string, indexUid = MEILI_SEARCH_INDEX_UID): Promise<number> {
     const task = await this.request<{ taskUid: number }>(
       "DELETE",

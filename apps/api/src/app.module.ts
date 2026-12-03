@@ -26,6 +26,12 @@ import { DocsService } from "./docs/docs.service.js";
 import { InternalDocsController } from "./docs/internal-docs.controller.js";
 import { WikiController } from "./wiki/wiki.controller.js";
 import { WikiService } from "./wiki/wiki.service.js";
+import { SearchController } from "./search/search.controller.js";
+import {
+  SEARCH_MEILI_CONFIG,
+  SearchService,
+  type SearchMeiliConfigOverride,
+} from "./search/search.service.js";
 import { WorkspaceController } from "./workspace/workspace.controller.js";
 import { WorkspaceService } from "./workspace/workspace.service.js";
 
@@ -33,6 +39,7 @@ export interface AppModuleOptions {
   appPool?: Pool;
   authPool?: Pool;
   redis?: Redis;
+  meiliConfig?: SearchMeiliConfigOverride;
 }
 
 export function createApiRedisFromEnv(): Redis {
@@ -52,6 +59,7 @@ export function createApiRedisFromEnv(): Redis {
     DocsController,
     InternalDocsController,
     WikiController,
+    SearchController,
   ],
   providers: [
     {
@@ -87,6 +95,7 @@ export function createApiRedisFromEnv(): Redis {
     ChatService,
     DocsService,
     WikiService,
+    SearchService,
   ],
   exports: [
     DatabaseService,
@@ -96,6 +105,7 @@ export function createApiRedisFromEnv(): Redis {
     ChatService,
     DocsService,
     WikiService,
+    SearchService,
     TokenService,
     PasswordService,
   ],
@@ -113,6 +123,7 @@ export class AppModule {
         DocsController,
         InternalDocsController,
         WikiController,
+        SearchController,
       ],
       providers: [
         options.appPool
@@ -127,6 +138,9 @@ export class AppModule {
               provide: API_REDIS,
               useFactory: () => createApiRedisFromEnv(),
             },
+        ...(options.meiliConfig
+          ? [{ provide: SEARCH_MEILI_CONFIG, useValue: options.meiliConfig }]
+          : []),
         {
           provide: API_METRICS,
           useFactory: () => createServiceMetrics("nexushub-api"),
@@ -148,6 +162,7 @@ export class AppModule {
         ChatService,
         DocsService,
         WikiService,
+        SearchService,
       ],
       exports: [
         DatabaseService,
@@ -157,6 +172,7 @@ export class AppModule {
         ChatService,
         DocsService,
         WikiService,
+        SearchService,
         TokenService,
         PasswordService,
       ],

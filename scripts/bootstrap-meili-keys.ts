@@ -1,8 +1,5 @@
-import {
-  assertProductionSecurityConfig,
-  bootstrapMeiliScopedKeys,
-  resolveMeiliUrlFromEnv,
-} from "@nexushub/shared";
+import { assertProductionSecurityConfig } from "@nexushub/shared";
+import { bootstrapMeiliScopedKeys, resolveMeiliUrlFromEnv } from "@nexushub/shared/meili-client";
 
 /**
  * Bước khởi tạo một lần cho Meilisearch (chỉ bước này dùng `MEILI_MASTER_KEY`):

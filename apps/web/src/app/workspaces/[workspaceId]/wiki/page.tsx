@@ -9,6 +9,7 @@ import type {
   WikiSpaceRole,
   WorkspaceRole,
 } from "@nexushub/shared";
+import { GlobalSearchModal } from "../../../../components/global-search-modal";
 import { apiRequest, ensureAccessToken } from "../../../../lib/api-client";
 
 interface WikiSpace {
@@ -432,6 +433,7 @@ export default function WikiHomePage() {
             kỳ
           </p>
         </div>
+        <GlobalSearchModal workspaceId={workspaceId} />
       </header>
 
       {error ? (

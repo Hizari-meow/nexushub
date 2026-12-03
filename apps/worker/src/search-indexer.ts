@@ -4,14 +4,16 @@ import * as Y from "yjs";
 import type { Logger } from "@nexushub/observability";
 import {
   foldVietnameseSearchText,
-  MEILI_SEARCH_INDEX_UID,
   mergeUpdatesInChunks,
   OUTBOX_WAKEUP_CHANNEL,
   resolveRequiredDbPassword,
-  type MeiliHttpClient,
-  type MeiliIndexedDocument,
   type SearchResultKind,
 } from "@nexushub/shared";
+import {
+  MEILI_SEARCH_INDEX_UID,
+  type MeiliHttpClient,
+  type MeiliIndexedDocument,
+} from "@nexushub/shared/meili-client";
 
 export function createSearchIndexerPoolFromEnv(): Pool {
   const host = process.env.PG_HOST ?? "127.0.0.1";

@@ -5,7 +5,6 @@ import {
   ACCESS_TOKEN_TTL_SECONDS,
   assertProductionSecurityConfig,
   assertSeedDemoAllowed,
-  createMeiliWorkspaceTenantToken,
   ChannelReorderBuffer,
   createWsHeartbeatWatchdog,
   CreateChannelSchema,
@@ -25,6 +24,7 @@ import {
   WsEnvelopeSchema,
   type ChatMessageItem,
 } from "./index.js";
+import { createMeiliWorkspaceTenantToken } from "./meili-client.js";
 
 describe("@nexushub/shared constants and schemas", () => {
   it("enforces Option b scale limits and unified large channel threshold", () => {

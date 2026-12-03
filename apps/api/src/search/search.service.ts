@@ -11,7 +11,6 @@ import {
 import type { PoolClient } from "pg";
 import {
   buildFoldedAwareHighlight,
-  createMeiliWorkspaceTenantToken,
   decodeSearchCursor,
   DEFAULT_SEARCH_LIMIT,
   encodeSearchCursor,
@@ -20,14 +19,10 @@ import {
   MAX_SEARCH_FETCH_ROUNDS,
   MAX_SEARCH_LIMIT,
   MAX_SEARCH_QUERY_CHARS,
-  MEILI_SEARCH_INDEX_UID,
-  MeiliHttpClient,
   normalizeUserSearchQuery,
   parseSentinelHighlight,
-  resolveApiMeiliSearchAuth,
   SearchEntityTypeSchema,
   type DocRole,
-  type MeiliSearchHit,
   type SearchEntityType,
   type SearchResponseDto,
   type SearchResultItem,
@@ -37,6 +32,13 @@ import {
   type WikiSpaceRole,
   type WorkspaceRole,
 } from "@nexushub/shared";
+import {
+  createMeiliWorkspaceTenantToken,
+  MEILI_SEARCH_INDEX_UID,
+  MeiliHttpClient,
+  resolveApiMeiliSearchAuth,
+  type MeiliSearchHit,
+} from "@nexushub/shared/meili-client";
 import { RateLimitService } from "../auth/rate-limit.service.js";
 import { DatabaseService } from "../database/database.service.js";
 import { computeEffectiveDocRoleFromRow, extractPlainTextFromYDoc } from "../docs/docs.service.js";

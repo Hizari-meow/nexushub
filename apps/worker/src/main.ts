@@ -2,11 +2,8 @@ import http from "node:http";
 import { Redis } from "ioredis";
 import { assertNonBypassRlsConnection } from "@nexushub/db";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
-import {
-  assertProductionSecurityConfig,
-  MeiliHttpClient,
-  resolveWorkerMeiliIndexerAuth,
-} from "@nexushub/shared";
+import { assertProductionSecurityConfig } from "@nexushub/shared";
+import { MeiliHttpClient, resolveWorkerMeiliIndexerAuth } from "@nexushub/shared/meili-client";
 import { createWorkerPoolFromEnv } from "./worker-pool.js";
 import { ensureFuturePartitions } from "./partition-maintenance.js";
 import { cleanupExpiredIdempotencyKeys } from "./idempotency-cleanup.js";

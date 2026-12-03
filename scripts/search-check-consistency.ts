@@ -1,5 +1,5 @@
 import { assertNonBypassRlsConnection } from "@nexushub/db";
-import { MeiliHttpClient, resolveWorkerMeiliIndexerAuth } from "@nexushub/shared";
+import { MeiliHttpClient, resolveWorkerMeiliIndexerAuth } from "@nexushub/shared/meili-client";
 import {
   checkSearchIndexConsistency,
   createSearchIndexerPoolFromEnv,

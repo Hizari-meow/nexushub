@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { DocRole, WikiPageStatus } from "@nexushub/shared";
 import { CollabDocEditor } from "../../../../../components/collab-doc-editor";
+import { GlobalSearchModal } from "../../../../../components/global-search-modal";
 import { apiRequest, ensureAccessToken } from "../../../../../lib/api-client";
 
 interface WikiPageDetail {
@@ -295,49 +296,52 @@ export default function WikiPageDetailView() {
           </p>
         </div>
 
-        {page.canManage ? (
-          <div className="flex flex-wrap gap-2">
-            {page.status === "DRAFT" ? (
-              <button
-                type="button"
-                data-testid="wiki-publish-btn"
-                onClick={() => void handleAction("publish")}
-                className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
-              >
-                Xuất bản (Publish)
-              </button>
-            ) : null}
-            {page.status === "PUBLISHED" ? (
-              <button
-                type="button"
-                data-testid="wiki-verify-btn"
-                onClick={() => void handleAction("verify")}
-                className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
-              >
-                Xác minh nội dung
-              </button>
-            ) : null}
-            {page.status !== "ARCHIVED" ? (
-              <button
-                type="button"
-                data-testid="wiki-archive-btn"
-                onClick={() => void handleAction("archive")}
-                className="rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-              >
-                Lưu trữ (Archive)
-              </button>
-            ) : (
-              <button
-                type="button"
-                data-testid="wiki-unarchive-btn"
-                onClick={() => void handleAction("unarchive")}
-                className="rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white"
-              >
-                Khôi phục từ lưu trữ
-              </button>
-            )}
-          </div>
-        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          <GlobalSearchModal workspaceId={workspaceId} />
+          {page.canManage ? (
+            <div className="flex flex-wrap gap-2">
+              {page.status === "DRAFT" ? (
+                <button
+                  type="button"
+                  data-testid="wiki-publish-btn"
+                  onClick={() => void handleAction("publish")}
+                  className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                >
+                  Xuất bản (Publish)
+                </button>
+              ) : null}
+              {page.status === "PUBLISHED" ? (
+                <button
+                  type="button"
+                  data-testid="wiki-verify-btn"
+                  onClick={() => void handleAction("verify")}
+                  className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
+                >
+                  Xác minh nội dung
+                </button>
+              ) : null}
+              {page.status !== "ARCHIVED" ? (
+                <button
+                  type="button"
+                  data-testid="wiki-archive-btn"
+                  onClick={() => void handleAction("archive")}
+                  className="rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  Lưu trữ (Archive)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="wiki-unarchive-btn"
+                  onClick={() => void handleAction("unarchive")}
+                  className="rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white"
+                >
+                  Khôi phục từ lưu trữ
+                </button>
+              )}
+            </div>
+          ) : null}
+        </div>
       </header>
 
       {page.isStale ? (

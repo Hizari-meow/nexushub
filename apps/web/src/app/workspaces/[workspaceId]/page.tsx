@@ -11,6 +11,7 @@ import {
   type UnreadChannelSummaryItem,
   type WorkspaceRole,
 } from "@nexushub/shared";
+import { GlobalSearchModal } from "../../../components/global-search-modal";
 import { apiRequest, clearAccessToken, ensureAccessToken } from "../../../lib/api-client";
 
 interface WorkspaceDetail {
@@ -182,9 +183,20 @@ export default function WorkspaceDetailPage() {
     }>(`/api/v1/workspaces/${workspaceId}/channels`);
     setJoinedChannels(chRes.joined);
     setBrowseChannels(chRes.browsePublic);
-    if (!activeChannelRef.current && chRes.joined[0]) {
-      activeChannelRef.current = chRes.joined[0].id;
-      setActiveChannelId(chRes.joined[0].id);
+    if (!activeChannelRef.current) {
+      const requestedChannelId =
+        typeof window !== "undefined"
+          ? new globalThis.URLSearchParams(window.location.search).get("channelId")
+          : null;
+      const matched = requestedChannelId
+        ? (chRes.joined.find((c) => c.id === requestedChannelId) ??
+          chRes.browsePublic.find((c) => c.id === requestedChannelId))
+        : undefined;
+      const initialId = matched?.id ?? chRes.joined[0]?.id ?? null;
+      if (initialId) {
+        activeChannelRef.current = initialId;
+        setActiveChannelId(initialId);
+      }
     }
     await loadUnreadSummary();
   }, [loadUnreadSummary, workspaceId]);
@@ -861,6 +873,13 @@ export default function WorkspaceDetailPage() {
           <h1 className="text-2xl font-bold text-slate-900">{workspace.name}</h1>
         </div>
         <div className="flex items-center gap-3">
+          <GlobalSearchModal
+            workspaceId={workspaceId}
+            onSelectChannel={(chId) => {
+              activeChannelRef.current = chId;
+              setActiveChannelId(chId);
+            }}
+          />
           <Link
             href="/workspaces"
             className="rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100"

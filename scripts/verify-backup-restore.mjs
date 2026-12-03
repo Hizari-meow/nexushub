@@ -15,6 +15,7 @@ const BOOTSTRAP_FILES = new Set([
   "0004_partition_direct_access_lockdown.sql",
   "0005_schema_owner_migrations.sql",
   "0006_auth_role_bootstrap.sql",
+  "0019_search_indexer_role_bootstrap.sql",
 ]);
 
 /**

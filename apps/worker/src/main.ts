@@ -2,13 +2,18 @@ import http from "node:http";
 import { Redis } from "ioredis";
 import { assertNonBypassRlsConnection } from "@nexushub/db";
 import { createLogger, createServiceMetrics, initTelemetry } from "@nexushub/observability";
-import { assertProductionSecurityConfig } from "@nexushub/shared";
+import {
+  assertProductionSecurityConfig,
+  MeiliHttpClient,
+  resolveWorkerMeiliIndexerAuth,
+} from "@nexushub/shared";
 import { createWorkerPoolFromEnv } from "./worker-pool.js";
 import { ensureFuturePartitions } from "./partition-maintenance.js";
 import { cleanupExpiredIdempotencyKeys } from "./idempotency-cleanup.js";
 import { startDocCompactionLoop } from "./doc-compactor.js";
 import { startOutboxRelayLoop } from "./outbox-relay.js";
 import { startWikiStaleLoop } from "./wiki-stale.js";
+import { createSearchIndexerPoolFromEnv, startSearchIndexerLoop } from "./search-indexer.js";
 
 assertProductionSecurityConfig("worker");
 
@@ -17,6 +22,7 @@ const telemetry = initTelemetry("nexushub-worker");
 const metrics = createServiceMetrics("nexushub-worker");
 
 const workerPool = createWorkerPoolFromEnv();
+const searchIndexerPool = createSearchIndexerPoolFromEnv();
 const redisHost = process.env.REDIS_HOST ?? "127.0.0.1";
 const redisPort = Number(process.env.REDIS_PORT ?? 6382);
 const redisPassword = process.env.REDIS_PASSWORD || undefined;
@@ -75,6 +81,10 @@ async function bootstrap(): Promise<void> {
     workerPool,
     process.env.PG_WORKER_USER ?? "worker_system_user",
   );
+  await assertNonBypassRlsConnection(
+    searchIndexerPool,
+    process.env.PG_SEARCH_INDEXER_USER ?? "search_indexer_user",
+  );
   const created = await ensureFuturePartitions(workerPool, 3);
   logger.info({ partitions: created }, "Verified monthly message partitions");
 
@@ -91,6 +101,26 @@ async function bootstrap(): Promise<void> {
   });
   const docCompactor = startDocCompactionLoop({ workerPool, logger, metrics });
   const wikiStaleLoop = startWikiStaleLoop({ workerPool, logger });
+
+  let searchIndexerLoop: Awaited<ReturnType<typeof startSearchIndexerLoop>> | null = null;
+  if (process.env.SEARCH_INDEXER_ENABLED !== "false") {
+    try {
+      const meiliAuth = await resolveWorkerMeiliIndexerAuth();
+      const meiliClient = new MeiliHttpClient(meiliAuth.host, meiliAuth.indexerKey);
+      searchIndexerLoop = await startSearchIndexerLoop({
+        searchIndexerPool,
+        meiliClient,
+        redisSub,
+        logger,
+      });
+      logger.info({ meiliHost: meiliAuth.host }, "Search indexer loop started");
+    } catch (err) {
+      logger.error({ err }, "Failed to initialize search indexer loop");
+      if (process.env.NODE_ENV === "production") {
+        throw err;
+      }
+    }
+  }
 
   // Bảo trì partition & dọn TTL 30 ngày idempotency keys hàng ngày
   const partTimer = setInterval(
@@ -115,11 +145,15 @@ async function bootstrap(): Promise<void> {
     running = false;
     docCompactor.stop();
     wikiStaleLoop.stop();
+    if (searchIndexerLoop) {
+      await searchIndexerLoop.stop();
+    }
     await relayLoop.stop();
     clearInterval(partTimer);
     server.close();
     await redisSub.quit().catch(() => undefined);
     await redisPub.quit().catch(() => undefined);
+    await searchIndexerPool.end();
     await workerPool.end();
     await telemetry.shutdown();
     process.exit(0);

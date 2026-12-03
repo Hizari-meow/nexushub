@@ -10,6 +10,7 @@ export interface PostgresTestEnv {
   authPool: Pool;
   appPool: Pool;
   workerPool: Pool;
+  searchIndexerPool: Pool;
   stop: () => Promise<void>;
 }
 
@@ -20,6 +21,7 @@ const BOOTSTRAP_FILES = new Set([
   "0004_partition_direct_access_lockdown.sql",
   "0005_schema_owner_migrations.sql",
   "0006_auth_role_bootstrap.sql",
+  "0019_search_indexer_role_bootstrap.sql",
 ]);
 
 /**
@@ -64,6 +66,11 @@ export async function startPostgresTestEnv(): Promise<PostgresTestEnv> {
     max: 5,
   });
 
+  const searchIndexerPool = new Pool({
+    connectionString: `postgres://search_indexer_user:search_idx_dev_pass@${host}:${port}/${db}`,
+    max: 5,
+  });
+
   return {
     container,
     ownerPool,
@@ -71,12 +78,53 @@ export async function startPostgresTestEnv(): Promise<PostgresTestEnv> {
     authPool,
     appPool,
     workerPool,
+    searchIndexerPool,
     stop: async () => {
+      await searchIndexerPool.end();
       await appPool.end();
       await workerPool.end();
       await authPool.end();
       await schemaOwnerPool.end();
       await ownerPool.end();
+      await container.stop();
+    },
+  };
+}
+
+export async function startMeiliTestContainer(): Promise<{
+  container: StartedTestContainer;
+  url: string;
+  masterKey: string;
+  stop: () => Promise<void>;
+}> {
+  const masterKey = "nexushub_test_meili_master_key_strong_32chars";
+  const container = await new GenericContainer("getmeili/meilisearch:v1.12")
+    .withEnvironment({
+      MEILI_MASTER_KEY: masterKey,
+      MEILI_NO_ANALYTICS: "true",
+      MEILI_ENV: "development",
+    })
+    .withExposedPorts(7700)
+    .start();
+
+  const url = `http://${container.getHost()}:${container.getMappedPort(7700)}`;
+  // Đợi /health sẵn sàng
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${url}/health`);
+      if (r.ok) break;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  return {
+    container,
+    url,
+    masterKey,
+    stop: async () => {
       await container.stop();
     },
   };

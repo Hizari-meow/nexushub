@@ -14,6 +14,8 @@
     "dev:web": "pnpm --filter @nexushub/web dev",
     "db:migrate": "pnpm --filter @nexushub/db migrate",
     "seed:demo": "node --experimental-strip-types scripts/seed-demo.ts",
+    "search:reindex": "node --experimental-strip-types scripts/search-reindex.ts",
+    "search:check-consistency": "node --experimental-strip-types scripts/search-check-consistency.ts",
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
     "lint": "eslint .",

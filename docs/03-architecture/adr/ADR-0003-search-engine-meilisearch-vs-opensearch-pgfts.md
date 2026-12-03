@@ -1,7 +1,7 @@
 # ADR-0003: Công cụ Tìm kiếm & Lọc Quyền — Meilisearch vs OpenSearch vs PostgreSQL FTS
 
-- **Trạng thái:** Accepted — Đã kiểm chứng thực nghiệm bằng số đo ở `SPIKE-03B` (2026-12-02, chờ xác nhận cuối của chủ dự án trước khi viết code sản phẩm GĐ5)
-- **Ngày:** 2026-11-27 (Cập nhật số đo `SPIKE-03B`: 2026-12-02)
+- **Trạng thái:** Accepted — Đã duyệt sau thực nghiệm `SPIKE-03B` (2026-12-03: Meilisearch + hậu kiểm PostgreSQL fail-closed)
+- **Ngày:** 2026-11-27 (Cập nhật số đo & quyết định duyệt `SPIKE-03B`: 2026-12-03)
 - **Người đề xuất:** `[VAI: Solution Architect]`
 - **Người duyệt:** `[VAI: Tech Lead / Scrum Master]`
 
@@ -40,7 +40,10 @@ Chi tiết đầy đủ và dữ liệu thô xem tại [spike-03b-report.md](../
 | **Chất lượng `56` truy vấn tiếng Việt (`4` nhóm × `14`)** | **`56 / 56` (`100%` Top-1)** — Không dấu `14/14`, chữ `đ/Đ` `14/14`, sai chính tả nhẹ `14/14`, từ ghép `14/14`; **`0` rò rỉ** `TRAP_DOCS`. | `PG-FTS`: **`42 / 56` (`75%`)** — **sai chính tả nhẹ `0/14` (`0%`)**. `PG-Hybrid` (`pg_trgm`): **`56 / 56` (`100%`)** nhưng đánh đổi `p95 ~ 2,8 giây` trên DB chính. |
 | **Thời gian Index `50.000` docs & RAM Container** | Index ban đầu: **`5,42–6,77 s`** (TB `5,92 s`); cập nhật 1 doc: `p50 = 150,5–178,9 ms`; RAM sau tải: **`256,0–309,1 MiB`** (LMDB `~164–170 MiB`). | Nạp + tạo 2 GIN index: **`10,03–11,06 s`** (TB `10,57 s`); cập nhật 1 doc đồng bộ: `p50 = 80,0–98,7 ms` (`0 ms` lag); RAM container: **`141,4–145,7 MiB`**. |
 
-**Kết luận cập nhật sau `SPIKE-03B`:** Giữ nguyên quyết định chọn **Meilisearch `v1.12` + trường chuẩn hoá tiếng Việt (`đ→d` + bỏ dấu NFD) + lớp Live PostgreSQL Post-Check Fail-Closed theo [ADR-0010](ADR-0010-unified-authorization-and-search-acl-sync.md)** (không cần gộp nhóm quyền ở quy mô `<= 500` phạm vi quyền), đồng thời giữ PostgreSQL làm nguồn sự thật duy nhất để có thể `reindex` toàn bộ bất kỳ lúc nào.
+**Kết luận & Lưu ý Phương pháp luận sau `SPIKE-03B` (Đã duyệt 2026-12-03):**
+1. Duyệt phương án **Meilisearch `v1.12` + trường chuẩn hoá tiếng Việt (`đ→d` + bỏ dấu NFD) + lớp Live PostgreSQL Post-Check Fail-Closed theo [ADR-0010](ADR-0010-unified-authorization-and-search-acl-sync.md)** (chưa cần gộp nhóm quyền ở quy mô `<= 500` phạm vi quyền).
+2. **Ghi chú trung thực về số liệu:** Kết luận đạt ngưỡng của `MeiliHybridE2E` (`p95 = 80,08 ms`) tính trên phân phối gộp 3 vòng, còn xét riêng Vòng 3 có mốc chạm `85,18 / 89,57 ms` (`>=` ngưỡng cảnh báo sát trần `85 ms`) kèm hiện tượng độ trễ tăng dần từ Vòng 1 → Vòng 3 ở cả hai động cơ do trôi môi trường (nhiệt CPU laptop `i9-9880H`, tăng dung lượng mmap và I/O nền Docker Desktop). Trong GĐ5 sẽ gộp câu SQL đọc phạm vi quyền thành **một truy vấn duy nhất**, tái sử dụng kết nối DB an toàn và đo lại trực tiếp trong mạng nội bộ Docker Compose.
+3. **Giới hạn đối chứng:** Bộ 56 câu của `SPIKE-03B` cùng nguồn sinh với corpus mẫu (đã bổ sung thêm `24` câu tiếng Việt độc lập ngoài mẫu vào bộ test GĐ5), và kết quả PostgreSQL phản ánh cách triển khai chuẩn `postgres:16-alpine` (`simple` + `unaccent` + `pg_trgm` `word_similarity` trên đoạn văn), không phải giới hạn tuyệt đối của hệ sinh thái PostgreSQL.
 
 ## 6. Điều kiện xem xét lại (Revisit Triggers)
 - Cân nhắc gộp nhóm token quyền (group/role token compaction) nếu trong tương lai xuất hiện người dùng thuộc **`> 2.000` phạm vi quyền riêng lẻ** làm tăng kích thước payload filter và thời gian đọc quyền từ PostgreSQL.

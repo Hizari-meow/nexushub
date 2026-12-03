@@ -312,3 +312,5 @@ export {
 } from "./doc-sanitize.js";
 export * from "./seed-guard.js";
 export * from "./prod-env.js";
+export * from "./search-utils.js";
+export * from "./search-vn-corpus.js";

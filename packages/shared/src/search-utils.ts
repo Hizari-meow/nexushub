@@ -47,15 +47,23 @@ export interface SearchResponseDto {
   hasMore: boolean;
 }
 
+function stripControlChars(input: string): string {
+  let out = "";
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? " " : input[i];
+  }
+  return out;
+}
+
 /**
  * Chuẩn hoá tiếng Việt phục vụ chỉ mục & truy vấn không dấu:
  * - Chuyển đ -> d, Đ -> D (vì chuẩn Unicode NFD không tách chữ đ/Đ)
  * - Tách tổ hợp dấu NFD và loại bỏ dấu thanh/mũ [\u0300-\u036f]
- * - Loại bỏ ký tự điều khiển [\u0000-\u001f] và gộp khoảng trắng.
+ * - Loại bỏ ký tự điều khiển và gộp khoảng trắng.
  */
 export function foldVietnameseSearchText(input: string): string {
-  return input
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
+  return stripControlChars(input)
     .replace(/đ/g, "d")
     .replace(/Đ/g, "D")
     .normalize("NFD")
@@ -69,10 +77,7 @@ export function foldVietnameseSearchText(input: string): string {
  * Làm sạch chuỗi truy vấn đầu vào từ người dùng (cắt khoảng trắng thừa, bỏ ký tự điều khiển).
  */
 export function normalizeUserSearchQuery(raw: string): string {
-  return raw
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return stripControlChars(raw).replace(/\s+/g, " ").trim();
 }
 
 export function escapeHtmlStrict(text: string): string {
@@ -165,10 +170,7 @@ export function buildFoldedAwareHighlight(
   rawQuery: string,
   maxChars = 220,
 ): { segments: SearchHighlightSegment[]; safeHtml: string } {
-  const cleanText = rawText
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const cleanText = stripControlChars(rawText).replace(/\s+/g, " ").trim();
   if (!cleanText) {
     return { segments: [], safeHtml: "" };
   }

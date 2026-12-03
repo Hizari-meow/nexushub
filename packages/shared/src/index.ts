@@ -314,3 +314,4 @@ export * from "./seed-guard.js";
 export * from "./prod-env.js";
 export * from "./search-utils.js";
 export * from "./search-vn-corpus.js";
+export * from "./meili-client.js";

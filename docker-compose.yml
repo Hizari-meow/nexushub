@@ -35,14 +35,19 @@ services:
   meilisearch:
     image: getmeili/meilisearch:v1.12
     container_name: nexushub_meili
-    profiles: ["search", "extra"]
+    profiles: ["core", "search", "extra"]
     environment:
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-nexushub_meili_dev_key_12345}
       MEILI_NO_ANALYTICS: "true"
     ports:
-      - "${MEILI_PORT:-7702}:7700"
+      - "127.0.0.1:${MEILI_PORT:-7702}:7700"
     volumes:
       - nexushub_meili_data:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:7700/health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
 
   minio:
     image: elestio/minio:latest

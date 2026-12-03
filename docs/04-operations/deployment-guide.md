@@ -13,7 +13,10 @@
     - `DATABASE_MIGRATE_URL` hoặc `PG_SCHEMA_OWNER_PASS` (chạy migration `0006+` bằng `nexushub_schema_owner`, `NOSUPERUSER NOBYPASSRLS`)
     - `DATABASE_APP_URL` hoặc `PG_APP_PASS` (`app_rls_user`, chịu `FORCE RLS`)
     - `DATABASE_WORKER_URL` hoặc `PG_WORKER_PASS` (`worker_system_user`, `NOBYPASSRLS`)
+    - `DATABASE_SEARCH_INDEXER_URL` hoặc `PG_SEARCH_INDEXER_PASS` (`search_indexer_user`, `NOBYPASSRLS`, chỉ đọc cột chỉ mục)
     - `DATABASE_AUTH_URL` hoặc `PG_AUTH_PASS` (`auth_lookup_user`, `NOBYPASSRLS`)
+    - `MEILI_MASTER_KEY` (tối thiểu 32 ký tự ngẫu nhiên — **chỉ cấp cho container `meilisearch` và bước khởi tạo `meili-init`**; `prod-env.ts` từ chối khởi động nếu biến này xuất hiện ở `api` hoặc `worker`)
+    - `MEILI_SEARCH_KEY` (+ tuỳ chọn `MEILI_SEARCH_KEY_UID`, chỉ có quyền `["search"]` cấp riêng cho `api`) và `MEILI_INDEXER_KEY` (quyền ghi tài liệu chỉ mục cấp riêng cho `worker` & CLI `reindex`)
     - `JWT_SECRET` (tối thiểu 32 bytes ngẫu nhiên, ví dụ `openssl rand -base64 48`)
     - `COOKIE_SECURE=true` (bắt buộc bật dưới HTTPS ở staging/production)
     - `ALLOWED_WS_ORIGINS` (danh sách domain web hợp lệ cách nhau bởi dấu phẩy, phục vụ `Origin` check chống CSWSH)
@@ -92,7 +95,8 @@ Kiến trúc triển khai không phụ thuộc nhà cung cấp cloud (chạy tr�
   - [apps/web/Dockerfile](../../apps/web/Dockerfile): kích thước đo thật **`314 MB`** (`76.8 MB` content size, Next.js `standalone`). Giới hạn `mem_limit: 512m`, `cpus: 0.75`, `read_only: true`.
 - **Cô lập mạng trong [docker-compose.prod.yml](../../docker-compose.prod.yml):**
   - Chỉ **duy nhất `caddy`** mở cổng ra host (`80`, `443`).
-  - PostgreSQL (`postgres`), Redis (`redis`), `worker` nằm hoàn toàn trong mạng `internal: true` — không mở cổng ra host/Internet.
+  - PostgreSQL (`postgres`), Redis (`redis`), Meilisearch (`meilisearch`), `worker` nằm hoàn toàn trong mạng `internal: true` — không mở cổng ra host/Internet (`0` khai báo `ports:` cho `meilisearch`).
+  - Phân tách 3 khóa Meilisearch: chạy `docker compose -f docker-compose.prod.yml --env-file .env.production run --rm meili-init` (hoặc [scripts/bootstrap-meili-keys.ts](../../scripts/bootstrap-meili-keys.ts)) một lần với `MEILI_MASTER_KEY` để sinh `MEILI_SEARCH_KEY` (`actions: ["search"]` cho `api`), `MEILI_SEARCH_KEY_UID` (phục vụ ký Tenant Token khoá `workspace_id` nội bộ) và `MEILI_INDEXER_KEY` (cho `worker`). `assertProductionSecurityConfig` từ chối khởi chạy ngoài dev/test nếu khóa yếu/mẫu hoặc nếu truyền nhầm `MEILI_MASTER_KEY` vào `api`/`worker`.
   - [deploy/caddy/Caddyfile.prod](../../deploy/caddy/Caddyfile.prod) tự cấp TLS HTTPS (Let's Encrypt), giới hạn `request_body { max_size 2MB }` (API Express thêm `API_MAX_BODY_SIZE=1mb`), chèn đủ security headers (`Strict-Transport-Security`, `Content-Security-Policy` với `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`), và **trả `404` ngay tại lớp biên** cho `/internal*`, `/api/v1/internal*`, `/metrics`.
 
 ### Các bước cài đặt lần đầu trên Linux Server sạch

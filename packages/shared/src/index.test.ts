@@ -5,6 +5,7 @@ import {
   ACCESS_TOKEN_TTL_SECONDS,
   assertProductionSecurityConfig,
   assertSeedDemoAllowed,
+  createMeiliWorkspaceTenantToken,
   ChannelReorderBuffer,
   createWsHeartbeatWatchdog,
   CreateChannelSchema,
@@ -305,34 +306,96 @@ describe("@nexushub/shared constants and schemas", () => {
       PG_APP_PASS: "pgapp-Prod-6N3kM9xV2qW7",
       PG_AUTH_PASS: "pgauth-Prod-5B8jR2zK4pL9",
       PG_WORKER_PASS: "pgwork-Prod-8C4nT7vX1mQ6",
+      PG_SEARCH_INDEXER_PASS: "pgsrch-Prod-4K9pV2mN7xQ3",
       PG_SCHEMA_OWNER_PASS: "pgmig-Prod-3D9hY6bN2wS5",
+      MEILI_SEARCH_KEY: "meili-srch-9K4vM2pX7wQ8nL3zR",
+      MEILI_INDEXER_KEY: "meili-idx-6H3nB8tV1qZ9mP4kW",
       COOKIE_SECURE: "true",
       ALLOWED_WS_ORIGINS: "https://chat.example.com",
     };
 
-    expect(() => assertProductionSecurityConfig("api", strongEnv)).not.toThrow();
+    const apiEnv = { ...strongEnv, MEILI_INDEXER_KEY: undefined };
+    const workerEnv = { ...strongEnv, MEILI_SEARCH_KEY: undefined };
+    const bootstrapEnv = {
+      NODE_ENV: "production",
+      MEILI_MASTER_KEY: "mMaster-8Q2wE6rT9yU3iO5pA7sD1fG4hJ0kL9zX",
+    };
+
+    expect(() => assertProductionSecurityConfig("api", apiEnv)).not.toThrow();
     expect(() => assertProductionSecurityConfig("gateway", strongEnv)).not.toThrow();
-    expect(() => assertProductionSecurityConfig("worker", strongEnv)).not.toThrow();
+    expect(() => assertProductionSecurityConfig("worker", workerEnv)).not.toThrow();
     expect(() => assertProductionSecurityConfig("migrate", strongEnv)).not.toThrow();
+    expect(() => assertProductionSecurityConfig("meili-bootstrap", bootstrapEnv)).not.toThrow();
+
+    // Tách khóa Meilisearch: cấm truyền MEILI_MASTER_KEY hoặc MEILI_INDEXER_KEY vào API, cấm MEILI_MASTER_KEY vào Worker
+    expect(() =>
+      assertProductionSecurityConfig("api", {
+        ...apiEnv,
+        MEILI_MASTER_KEY: bootstrapEnv.MEILI_MASTER_KEY,
+      }),
+    ).toThrow(/MEILI_MASTER_KEY/);
+    expect(() =>
+      assertProductionSecurityConfig("api", {
+        ...apiEnv,
+        MEILI_INDEXER_KEY: strongEnv.MEILI_INDEXER_KEY,
+      }),
+    ).toThrow(/MEILI_INDEXER_KEY/);
+    expect(() =>
+      assertProductionSecurityConfig("worker", {
+        ...workerEnv,
+        MEILI_MASTER_KEY: bootstrapEnv.MEILI_MASTER_KEY,
+      }),
+    ).toThrow(/MEILI_MASTER_KEY/);
+    expect(() =>
+      assertProductionSecurityConfig("api", {
+        ...apiEnv,
+        MEILI_SEARCH_KEY: "nexushub_meili_dev_key_12345",
+      }),
+    ).toThrow(/MEILI_SEARCH_KEY/);
+
+    // Kiểm tra ký Meilisearch Tenant Token khoá cứng workspace_id (HS256)
+    const tenantToken = createMeiliWorkspaceTenantToken({
+      searchKey: apiEnv.MEILI_SEARCH_KEY!,
+      searchKeyUid: "00000000-0000-4000-8800-000000000001",
+      workspaceId: "01936c8e-7b1a-7000-8000-000000000009",
+      ttlSeconds: 60,
+    });
+    const parts = tenantToken.split(".");
+    expect(parts).toHaveLength(3);
+    const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as {
+      apiKeyUid: string;
+      searchRules: Record<string, { filter: string }>;
+    };
+    expect(claims.apiKeyUid).toBe("00000000-0000-4000-8800-000000000001");
+    expect(claims.searchRules.nexushub_search?.filter).toBe(
+      'workspace_id = "01936c8e-7b1a-7000-8000-000000000009"',
+    );
+    expect(() =>
+      createMeiliWorkspaceTenantToken({
+        searchKey: apiEnv.MEILI_SEARCH_KEY!,
+        searchKeyUid: "00000000-0000-4000-8800-000000000001",
+        workspaceId: 'bad" OR 1=1',
+      }),
+    ).toThrow(/Invalid workspaceId/);
 
     // Dùng lại bí mật dev hoặc placeholder -> từ chối
     expect(() =>
       assertProductionSecurityConfig("api", {
-        ...strongEnv,
+        ...apiEnv,
         JWT_SECRET: "nexushub_dev_jwt_secret_minimum_32_bytes_key",
       }),
     ).toThrow(/JWT_SECRET/);
 
     expect(() =>
       assertProductionSecurityConfig("worker", {
-        ...strongEnv,
+        ...workerEnv,
         PG_WORKER_PASS: "worker_sys_dev_pass",
       }),
     ).toThrow(/PG_WORKER_PASS/);
 
     expect(() =>
       assertProductionSecurityConfig("api", {
-        ...strongEnv,
+        ...apiEnv,
         COOKIE_SECURE: "false",
       }),
     ).toThrow(/COOKIE_SECURE/);

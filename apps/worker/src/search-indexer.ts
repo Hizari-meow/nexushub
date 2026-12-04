@@ -886,44 +886,48 @@ export async function startSearchIndexerLoop(deps: {
     }
     draining = true;
     const run = (async () => {
-      let totalProcessed = 0;
-      let batchFailed = false;
       try {
         do {
-          dirty = false;
-          let claimedCount = 0;
-          const count = await processSearchOutboxBatch({
-            searchIndexerPool: deps.searchIndexerPool,
-            meiliClient: deps.meiliClient,
-            batchSize,
-            workerCount: shard.workerCount,
-            workerIndex: shard.workerIndex,
-            indexUid,
-            waitForMeiliTasks: true,
-            onClaimed: (n) => {
-              claimedCount = n;
-            },
-          });
-          totalProcessed += count;
-          if (count > 0) {
-            deps.metrics?.searchOutboxIndexedTotal.inc(count);
+          let totalProcessed = 0;
+          let batchFailed = false;
+          try {
+            do {
+              dirty = false;
+              let claimedCount = 0;
+              const count = await processSearchOutboxBatch({
+                searchIndexerPool: deps.searchIndexerPool,
+                meiliClient: deps.meiliClient,
+                batchSize,
+                workerCount: shard.workerCount,
+                workerIndex: shard.workerIndex,
+                indexUid,
+                waitForMeiliTasks: true,
+                onClaimed: (n) => {
+                  claimedCount = n;
+                },
+              });
+              totalProcessed += count;
+              if (count > 0) {
+                deps.metrics?.searchOutboxIndexedTotal.inc(count);
+              }
+              if (claimedCount === batchSize) {
+                dirty = true;
+              }
+            } while (dirty && !stopped && !paused);
+          } catch (err) {
+            batchFailed = true;
+            deps.logger.error({ err }, "Search indexer drain error");
           }
-          if (claimedCount === batchSize) {
-            dirty = true;
+          // Cập nhật backlog metrics KỂ CẢ KHI Meilisearch lỗi/ngắt kết nối để cảnh báo tồn đọng hoạt động thật;
+          // khi hoàn toàn rảnh rỗi chỉ làm mới tối đa mỗi 5s tránh quét bảng mỗi 120ms.
+          if (
+            deps.metrics &&
+            (totalProcessed > 0 || batchFailed || Date.now() - lastBacklogInspectAt >= 5_000)
+          ) {
+            await updateBacklogMetrics();
           }
         } while (dirty && !stopped && !paused);
-      } catch (err) {
-        batchFailed = true;
-        deps.logger.error({ err }, "Search indexer drain error");
       } finally {
-        // Cập nhật backlog metrics KỂ CẢ KHI Meilisearch lỗi/ngắt kết nối để cảnh báo tồn đọng hoạt động thật;
-        // khi hoàn toàn rảnh rỗi chỉ làm mới tối đa mỗi 5s tránh quét bảng mỗi 120ms.
-        if (
-          deps.metrics &&
-          (totalProcessed > 0 || batchFailed || Date.now() - lastBacklogInspectAt >= 5_000)
-        ) {
-          await updateBacklogMetrics();
-        }
         draining = false;
         activeDrainPromise = null;
       }

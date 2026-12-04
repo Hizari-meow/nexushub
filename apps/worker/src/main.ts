@@ -104,14 +104,15 @@ async function bootstrap(): Promise<void> {
   const wikiStaleLoop = startWikiStaleLoop({ workerPool, logger });
 
   let searchIndexerLoop: Awaited<ReturnType<typeof startSearchIndexerLoop>> | null = null;
+  let searchMeiliClient: MeiliHttpClient | null = null;
   if (process.env.SEARCH_INDEXER_ENABLED !== "false") {
     try {
       const shard = resolveSearchIndexerShardConfig();
       const meiliAuth = await resolveWorkerMeiliIndexerAuth();
-      const meiliClient = new MeiliHttpClient(meiliAuth.host, meiliAuth.indexerKey);
+      searchMeiliClient = new MeiliHttpClient(meiliAuth.host, meiliAuth.indexerKey);
       searchIndexerLoop = await startSearchIndexerLoop({
         searchIndexerPool,
-        meiliClient,
+        meiliClient: searchMeiliClient,
         redisSub,
         logger,
         metrics,
@@ -160,6 +161,7 @@ async function bootstrap(): Promise<void> {
     if (searchIndexerLoop) {
       await searchIndexerLoop.stop();
     }
+    searchMeiliClient?.close();
     await relayLoop.stop();
     clearInterval(partTimer);
     server.close();

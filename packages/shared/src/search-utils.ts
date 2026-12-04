@@ -124,9 +124,21 @@ function sliceSegmentsWindow(
   for (const seg of segments) {
     const segEnd = cursor + seg.text.length;
     if (segEnd > windowStart && cursor < windowEnd) {
-      const localStart = Math.max(0, windowStart - cursor);
-      const localEnd = Math.min(seg.text.length, windowEnd - cursor);
-      const part = seg.text.slice(localStart, localEnd);
+      let localStart = Math.max(0, windowStart - cursor);
+      let localEnd = Math.min(seg.text.length, windowEnd - cursor);
+      if (localStart > 0 && localStart < seg.text.length) {
+        const code = seg.text.charCodeAt(localStart);
+        if (code >= 0xdc00 && code <= 0xdfff) {
+          localStart += 1;
+        }
+      }
+      if (localEnd > 0 && localEnd < seg.text.length) {
+        const prevCode = seg.text.charCodeAt(localEnd - 1);
+        if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+          localEnd -= 1;
+        }
+      }
+      const part = seg.text.slice(localStart, Math.max(localStart, localEnd));
       if (part.length > 0) {
         const prev = sliced[sliced.length - 1];
         if (prev && prev.match === seg.match) {

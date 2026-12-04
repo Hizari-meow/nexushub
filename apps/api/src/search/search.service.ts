@@ -9,6 +9,7 @@ import {
   Injectable,
   Optional,
   ServiceUnavailableException,
+  type OnModuleDestroy,
 } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import {
@@ -100,7 +101,7 @@ interface PostCheckedData {
 }
 
 @Injectable()
-export class SearchService {
+export class SearchService implements OnModuleDestroy {
   private readonly hlNonce = crypto.randomBytes(6).toString("hex");
   private readonly openSentinel: string;
   private readonly closeSentinel: string;
@@ -121,6 +122,19 @@ export class SearchService {
   ) {
     this.openSentinel = `__NH_HL_O_${this.hlNonce}__`;
     this.closeSentinel = `__NH_HL_C_${this.hlNonce}__`;
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    if (!this.clientPromise) return;
+    const promise = this.clientPromise;
+    this.clientPromise = null;
+    try {
+      const runtime = await promise;
+      runtime.client.close();
+      runtime.legacyFetchClient.close();
+    } catch {
+      // Bỏ qua nếu quá trình khởi tạo runtime chưa hoàn tất trước khi shutdown
+    }
   }
 
   private getMeiliRuntime(): Promise<{

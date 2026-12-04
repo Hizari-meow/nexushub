@@ -137,6 +137,11 @@ export interface ChannelBufferStats {
  * - Đảm bảo thứ tự đơn điệu cho edit (`editVersion`), deleted luôn thắng edit, và reaction (`reactionVersion` theo `(seq, userId, emoji)`).
  * - Giới hạn cửa sổ bộ nhớ trượt (`DEFAULT_MAX_BUFFER_MESSAGES` / `MAX_EXPANDED_BUFFER_MESSAGES`) và xả Map/Set phụ cho `seq <= evictedFloorSeq` (`RSK-026`).
  */
+export interface PrependHistoryResult {
+  retainedOlder: boolean;
+  cappedAtMax: boolean;
+}
+
 export class ChannelReorderBuffer {
   private readonly bySeq = new Map<number, ChatMessageItem>();
   private readonly pendingMutations = new Map<
@@ -224,7 +229,7 @@ export class ChannelReorderBuffer {
 
   seed(messages: ChatMessageItem[]): void {
     for (const raw of messages) {
-      if (raw.seq <= this.evictedFloorSeq) continue;
+      if (!Number.isInteger(raw.seq) || raw.seq < 0 || raw.seq <= this.evictedFloorSeq) continue;
       const msg = this.applyWithPending(raw);
       const existing = this.bySeq.get(msg.seq);
       this.bySeq.set(msg.seq, existing ? this.mergeIncoming(existing, msg) : msg);
@@ -239,25 +244,35 @@ export class ChannelReorderBuffer {
    * Nạp lịch sử cũ hơn khi người dùng chủ động bấm "Tải thêm tin cũ":
    * mở rộng cửa sổ tối đa tới `MAX_EXPANDED_BUFFER_MESSAGES` và xả tiếp phần vượt trần nếu chạm ngưỡng.
    */
-  prependHistory(messages: ChatMessageItem[]): void {
-    if (messages.length === 0) return;
+  prependHistory(messages: ChatMessageItem[]): PrependHistoryResult {
+    const valid = messages.filter((raw) => Number.isInteger(raw.seq) && raw.seq >= 0);
+    const alreadyCapped =
+      this.windowLimit !== Number.POSITIVE_INFINITY &&
+      this.ordered.length >= MAX_EXPANDED_BUFFER_MESSAGES;
+    if (valid.length === 0) {
+      return { retainedOlder: false, cappedAtMax: alreadyCapped && this.evictedFloorSeq > 0 };
+    }
+    if (alreadyCapped) {
+      return { retainedOlder: false, cappedAtMax: true };
+    }
+
     if (this.windowLimit !== Number.POSITIVE_INFINITY) {
       const target = Math.min(
         MAX_EXPANDED_BUFFER_MESSAGES,
-        Math.max(this.windowLimit, this.ordered.length + messages.length),
+        Math.max(this.windowLimit, this.ordered.length + valid.length),
       );
       this.windowLimit = Math.max(this.windowLimit, target);
     }
 
     let minBatchSeq = Number.POSITIVE_INFINITY;
-    for (const raw of messages) {
+    for (const raw of valid) {
       if (raw.seq < minBatchSeq) minBatchSeq = raw.seq;
     }
     if (Number.isFinite(minBatchSeq) && minBatchSeq <= this.evictedFloorSeq) {
       this.evictedFloorSeq = Math.max(0, minBatchSeq - 1);
     }
 
-    for (const raw of messages) {
+    for (const raw of valid) {
       const msg = this.applyWithPending(raw);
       const existing = this.bySeq.get(msg.seq);
       this.bySeq.set(msg.seq, existing ? this.mergeIncoming(existing, msg) : msg);
@@ -266,10 +281,17 @@ export class ChannelReorderBuffer {
       }
     }
     this.rebuildOrdered();
+
+    const cappedAtMax =
+      this.windowLimit !== Number.POSITIVE_INFINITY &&
+      this.ordered.length >= MAX_EXPANDED_BUFFER_MESSAGES &&
+      this.evictedFloorSeq > 0;
+    const retainedOlder = Number.isFinite(minBatchSeq) && this.getOldestSeq() <= minBatchSeq;
+    return { retainedOlder, cappedAtMax };
   }
 
   push(raw: ChatMessageItem): ReorderPushResult {
-    if (raw.seq <= this.evictedFloorSeq) {
+    if (!Number.isInteger(raw.seq) || raw.seq < 0 || raw.seq <= this.evictedFloorSeq) {
       return { inserted: false, gapAfterSeq: this.detectGap() };
     }
     const existing = this.bySeq.get(raw.seq);

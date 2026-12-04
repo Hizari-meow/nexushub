@@ -91,6 +91,9 @@ export class MeiliHttpClient {
   ) {
     this.baseUrl = host.replace(/\/+$/, "");
     this.parsedBaseUrl = new URL(this.baseUrl);
+    if (this.parsedBaseUrl.protocol !== "http:" && this.parsedBaseUrl.protocol !== "https:") {
+      throw new Error(`Unsupported Meilisearch protocol: ${this.parsedBaseUrl.protocol}`);
+    }
     const opts =
       typeof timeoutOrOptions === "number" ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
     this.timeoutMs = opts.timeoutMs ?? 8_000;
@@ -144,9 +147,33 @@ export class MeiliHttpClient {
     const isHttps = this.parsedBaseUrl.protocol === "https:";
     const transport = isHttps ? https : http;
     const agent = isHttps ? (this.httpsAgent ?? undefined) : (this.httpAgent ?? undefined);
+    const maxResponseBytes = 64 * 1024 * 1024;
 
     return new Promise<{ status: number; bodyText: string }>((resolve, reject) => {
-      const req = transport.request(
+      let settled = false;
+      let req: http.ClientRequest | null = null;
+      const deadline = setTimeout(() => {
+        const err = new Error(`Meilisearch request timed out after ${this.timeoutMs}ms`);
+        if (req) {
+          req.destroy(err);
+        } else if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }, this.timeoutMs);
+
+      const finish = (err: Error | null, value?: { status: number; bodyText: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        if (err) {
+          reject(err);
+        } else {
+          resolve(value!);
+        }
+      };
+
+      req = transport.request(
         {
           protocol: this.parsedBaseUrl.protocol,
           hostname: this.parsedBaseUrl.hostname,
@@ -158,23 +185,36 @@ export class MeiliHttpClient {
         },
         (res) => {
           const chunks: Buffer[] = [];
+          let totalBytes = 0;
           res.on("data", (chunk: Buffer | string) => {
-            chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+            const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+            totalBytes += buf.byteLength;
+            if (totalBytes > maxResponseBytes) {
+              const sizeErr = new Error(
+                `Meilisearch response exceeded maxResponseBytes (${maxResponseBytes})`,
+              );
+              req?.destroy(sizeErr);
+              finish(sizeErr);
+              return;
+            }
+            chunks.push(buf);
           });
           res.on("end", () => {
-            resolve({
+            finish(null, {
               status: res.statusCode ?? 500,
               bodyText: chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "",
             });
           });
-          res.on("error", reject);
+          res.on("close", () => {
+            if (!settled && !res.complete) {
+              finish(new Error("Meilisearch response stream closed prematurely"));
+            }
+          });
+          res.on("error", (err) => finish(err));
         },
       );
       req.setNoDelay(true);
-      req.setTimeout(this.timeoutMs, () => {
-        req.destroy(new Error(`Meilisearch request timed out after ${this.timeoutMs}ms`));
-      });
-      req.on("error", reject);
+      req.on("error", (err) => finish(err));
       if (payloadBuf !== null) {
         req.end(payloadBuf);
       } else {
@@ -445,44 +485,47 @@ export async function bootstrapMeiliScopedKeys(options: {
 }> {
   const indexUid = options.indexUid ?? MEILI_SEARCH_INDEX_UID;
   const adminClient = new MeiliHttpClient(options.host, options.masterKey);
+  try {
+    await adminClient.ensureIndexSettings(indexUid);
 
-  await adminClient.ensureIndexSettings(indexUid);
+    const searchKeyRec = await adminClient.getOrCreateKey({
+      uid: MEILI_SEARCH_KEY_FIXED_UID,
+      name: "NexusHub API Search-Only Key",
+      description: "Read-only search key for apps/api (no document write, no key admin)",
+      actions: ["search"],
+      indexes: [`${indexUid}*`],
+    });
 
-  const searchKeyRec = await adminClient.getOrCreateKey({
-    uid: MEILI_SEARCH_KEY_FIXED_UID,
-    name: "NexusHub API Search-Only Key",
-    description: "Read-only search key for apps/api (no document write, no key admin)",
-    actions: ["search"],
-    indexes: [`${indexUid}*`],
-  });
+    const indexerKeyRec = await adminClient.getOrCreateKey({
+      uid: MEILI_INDEXER_KEY_FIXED_UID,
+      name: "NexusHub Worker Indexer Write Key",
+      description: "Scoped index/document write key for apps/worker and reindex CLI (no key admin)",
+      actions: [
+        "documents.add",
+        "documents.get",
+        "documents.delete",
+        "indexes.create",
+        "indexes.get",
+        "indexes.update",
+        "indexes.delete",
+        "settings.get",
+        "settings.update",
+        "tasks.get",
+        "stats.get",
+      ],
+      indexes: [`${indexUid}*`],
+    });
 
-  const indexerKeyRec = await adminClient.getOrCreateKey({
-    uid: MEILI_INDEXER_KEY_FIXED_UID,
-    name: "NexusHub Worker Indexer Write Key",
-    description: "Scoped index/document write key for apps/worker and reindex CLI (no key admin)",
-    actions: [
-      "documents.add",
-      "documents.get",
-      "documents.delete",
-      "indexes.create",
-      "indexes.get",
-      "indexes.update",
-      "indexes.delete",
-      "settings.get",
-      "settings.update",
-      "tasks.get",
-      "stats.get",
-    ],
-    indexes: [`${indexUid}*`],
-  });
-
-  return {
-    indexUid,
-    searchKeyUid: searchKeyRec.uid,
-    searchKey: searchKeyRec.key,
-    indexerKeyUid: indexerKeyRec.uid,
-    indexerKey: indexerKeyRec.key,
-  };
+    return {
+      indexUid,
+      searchKeyUid: searchKeyRec.uid,
+      searchKey: searchKeyRec.key,
+      indexerKeyUid: indexerKeyRec.uid,
+      indexerKey: indexerKeyRec.key,
+    };
+  } finally {
+    adminClient.close();
+  }
 }
 
 /**

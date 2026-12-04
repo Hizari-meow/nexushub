@@ -6,6 +6,7 @@ import { useParams, useRouter } from "next/navigation";
 import {
   ChannelReorderBuffer,
   createWsHeartbeatWatchdog,
+  MAX_EXPANDED_BUFFER_MESSAGES,
   WS_HEARTBEAT_INTERVAL_MS,
   type ChatMessageItem,
   type UnreadChannelSummaryItem,
@@ -106,9 +107,15 @@ export default function WorkspaceDetailPage() {
     const ordered = [...bufferRef.current.getMessages()];
     setMessages(ordered);
     const oldestSeq = bufferRef.current.getOldestSeq();
-    if (bufferRef.current.getEvictedFloorSeq() > 0 && oldestSeq > 1) {
+    if (
+      bufferRef.current.getEvictedFloorSeq() > 0 &&
+      oldestSeq > 1 &&
+      ordered.length < MAX_EXPANDED_BUFFER_MESSAGES
+    ) {
       setHasMoreHistory(true);
       setNextBeforeSeq((prev) => (prev === null || prev < oldestSeq ? oldestSeq : prev));
+    } else if (ordered.length >= MAX_EXPANDED_BUFFER_MESSAGES) {
+      setHasMoreHistory(false);
     }
     const confirmedClientIds = new Set(ordered.map((m) => m.clientMessageId));
     setPendingOutgoing((prev) => prev.filter((p) => !confirmedClientIds.has(p.clientMessageId)));
@@ -758,10 +765,14 @@ export default function WorkspaceDetailPage() {
     }>(
       `/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages?beforeSeq=${nextBeforeSeq}&limit=30`,
     );
-    bufferRef.current.prependHistory(hist.items);
+    const prepended = bufferRef.current.prependHistory(hist.items);
     syncMessagesFromBuffer();
-    setHasMoreHistory(hist.hasMore);
-    setNextBeforeSeq(hist.nextBeforeSeq);
+    if (prepended.cappedAtMax) {
+      setHasMoreHistory(false);
+    } else {
+      setHasMoreHistory(hist.hasMore);
+      setNextBeforeSeq(hist.nextBeforeSeq);
+    }
   }
 
   async function handleCreateChannel(e: FormEvent<HTMLFormElement>) {

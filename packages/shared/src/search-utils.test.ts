@@ -89,4 +89,14 @@ describe("GĐ5 Search Shared Utilities (Vietnamese Folding, Safe XSS Highlight, 
       expect(docKeys.has(q.expectedDocKey)).toBe(true);
     }
   });
+
+  it("never leaves orphan UTF-16 surrogates when cropping highlights near 4-byte emojis", () => {
+    const prefix = "a".repeat(78);
+    const text = `${prefix} 👍👍 ${"b".repeat(80)} __O__target__C__ tail`;
+    const parsed = parseSentinelHighlight(text, "__O__", "__C__", { maxChars: 90 });
+    const joined = parsed.segments.map((s) => s.text).join("");
+    expect(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(joined),
+    ).toBe(false);
+  });
 });

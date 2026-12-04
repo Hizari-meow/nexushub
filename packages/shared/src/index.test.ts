@@ -457,12 +457,26 @@ describe("@nexushub/shared constants and schemas", () => {
     const seedItems = Array.from({ length: 10 }, (_, idx) => makeMsg(2_501 + idx));
     smallBuf.seed(seedItems);
     const giantHistory = Array.from({ length: 2_500 }, (_, idx) => makeMsg(idx + 1));
-    smallBuf.prependHistory(giantHistory);
+    const prependRes = smallBuf.prependHistory(giantHistory);
 
     const expandedStats = smallBuf.getBufferStats();
     expect(expandedStats.windowLimit).toBe(MAX_EXPANDED_BUFFER_MESSAGES);
     expect(expandedStats.size).toBe(MAX_EXPANDED_BUFFER_MESSAGES);
     expect(smallBuf.getOldestSeq()).toBe(511);
     expect(smallBuf.getLatestSeq()).toBe(2_510);
+    expect(prependRes.cappedAtMax).toBe(true);
+    expect(prependRes.retainedOlder).toBe(false);
+
+    // Khi đã chạm trần 2.000 tin, prependHistory kế tiếp không làm rơi/nhảy cóc trang đã có
+    const cappedAgain = smallBuf.prependHistory(
+      Array.from({ length: 30 }, (_, idx) => makeMsg(481 + idx)),
+    );
+    expect(cappedAgain).toEqual({ retainedOlder: false, cappedAtMax: true });
+    expect(smallBuf.getOldestSeq()).toBe(511);
+
+    // Dữ liệu seq không hợp lệ (NaN / âm) bị bỏ qua an toàn
+    const invalidRes = smallBuf.push({ ...makeMsg(9999), seq: Number.NaN });
+    expect(invalidRes.inserted).toBe(false);
+    expect(smallBuf.getBufferStats().size).toBe(MAX_EXPANDED_BUFFER_MESSAGES);
   });
 });

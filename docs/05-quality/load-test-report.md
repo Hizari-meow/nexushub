@@ -119,3 +119,58 @@ Cấu hình chi tiết chuẩn triển khai được ghi tại [deployment-guide
 | **Truy vấn Backlinks (`OWNER`)** | `1.000` inbound links (`500` Public + `500` Restricted) | — | **`54,02 ms`** `[47,73..55,15]` | Trả đủ `1.000` link hợp lệ theo quyền Owner. |
 | **Truy vấn Backlinks (`GUEST` bị lọc)** | `1.000` inbound links (`500` Public + `500` Restricted) | — | **`48,13 ms`** `[44,16..63,72]` | Trả `backlinksCount = 0` (`visibleCount = 0`), `0` rò rỉ title/count trang mật. |
 | **Worker Stale Scan (`markStaleWikiPages`)** | **`10.000` trang** (`5.000` quá hạn `verify_due_at <= now`) | — | **`93,02 ms`** `[87,18..96,22]` | Chạy dưới `worker_system_user` quyền tối thiểu theo cột + partial index `idx_wiki_pages_stale_scan`. |
+
+---
+
+## 8. Kết quả Đo Hiệu năng GĐ5 Search — Mạng Nội bộ Docker Compose Thật (`1k / 10k / 50k`, 3 Vòng)
+
+**Nguồn đo & cấu hình thử nghiệm:** [scripts/run-benchmark-gd5.mjs](../../scripts/run-benchmark-gd5.mjs), [scripts/bench-gd5-container-worker.mjs](../../scripts/bench-gd5-container-worker.mjs), dữ liệu JSON đầy đủ tại [benchmark-gd5-results.json](./benchmark-gd5-results.json) (chạy lúc `2026-12-04T00:14:33Z`, thoát mã `0`).
+
+> **Khác biệt cốt lõi so với `SPIKE-03B`:** Toàn bộ lưu lượng benchmark đi qua mạng Docker Compose nội bộ (`internal: true`, **`0` cổng host-mapped**): `bench-driver -> http://api:3100 -> postgres:5432 & http://meilisearch:7700`. API production container dùng **`MEILI_SEARCH_KEY` (chỉ-tìm)** kèm **Workspace Tenant Token HS256**, Worker container dùng **`MEILI_INDEXER_KEY` (ghi)**, và không container runtime nào chứa `MEILI_MASTER_KEY`.
+
+### 8.1 Cấu hình Máy Đo & Tài nguyên Container
+
+| Thành phần | Thông số Thực tế |
+|---|---|
+| **Máy chủ Docker Host** | macOS (`Darwin 24.6.0 x64`), CPU `Intel(R) Core(TM) i9-9880H @ 2.30GHz` (`16` logical cores), RAM `16 GiB`, Docker Engine `29.8.0` |
+| **Container Images** | `api`/`worker` multi-stage `node:22-alpine` (`NODE_ENV=production`), `postgres:16-alpine`, `getmeili/meilisearch:v1.12`, `redis:7.2-alpine` |
+| **RAM Idle (`docker stats`)** | `api`: `55,45 MiB / 512 MiB`; `worker`: `38,36 MiB / 512 MiB`; `postgres`: `34,65 MiB / 1 GiB`; `redis`: `8,89 MiB / 512 MiB`; `meilisearch`: `105,2 MiB / 768 MiB` |
+| **RAM dưới Tải `50.000` docs (Vòng 1 / 2 / 3)** | `meilisearch`: **`324,7 MiB` / `317,5 MiB` / `606,8 MiB`** (dung lượng index LMDB trên đĩa ổn định `150,36..151,61 MiB`); `postgres`: `95,68 -> 126,7 -> 135,7 MiB`; `api`: `68,54..71,13 MiB`; `worker`: `45,37..47,38 MiB` |
+
+> **Lưu ý vận hành RAM Meilisearch:** Khi chạy liên tiếp 3 vòng tạo và xoá workspace quy mô `50.000` docs trong cùng instance, RSS của Meilisearch đạt đỉnh **`606,8 MiB / 768 MiB`** (`~79%` giới hạn `mem_limit` trong `docker-compose.prod.yml`). Ở môi trường production vượt `50.000` tài liệu hoặc thường xuyên chạy `reindex`, cần nâng `mem_limit` Meilisearch lên `>= 1 GiB` (đã cập nhật vào [pre-deploy-checklist.md](../07-operations/pre-deploy-checklist.md) và [risk-register.md](../08-project/risk-register.md)).
+
+### 8.2 Độ trễ Tìm kiếm E2E qua HTTP API Theo Quy mô Dữ liệu (`1k / 10k / 50k`, Gộp 3 Vòng, `180` truy vấn/ô)
+
+Mỗi truy vấn đi đủ toàn bộ chuỗi: `AuthGuard` (JWT + Redis session/user revoke + PostgreSQL membership) -> Đọc ACL 1 câu SQL -> Meilisearch `POST /indexes/.../search` (với Tenant Token HS256) -> Hậu kiểm fail-closed live trên PostgreSQL (`FORCE RLS`).
+
+| Quy mô Corpus | Số phạm vi quyền | E2E `p50` (gộp 3 vòng) | E2E `p95` (gộp 3 vòng) | E2E `p99` (gộp 3 vòng) | Theo từng Vòng `p95` (`R1 / R2 / R3`) | Thời gian `reindex` (`R1 / R2 / R3`) |
+|---|---|---|---|---|---|---|
+| **`1.000` docs** | `100` / `300` / `500` | `56,71 / 55,12 / 58,05 ms` | `84,13 / 87,23 / 102,28 ms` | `108,63 / 100,24 / 143,55 ms` | `500` scopes: `102,28 / 92,77 / 94,21 ms` | `0,60 / 1,07 / 0,65 s` |
+| **`10.000` docs** | `100` / `300` / `500` | `44,76 / 52,15 / 52,02 ms` | **`71,91 / 86,26 / 79,35 ms`** | `94,06 / 100,47 / 90,62 ms` | `500` scopes: `87,60 / 67,84 / 70,40 ms` | `1,80 / 1,64 / 1,99 s` |
+| **`50.000` docs** | `100` scopes | `56,04 ms` | `100,65 ms` | `139,12 ms` | `71,42 / 69,84 / 127,42 ms` | `15,35 / 19,22 / 32,06 s` |
+| **`50.000` docs** | `300` scopes | `57,47 ms` | **`90,87 ms`** | `127,68 ms` | `79,44 / 67,75 / 115,90 ms` | `15,35 / 19,22 / 32,06 s` |
+| **`50.000` docs** | `500` scopes | `52,73 ms` | `100,68 ms` | `114,54 ms` | `68,65 / 71,86 / 110,25 ms` | `15,35 / 19,22 / 32,06 s` |
+
+- **Đánh giá trung thực so với SLA (`p95 < 100 ms`, `p99 < 200 ms`):**
+  - Toàn bộ **`p99` ở cả 3 mốc (`90,62..143,55 ms`) đều đạt ngưỡng `< 200 ms`**, kể cả khi cộng thêm chi phí HTTP API, `AuthGuard`, đọc scope ACL và hậu kiểm PostgreSQL fail-closed.
+  - Ở `50.000` tài liệu, Vòng 1 và Vòng 2 giữ **`p95 = 67,75..79,44 ms`** (dưới trần `100 ms`), nhưng Vòng 3 có hiện tượng môi trường trôi / tranh chấp CPU Docker Desktop (cùng lúc tốc độ `sendMessage` thuần Postgres không chạm Meili cũng chậm từ `12,79 ms` Vòng 2 lên `25,78 ms` Vòng 3 và RAM Meili tăng lên `606,8 MiB`), đẩy `p95` gộp 3 vòng tại `100`/`500` scopes chạm `100,65 ms` / `100,68 ms` (`+0,65..+0,68 ms` sát trần `100 ms`).
+
+### 8.3 Tối ưu Truy vấn SQL Đọc Phạm vi Quyền & Dùng chung Kết nối (`50.000` docs, Đo Xen kẽ)
+
+Thay vì thực thi 4 câu SQL rời rạc để tổng hợp `acl_tokens` và mượn 2 kết nối Pool riêng cho `readEffectiveScopes` (`Tx1`) và `postCheckHits` (`Tx2`), `SearchService` gộp đọc quyền thành **1 câu SQL `UNION ALL`** (`readEffectiveScopesSingleSqlTx`) và chạy tuần tự `Tx1` rồi `Tx2` trên **cùng 1 `PoolClient`** (`withDedicatedClient` — vẫn là 2 transaction độc lập để bảo toàn ranh giới `FORCE RLS` fail-closed). Kết quả đo xen kẽ trên mạng Compose thật (`180` truy vấn/nhóm gộp 3 vòng):
+
+| Phạm vi Quyền (`50k` docs) | Chế độ `legacy_multi_query` (`p50 / p95 / p99`) | Chế độ `optimized` — 1 SQL + Shared `PoolClient` (`p50 / p95 / p99`) | Chênh lệch Thực tế |
+|---|---|---|---|
+| **`100` scopes** | `54,11 / 93,47 / 125,05 ms` | **`50,36 / 91,42 / 112,63 ms`** | **`p50 -3,75 ms (-6,9%)`**, `p95 -2,05 ms`, `p99 -12,42 ms` |
+| **`300` scopes** | `55,72 / 92,60 / 110,17 ms` | **`51,02 / 96,42 / 118,69 ms`** | **`p50 -4,70 ms (-8,4%)`**, tail chịu nhiễu mạng/Meili (`+3,82..+8,52 ms`) |
+| **`500` scopes** | `55,54 / 90,97 / 115,61 ms` | **`54,05 / 108,92 / 129,58 ms`** | **`p50 -1,49 ms (-2,7%)`**, tail Vòng 3 có spike CPU (`110,28..129,96 ms`) |
+
+- **Diễn giải kỹ thuật:** Vì RTT nội bộ Compose tới PostgreSQL `< 1 ms`, việc cắt từ `4 -> 1` round-trip đọc scope + bỏ `1` lần checkout connection pool giúp giảm ổn định **`1,5–4,7 ms` ở `p50`** và giảm áp lực connection pool khi tải cao; phần đuôi `p95/p99` (`~90–130 ms`) vẫn do tác vụ Meilisearch HTTP/BM25 (`~20–40 ms`) và lập lịch CPU container chi phối.
+
+### 8.4 Độ trễ Đồng bộ Outbox -> Searchable & Tác động lên Đường Ghi Chat (`sendMessage`)
+
+| Chỉ số Đo trong Mạng Compose Thật | Khối lượng / Phạm vi | Kết quả Thực tế (Gộp 3 Vòng) | Ghi chú Kỹ thuật |
+|---|---|---|---|
+| **Outbox -> Searchable Sync Lag** | `75` tin nhắn mới (`25` × 3 vòng) | **`p50 56,47 ms` \| `p95 143,71 ms` \| `p99 170,15 ms`** (`min 35,05`, `max 324,82 ms`) | Trigger ghi `search_outbox_events` trong cùng Tx + Worker polling `120 ms` + batch upsert Meilisearch (`< 500 ms`). |
+| **`sendMessage` trước khi bật Search Trigger** | `360` tin nhắn (`120` × 3 vòng) | `p50 15,82 ms` \| `p95 36,52 ms` \| `p99 44,22 ms` | Đường ghi chuẩn GĐ3. |
+| **`sendMessage` có Search Trigger + Worker chạy nền** | `360` tin nhắn (`120` × 3 vòng), `6` SQL client | **`p50 17,05 ms` \| `p95 31,28 ms` \| `p99 39,31 ms`** (`+1,23 ms` ở `p50`) | Vẫn giữ nguyên **`O(1)` (`6` câu SQL phía API)**, hoàn toàn không gọi Meilisearch đồng bộ trong request chat. |

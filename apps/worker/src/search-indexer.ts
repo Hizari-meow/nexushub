@@ -414,6 +414,7 @@ export type VersionedApplyResult =
  */
 export async function applyVersionedSearchEvent(params: {
   searchIndexerPool: Pool;
+  existingTxClient?: PoolClient;
   meiliClient: MeiliHttpClient;
   workspaceId: string;
   entityType: SearchResultKind;
@@ -427,9 +428,21 @@ export async function applyVersionedSearchEvent(params: {
   const indexUid = params.indexUid ?? MEILI_SEARCH_INDEX_UID;
   const waitTask = params.waitForMeiliTask ?? true;
 
-  const client = await params.searchIndexerPool.connect();
+  const ownsClient = !params.existingTxClient;
+  const client = params.existingTxClient ?? (await params.searchIndexerPool.connect());
+  const finishOk = async () => {
+    if (ownsClient) {
+      await client.query("COMMIT");
+    } else {
+      await client.query("RELEASE SAVEPOINT sp_search_evt");
+    }
+  };
   try {
-    await client.query("BEGIN");
+    if (ownsClient) {
+      await client.query("BEGIN");
+    } else {
+      await client.query("SAVEPOINT sp_search_evt");
+    }
     await client.query("SELECT set_config('app.workspace_id', $1, true)", [params.workspaceId]);
 
     const stateRes = await client.query<{ last_version: string; is_deleted: boolean }>(
@@ -459,19 +472,19 @@ export async function applyVersionedSearchEvent(params: {
       if (waitTask) {
         await params.meiliClient.waitForTask(taskUid);
       }
-      await client.query("COMMIT");
+      await finishOk();
       return "deleted_tombstone";
     }
 
     // Nếu đã mang dấu tombstone xoá -> cấm tuyệt đối UPSERT hồi sinh!
     if (prevDeleted) {
-      await client.query("COMMIT");
+      await finishOk();
       return "skipped_tombstone";
     }
 
     // Chặn sự kiện UPSERT đến trễ có phiên bản cũ/trùng
     if (prev && params.entityVersion <= prevVersion) {
-      await client.query("COMMIT");
+      await finishOk();
       return "skipped_stale_version";
     }
 
@@ -496,7 +509,7 @@ export async function applyVersionedSearchEvent(params: {
       if (waitTask) {
         await params.meiliClient.waitForTask(taskUid);
       }
-      await client.query("COMMIT");
+      await finishOk();
       return "deleted_tombstone";
     }
 
@@ -514,7 +527,7 @@ export async function applyVersionedSearchEvent(params: {
       if (waitTask) {
         await params.meiliClient.waitForTask(taskUid);
       }
-      await client.query("COMMIT");
+      await finishOk();
       return "removed_lifecycle";
     }
 
@@ -531,13 +544,19 @@ export async function applyVersionedSearchEvent(params: {
     if (waitTask && taskUid !== null) {
       await params.meiliClient.waitForTask(taskUid);
     }
-    await client.query("COMMIT");
+    await finishOk();
     return "indexed";
   } catch (err) {
-    await client.query("ROLLBACK");
+    if (ownsClient) {
+      await client.query("ROLLBACK");
+    } else {
+      await client.query("ROLLBACK TO SAVEPOINT sp_search_evt").catch(() => undefined);
+    }
     throw err;
   } finally {
-    client.release();
+    if (ownsClient) {
+      client.release();
+    }
   }
 }
 
@@ -587,6 +606,7 @@ export async function processSearchOutboxBatch(params: {
       try {
         await applyVersionedSearchEvent({
           searchIndexerPool: params.searchIndexerPool,
+          existingTxClient: claimClient,
           meiliClient: params.meiliClient,
           workspaceId: row.workspace_id,
           entityType: row.entity_type,
@@ -742,7 +762,7 @@ export async function startSearchIndexerLoop(deps: {
 
 /**
  * Đọc toàn bộ tập tài liệu hợp lệ (active, không xoá, không DRAFT, không ARCHIVED) của một workspace từ PostgreSQL
- * bằng role quyền tối thiểu `search_indexer_user` dưới `SET LOCAL app.workspace_id`.
+ * bằng role quyền tối thiểu `search_indexer_user` dưới `SET LOCAL app.workspace_id` với số câu SQL hằng số (không N+1).
  */
 export async function collectCanonicalWorkspaceSearchDocs(
   searchIndexerPool: Pool,
@@ -755,67 +775,277 @@ export async function collectCanonicalWorkspaceSearchDocs(
 
     const docs: MeiliIndexedDocument[] = [];
 
-    // 1. Messages (chỉ lấy deleted_at IS NULL)
-    const msgRes = await client.query<{ id: string }>(
-      `SELECT id FROM messages WHERE workspace_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC`,
+    // 1. Messages (1 câu SQL bulk cho toàn bộ tin nhắn chưa xoá)
+    const msgRes = await client.query<{
+      id: string;
+      channel_id: string;
+      seq: string;
+      content: string;
+      edited_at: Date | null;
+      created_at: Date;
+      channel_name: string | null;
+      channel_type: string | null;
+      sender_name: string | null;
+    }>(
+      `SELECT m.id, m.channel_id, m.seq::text AS seq, m.content, m.edited_at, m.created_at,
+              c.name AS channel_name, c.type AS channel_type, u.display_name AS sender_name
+       FROM messages m
+       JOIN channels c ON c.workspace_id = m.workspace_id AND c.id = m.channel_id
+       LEFT JOIN users u ON u.id = m.sender_id
+       WHERE m.workspace_id = $1 AND m.deleted_at IS NULL
+       ORDER BY m.created_at ASC`,
       [workspaceId],
     );
-    for (const r of msgRes.rows) {
-      const loaded = await loadLiveEntityForSearchTx(client, workspaceId, "MESSAGE", r.id);
-      if (loaded.status === "ACTIVE") docs.push(loaded.doc);
+    for (const row of msgRes.rows) {
+      if (!row.channel_type) continue;
+      const aclTokens =
+        row.channel_type === "PUBLIC"
+          ? [`ws:${workspaceId}:public_channels`, `ch:${row.channel_id}`]
+          : [`ch:${row.channel_id}`];
+      const title =
+        row.channel_type === "DM"
+          ? `Tin nhắn trực tiếp (${row.sender_name ?? "Thành viên"})`
+          : `#${row.channel_name ?? "channel"} — ${row.sender_name ?? "Thành viên"}`;
+      const ts = row.edited_at ?? row.created_at;
+      docs.push({
+        id: toSearchDocKey("MESSAGE", row.id),
+        entity_id: row.id,
+        workspace_id: workspaceId,
+        kind: "MESSAGE",
+        acl_tokens: aclTokens,
+        title,
+        title_folded: foldVietnameseSearchText(title),
+        content: row.content,
+        content_folded: foldVietnameseSearchText(row.content),
+        channel_id: row.channel_id,
+        channel_name: row.channel_type === "DM" ? "DM" : (row.channel_name ?? null),
+        space_id: null,
+        space_name: null,
+        seq: Number(row.seq),
+        updated_at: ts.toISOString(),
+        updated_at_ms: ts.getTime(),
+      });
     }
 
-    // 2. Channels (không gồm DM)
-    const chRes = await client.query<{ id: string }>(
-      `SELECT id FROM channels WHERE workspace_id = $1 AND type <> 'DM' ORDER BY created_at ASC`,
+    // 2. Channels (không gồm DM — 1 câu SQL bulk)
+    const chRes = await client.query<{
+      id: string;
+      type: string;
+      name: string;
+      created_at: Date;
+    }>(
+      `SELECT id, type, name, created_at
+       FROM channels
+       WHERE workspace_id = $1 AND type <> 'DM'
+       ORDER BY created_at ASC`,
       [workspaceId],
     );
-    for (const r of chRes.rows) {
-      const loaded = await loadLiveEntityForSearchTx(client, workspaceId, "CHANNEL", r.id);
-      if (loaded.status === "ACTIVE") docs.push(loaded.doc);
+    for (const row of chRes.rows) {
+      const aclTokens =
+        row.type === "PUBLIC"
+          ? [`ws:${workspaceId}:public_channels`, `ch:${row.id}`]
+          : [`ch:${row.id}`];
+      const title = `#${row.name}`;
+      const desc =
+        row.type === "PUBLIC" ? `Kênh công khai #${row.name}` : `Kênh riêng tư #${row.name}`;
+      docs.push({
+        id: toSearchDocKey("CHANNEL", row.id),
+        entity_id: row.id,
+        workspace_id: workspaceId,
+        kind: "CHANNEL",
+        acl_tokens: aclTokens,
+        title,
+        title_folded: foldVietnameseSearchText(title),
+        content: desc,
+        content_folded: foldVietnameseSearchText(desc),
+        channel_id: row.id,
+        channel_name: row.name,
+        space_id: null,
+        space_name: null,
+        seq: null,
+        updated_at: row.created_at.toISOString(),
+        updated_at_ms: row.created_at.getTime(),
+      });
     }
 
-    // 3. Standalone Docs (deleted_at IS NULL)
-    const docRes = await client.query<{ id: string }>(
-      `SELECT id FROM documents WHERE workspace_id = $1 AND type = 'STANDALONE' AND deleted_at IS NULL ORDER BY created_at ASC`,
+    // 3 & 4. Standalone Docs + Published Wiki Pages (kèm nạp bulk snapshots & yjs updates — không N+1)
+    const docRowsRes = await client.query<{
+      id: string;
+      title: string;
+      type: string;
+      owner_id: string;
+      acl_mode: string;
+      updated_at: Date;
+      space_id: string | null;
+      wiki_status: string | null;
+      space_name: string | null;
+      space_acl_mode: string | null;
+    }>(
+      `SELECT d.id, d.title, d.type, d.owner_id, d.acl_mode,
+              GREATEST(d.updated_at, COALESCE(wp.updated_at, d.updated_at)) AS updated_at,
+              wp.space_id, wp.status AS wiki_status,
+              ws.name AS space_name, ws.acl_mode AS space_acl_mode
+       FROM documents d
+       LEFT JOIN wiki_pages wp ON wp.workspace_id = d.workspace_id AND wp.document_id = d.id
+       LEFT JOIN wiki_spaces ws ON ws.workspace_id = wp.workspace_id AND ws.id = wp.space_id
+       WHERE d.workspace_id = $1
+         AND d.deleted_at IS NULL
+         AND (d.type = 'STANDALONE' OR (d.type = 'WIKI_PAGE' AND wp.status = 'PUBLISHED'))
+       ORDER BY d.created_at ASC`,
       [workspaceId],
     );
-    for (const r of docRes.rows) {
-      const loaded = await loadLiveEntityForSearchTx(client, workspaceId, "DOC", r.id);
-      if (loaded.status === "ACTIVE") docs.push(loaded.doc);
+
+    if (docRowsRes.rows.length > 0) {
+      const targetDocIds = docRowsRes.rows.map((r) => r.id);
+      const [snapBulk, updBulk] = await Promise.all([
+        client.query<{
+          document_id: string;
+          state_blob: Buffer;
+          plain_text_extract: string;
+        }>(
+          `SELECT DISTINCT ON (document_id) document_id, state_blob, plain_text_extract
+           FROM doc_snapshots
+           WHERE workspace_id = $1 AND document_id = ANY($2::uuid[])
+           ORDER BY document_id, snapshot_version DESC`,
+          [workspaceId, targetDocIds],
+        ),
+        client.query<{ document_id: string; update_blob: Buffer }>(
+          `SELECT document_id, update_blob
+           FROM doc_yjs_updates
+           WHERE workspace_id = $1 AND document_id = ANY($2::uuid[])
+           ORDER BY id ASC`,
+          [workspaceId, targetDocIds],
+        ),
+      ]);
+
+      const snapMap = new Map<string, { state_blob: Buffer; plain_text_extract: string }>();
+      for (const s of snapBulk.rows) {
+        snapMap.set(s.document_id, s);
+      }
+      const updMap = new Map<string, Uint8Array[]>();
+      for (const u of updBulk.rows) {
+        if (!u.update_blob?.length) continue;
+        let list = updMap.get(u.document_id);
+        if (!list) {
+          list = [];
+          updMap.set(u.document_id, list);
+        }
+        list.push(new Uint8Array(u.update_blob));
+      }
+
+      const resolveText = (docId: string): string => {
+        const snap = snapMap.get(docId);
+        const upds = updMap.get(docId);
+        if (!upds || upds.length === 0) {
+          if (!snap) return "";
+          if (snap.plain_text_extract) return snap.plain_text_extract;
+          if (snap.state_blob?.length)
+            return extractYjsPlainText([new Uint8Array(snap.state_blob)]);
+          return "";
+        }
+        const blobs: Uint8Array[] = [];
+        if (snap?.state_blob?.length) blobs.push(new Uint8Array(snap.state_blob));
+        blobs.push(...upds);
+        return extractYjsPlainText(blobs);
+      };
+
+      for (const row of docRowsRes.rows) {
+        const plainText = resolveText(row.id);
+        if (row.type === "STANDALONE") {
+          const aclTokens =
+            row.acl_mode === "WORKSPACE"
+              ? [`ws:${workspaceId}:workspace_docs`, `doc:${row.id}`, `user:${row.owner_id}`]
+              : [`doc:${row.id}`, `user:${row.owner_id}`];
+          docs.push({
+            id: toSearchDocKey("DOC", row.id),
+            entity_id: row.id,
+            workspace_id: workspaceId,
+            kind: "DOC",
+            acl_tokens: aclTokens,
+            title: row.title,
+            title_folded: foldVietnameseSearchText(row.title),
+            content: plainText,
+            content_folded: foldVietnameseSearchText(plainText),
+            channel_id: null,
+            channel_name: null,
+            space_id: null,
+            space_name: null,
+            seq: null,
+            updated_at: row.updated_at.toISOString(),
+            updated_at_ms: row.updated_at.getTime(),
+          });
+        } else if (row.space_id) {
+          let aclTokens: string[];
+          if (row.acl_mode === "RESTRICTED") {
+            aclTokens = [`doc:${row.id}`, `user:${row.owner_id}`];
+          } else if (row.space_acl_mode === "RESTRICTED") {
+            aclTokens = [`sp:${row.space_id}`, `doc:${row.id}`, `user:${row.owner_id}`];
+          } else {
+            aclTokens = [
+              `ws:${workspaceId}:workspace_spaces`,
+              `sp:${row.space_id}`,
+              `doc:${row.id}`,
+              `user:${row.owner_id}`,
+            ];
+          }
+          docs.push({
+            id: toSearchDocKey("WIKI_PAGE", row.id),
+            entity_id: row.id,
+            workspace_id: workspaceId,
+            kind: "WIKI_PAGE",
+            acl_tokens: aclTokens,
+            title: row.title,
+            title_folded: foldVietnameseSearchText(row.title),
+            content: plainText,
+            content_folded: foldVietnameseSearchText(plainText),
+            channel_id: null,
+            channel_name: null,
+            space_id: row.space_id,
+            space_name: row.space_name,
+            seq: null,
+            updated_at: row.updated_at.toISOString(),
+            updated_at_ms: row.updated_at.getTime(),
+          });
+        }
+      }
     }
 
-    // 4. Published Wiki Pages (chỉ lấy PUBLISHED và chưa xoá)
-    const wikiRes = await client.query<{ document_id: string }>(
-      `SELECT wp.document_id
-       FROM wiki_pages wp
-       JOIN documents d ON d.workspace_id = wp.workspace_id AND d.id = wp.document_id
-       WHERE wp.workspace_id = $1 AND wp.status = 'PUBLISHED' AND d.deleted_at IS NULL
-       ORDER BY wp.updated_at ASC`,
-      [workspaceId],
-    );
-    for (const r of wikiRes.rows) {
-      const loaded = await loadLiveEntityForSearchTx(
-        client,
-        workspaceId,
-        "WIKI_PAGE",
-        r.document_id,
-      );
-      if (loaded.status === "ACTIVE") docs.push(loaded.doc);
-    }
-
-    // 5. Active Workspace Members
-    const memRes = await client.query<{ id: string }>(
-      `SELECT m.id
+    // 5. Active Workspace Members (1 câu SQL bulk)
+    const memRes = await client.query<{
+      id: string;
+      user_id: string;
+      role: string;
+      joined_at: Date;
+      display_name: string;
+      email: string;
+    }>(
+      `SELECT m.id, m.user_id, m.role, m.joined_at, u.display_name, u.email
        FROM workspace_memberships m
        JOIN users u ON u.id = m.user_id
        WHERE m.workspace_id = $1 AND m.status = 'ACTIVE' AND u.status = 'ACTIVE'
        ORDER BY m.joined_at ASC`,
       [workspaceId],
     );
-    for (const r of memRes.rows) {
-      const loaded = await loadLiveEntityForSearchTx(client, workspaceId, "MEMBER", r.id);
-      if (loaded.status === "ACTIVE") docs.push(loaded.doc);
+    for (const m of memRes.rows) {
+      const content = `${m.display_name} (${m.email}) — ${m.role}`;
+      docs.push({
+        id: toSearchDocKey("MEMBER", m.id),
+        entity_id: m.user_id,
+        workspace_id: workspaceId,
+        kind: "MEMBER",
+        acl_tokens: [`ws:${workspaceId}:members_directory`],
+        title: m.display_name,
+        title_folded: foldVietnameseSearchText(m.display_name),
+        content,
+        content_folded: foldVietnameseSearchText(content),
+        channel_id: null,
+        channel_name: null,
+        space_id: null,
+        space_name: null,
+        seq: null,
+        updated_at: m.joined_at.toISOString(),
+        updated_at_ms: m.joined_at.getTime(),
+      });
     }
 
     await client.query("COMMIT");
@@ -865,25 +1095,29 @@ export async function reindexSearchFromPostgres(params: {
   const orphanIds = scopedExisting.filter((d) => !expectedIdSet.has(d.id)).map((d) => d.id);
 
   if (orphanIds.length > 0) {
-    for (let i = 0; i < orphanIds.length; i += 1000) {
+    const delTaskUids: number[] = [];
+    for (let i = 0; i < orphanIds.length; i += 5000) {
       const taskUid = await params.meiliClient.deleteDocumentsBatch(
-        orphanIds.slice(i, i + 1000),
+        orphanIds.slice(i, i + 5000),
         indexUid,
       );
-      if (taskUid !== null) {
-        await params.meiliClient.waitForTask(taskUid, 60_000);
-      }
+      if (taskUid !== null) delTaskUids.push(taskUid);
+    }
+    for (const uid of delTaskUids) {
+      await params.meiliClient.waitForTask(uid, 120_000);
     }
   }
 
-  for (let i = 0; i < expectedDocs.length; i += 1000) {
+  const addTaskUids: number[] = [];
+  for (let i = 0; i < expectedDocs.length; i += 5000) {
     const taskUid = await params.meiliClient.addDocuments(
-      expectedDocs.slice(i, i + 1000),
+      expectedDocs.slice(i, i + 5000),
       indexUid,
     );
-    if (taskUid !== null) {
-      await params.meiliClient.waitForTask(taskUid, 60_000);
-    }
+    if (taskUid !== null) addTaskUids.push(taskUid);
+  }
+  for (const uid of addTaskUids) {
+    await params.meiliClient.waitForTask(uid, 180_000);
   }
 
   return {

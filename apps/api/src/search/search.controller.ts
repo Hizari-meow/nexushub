@@ -2,7 +2,7 @@ import { Controller, Get, Inject, Param, Query, Req, Res, UseGuards } from "@nes
 import type { Response } from "express";
 import { DEFAULT_SEARCH_LIMIT, type SearchResponseDto } from "@nexushub/shared";
 import { AuthGuard, type AuthenticatedRequest } from "../auth/auth.guards.js";
-import { SearchService } from "./search.service.js";
+import { SearchService, type SearchSqlExecutionMode } from "./search.service.js";
 
 @Controller("api/v1/workspaces/:wsId/search")
 @UseGuards(AuthGuard)
@@ -22,6 +22,13 @@ export class SearchController {
   ): Promise<SearchResponseDto> {
     const parsedLimit =
       limitRaw !== undefined && limitRaw !== "" ? Number(limitRaw) : DEFAULT_SEARCH_LIMIT;
+    let benchSqlMode: SearchSqlExecutionMode | undefined;
+    if (process.env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER === "true") {
+      const hdr = req.headers["x-bench-sql-mode"];
+      if (hdr === "legacy_multi_query" || hdr === "optimized") {
+        benchSqlMode = hdr;
+      }
+    }
     try {
       return await this.searchService.search({
         workspaceId: wsId,
@@ -31,6 +38,7 @@ export class SearchController {
         includeArchived: includeArchived === "true" || includeArchived === "1",
         limit: parsedLimit,
         cursor,
+        sqlMode: benchSqlMode,
       });
     } catch (err) {
       const maybeRateLimit = err as {

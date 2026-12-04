@@ -173,6 +173,8 @@ test("GlobalSearchModal debounces fast typing to bounded requests and aborts sup
     await page.locator('input[name="workspaceName"]').fill(`Debounce WS ${suffix}`);
     await page.getByRole("button", { name: "Tạo mới" }).click();
     await expect(page).toHaveURL(/\/workspaces\/[0-9a-f-]+$/);
+    await expect(page.getByRole("heading", { name: "#general" })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("global-search-trigger")).toBeVisible();
     const wsId = page.url().split("/").pop()!;
 
     const requestedQueries: string[] = [];
@@ -264,6 +266,7 @@ test("GlobalSearchModal debounces fast typing to bounded requests and aborts sup
     });
 
     await page.keyboard.press("Control+k");
+    await expect(page.getByTestId("global-search-modal")).toBeVisible({ timeout: 5_000 });
     const searchInput = page.getByTestId("global-search-input");
     await expect(searchInput).toBeFocused();
 

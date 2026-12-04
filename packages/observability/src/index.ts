@@ -162,6 +162,11 @@ export interface ServiceMetrics {
   docCompactionMaxDocUpdates: Gauge;
   docCompactionOldestAgeSec: Gauge;
   docCompactionLagWarningsTotal: Counter;
+  searchOutboxPendingGauge: Gauge;
+  searchOutboxOldestAgeSec: Gauge;
+  searchOutboxDlqGauge: Gauge;
+  searchOutboxIndexedTotal: Counter;
+  searchOutboxLagWarningsTotal: Counter;
 }
 
 export function createServiceMetrics(serviceName: string): ServiceMetrics {
@@ -220,6 +225,36 @@ export function createServiceMetrics(serviceName: string): ServiceMetrics {
     registers: [registry],
   });
 
+  const searchOutboxPendingGauge = new Gauge({
+    name: "nexushub_search_outbox_pending_count",
+    help: "Number of pending events in search_outbox_events awaiting Meilisearch indexing",
+    registers: [registry],
+  });
+
+  const searchOutboxOldestAgeSec = new Gauge({
+    name: "nexushub_search_outbox_oldest_age_seconds",
+    help: "Age in seconds of the oldest pending row in search_outbox_events",
+    registers: [registry],
+  });
+
+  const searchOutboxDlqGauge = new Gauge({
+    name: "nexushub_search_outbox_dlq_count",
+    help: "Number of dead-lettered events in search_outbox_events",
+    registers: [registry],
+  });
+
+  const searchOutboxIndexedTotal = new Counter({
+    name: "nexushub_search_outbox_indexed_total",
+    help: "Total number of search_outbox_events processed by worker indexer",
+    registers: [registry],
+  });
+
+  const searchOutboxLagWarningsTotal = new Counter({
+    name: "nexushub_search_outbox_lag_warnings_total",
+    help: "Total number of times search outbox backlog exceeded warning thresholds",
+    registers: [registry],
+  });
+
   return {
     registry,
     httpRequestsTotal,
@@ -230,5 +265,10 @@ export function createServiceMetrics(serviceName: string): ServiceMetrics {
     docCompactionMaxDocUpdates,
     docCompactionOldestAgeSec,
     docCompactionLagWarningsTotal,
+    searchOutboxPendingGauge,
+    searchOutboxOldestAgeSec,
+    searchOutboxDlqGauge,
+    searchOutboxIndexedTotal,
+    searchOutboxLagWarningsTotal,
   };
 }

@@ -36,3 +36,21 @@ groups:
         annotations:
           summary: "Gateway ngắt nhiều kết nối chậm (4008 SLOW_CONSUMER)"
           description: "Số lượng peer bị ngắt vì nghẽn backpressure vượt ngưỡng 10 trong 5 phút."
+
+      - alert: NexusHubSearchOutboxBacklogHigh
+        expr: nexushub_search_outbox_pending_count >= 500 or nexushub_search_outbox_oldest_age_seconds >= 30
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Hàng đợi lập chỉ mục tìm kiếm (search_outbox_events) tồn đọng cao"
+          description: "Số sự kiện chờ lập chỉ mục >= 500 hoặc sự kiện lâu nhất chờ >= 30 giây trong 2 phút liên tiếp."
+
+      - alert: NexusHubSearchOutboxDlqDetected
+        expr: nexushub_search_outbox_dlq_count > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Có sự kiện search_outbox_events rơi vào DLQ"
+          description: "Worker lập chỉ mục tìm kiếm phát hiện sự kiện vượt giới hạn retry và chuyển sang trạng thái DLQ."

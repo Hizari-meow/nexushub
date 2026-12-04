@@ -1,7 +1,7 @@
 import { Pool, type PoolClient } from "pg";
 import type { Redis } from "ioredis";
 import * as Y from "yjs";
-import type { Logger } from "@nexushub/observability";
+import type { Logger, ServiceMetrics } from "@nexushub/observability";
 import {
   foldVietnameseSearchText,
   mergeUpdatesInChunks,
@@ -412,10 +412,16 @@ export type VersionedApplyResult =
  * - Bất biến 2 ("Chống lùi phiên bản"): Sự kiện `UPSERT` có `entityVersion <= last_version` bị bỏ qua.
  * - Bất biến 3 ("Đọc trạng thái hiện tại từ PostgreSQL"): Không tin dữ liệu cũ trong sự kiện; đọc trực tiếp từ PostgreSQL dưới `search_indexer_user`.
  */
+export interface MeiliBatchCollector {
+  upserts: Map<string, MeiliIndexedDocument>;
+  deletes: Set<string>;
+}
+
 export async function applyVersionedSearchEvent(params: {
   searchIndexerPool: Pool;
   existingTxClient?: PoolClient;
   meiliClient: MeiliHttpClient;
+  batchCollector?: MeiliBatchCollector;
   workspaceId: string;
   entityType: SearchResultKind;
   entityId: string;
@@ -468,9 +474,14 @@ export async function applyVersionedSearchEvent(params: {
                        updated_at = now()`,
         [params.workspaceId, docKey, params.entityType, params.entityId, nextVer],
       );
-      const taskUid = await params.meiliClient.deleteDocument(docKey, indexUid);
-      if (waitTask) {
-        await params.meiliClient.waitForTask(taskUid);
+      if (params.batchCollector) {
+        params.batchCollector.upserts.delete(docKey);
+        params.batchCollector.deletes.add(docKey);
+      } else {
+        const taskUid = await params.meiliClient.deleteDocument(docKey, indexUid);
+        if (waitTask) {
+          await params.meiliClient.waitForTask(taskUid);
+        }
       }
       await finishOk();
       return "deleted_tombstone";
@@ -505,9 +516,14 @@ export async function applyVersionedSearchEvent(params: {
                        updated_at = now()`,
         [params.workspaceId, docKey, params.entityType, params.entityId, params.entityVersion],
       );
-      const taskUid = await params.meiliClient.deleteDocument(docKey, indexUid);
-      if (waitTask) {
-        await params.meiliClient.waitForTask(taskUid);
+      if (params.batchCollector) {
+        params.batchCollector.upserts.delete(docKey);
+        params.batchCollector.deletes.add(docKey);
+      } else {
+        const taskUid = await params.meiliClient.deleteDocument(docKey, indexUid);
+        if (waitTask) {
+          await params.meiliClient.waitForTask(taskUid);
+        }
       }
       await finishOk();
       return "deleted_tombstone";
@@ -523,9 +539,14 @@ export async function applyVersionedSearchEvent(params: {
                        updated_at = now()`,
         [params.workspaceId, docKey, params.entityType, params.entityId, params.entityVersion],
       );
-      const taskUid = await params.meiliClient.deleteDocument(docKey, indexUid);
-      if (waitTask) {
-        await params.meiliClient.waitForTask(taskUid);
+      if (params.batchCollector) {
+        params.batchCollector.upserts.delete(docKey);
+        params.batchCollector.deletes.add(docKey);
+      } else {
+        const taskUid = await params.meiliClient.deleteDocument(docKey, indexUid);
+        if (waitTask) {
+          await params.meiliClient.waitForTask(taskUid);
+        }
       }
       await finishOk();
       return "removed_lifecycle";
@@ -540,9 +561,14 @@ export async function applyVersionedSearchEvent(params: {
                      updated_at = now()`,
       [params.workspaceId, docKey, params.entityType, params.entityId, params.entityVersion],
     );
-    const taskUid = await params.meiliClient.addDocuments([live.doc], indexUid);
-    if (waitTask && taskUid !== null) {
-      await params.meiliClient.waitForTask(taskUid);
+    if (params.batchCollector) {
+      params.batchCollector.deletes.delete(docKey);
+      params.batchCollector.upserts.set(docKey, live.doc);
+    } else {
+      const taskUid = await params.meiliClient.addDocuments([live.doc], indexUid);
+      if (waitTask && taskUid !== null) {
+        await params.meiliClient.waitForTask(taskUid);
+      }
     }
     await finishOk();
     return "indexed";
@@ -578,7 +604,7 @@ export async function processSearchOutboxBatch(params: {
   indexUid?: string;
   waitForMeiliTasks?: boolean;
 }): Promise<number> {
-  const batchSize = params.batchSize ?? 50;
+  const batchSize = params.batchSize ?? 100;
   const indexUid = params.indexUid ?? MEILI_SEARCH_INDEX_UID;
   const waitTasks = params.waitForMeiliTasks ?? true;
 
@@ -601,6 +627,12 @@ export async function processSearchOutboxBatch(params: {
       return 0;
     }
 
+    // Gom toàn bộ thao tác Meilisearch của lô vào tối đa 1 batch delete + 1 batch upsert
+    // thay vì gọi HTTP + waitForTask từng bản ghi (tăng thông lượng indexer >10× ở kênh nóng).
+    const collector: MeiliBatchCollector = {
+      upserts: new Map(),
+      deletes: new Set(),
+    };
     const doneIds: string[] = [];
     for (const row of rows) {
       try {
@@ -608,13 +640,14 @@ export async function processSearchOutboxBatch(params: {
           searchIndexerPool: params.searchIndexerPool,
           existingTxClient: claimClient,
           meiliClient: params.meiliClient,
+          batchCollector: collector,
           workspaceId: row.workspace_id,
           entityType: row.entity_type,
           entityId: row.entity_id,
           op: row.op,
           entityVersion: Number(row.entity_version),
           indexUid,
-          waitForMeiliTask: waitTasks,
+          waitForMeiliTask: false,
         });
         doneIds.push(row.id);
       } catch {
@@ -637,6 +670,25 @@ export async function processSearchOutboxBatch(params: {
       }
     }
 
+    const meiliTasks: number[] = [];
+    if (collector.deletes.size > 0) {
+      const delUid = await params.meiliClient.deleteDocumentsBatch(
+        Array.from(collector.deletes),
+        indexUid,
+      );
+      if (delUid !== null) meiliTasks.push(delUid);
+    }
+    if (collector.upserts.size > 0) {
+      const addUid = await params.meiliClient.addDocuments(
+        Array.from(collector.upserts.values()),
+        indexUid,
+      );
+      if (addUid !== null) meiliTasks.push(addUid);
+    }
+    if (waitTasks && meiliTasks.length > 0) {
+      await Promise.all(meiliTasks.map((uid) => params.meiliClient.waitForTask(uid)));
+    }
+
     if (doneIds.length > 0) {
       await claimClient.query(
         `UPDATE search_outbox_events
@@ -656,13 +708,50 @@ export async function processSearchOutboxBatch(params: {
   }
 }
 
+export interface SearchOutboxBacklogSnapshot {
+  pendingCount: number;
+  dlqCount: number;
+  oldestPendingAgeSec: number;
+}
+
+/**
+ * Đo độ dài hàng đợi `search_outbox_events` đang chờ lập chỉ mục, số bản ghi DLQ và tuổi bản ghi cũ nhất.
+ */
+export async function inspectSearchOutboxBacklog(
+  searchIndexerPool: Pool,
+): Promise<SearchOutboxBacklogSnapshot> {
+  const res = await searchIndexerPool.query<{
+    pending_count: string;
+    dlq_count: string;
+    oldest_age_sec: string | null;
+  }>(
+    `SELECT
+       COUNT(*) FILTER (WHERE status = 'PENDING')::text AS pending_count,
+       COUNT(*) FILTER (WHERE status = 'DLQ')::text AS dlq_count,
+       COALESCE(
+         EXTRACT(EPOCH FROM (now() - MIN(created_at) FILTER (WHERE status = 'PENDING'))),
+         0
+       )::text AS oldest_age_sec
+     FROM search_outbox_events`,
+  );
+  const row = res.rows[0];
+  return {
+    pendingCount: Number(row?.pending_count ?? 0),
+    dlqCount: Number(row?.dlq_count ?? 0),
+    oldestPendingAgeSec: Number(Number(row?.oldest_age_sec ?? 0).toFixed(2)),
+  };
+}
+
 export async function startSearchIndexerLoop(deps: {
   searchIndexerPool: Pool;
   meiliClient: MeiliHttpClient;
   redisSub?: Redis;
   logger: Logger;
+  metrics?: ServiceMetrics;
   pollIntervalMs?: number;
   batchSize?: number;
+  lagWarnPendingThreshold?: number;
+  lagWarnAgeSecThreshold?: number;
   indexUid?: string;
 }): Promise<{
   triggerDrain: () => Promise<void>;
@@ -671,7 +760,9 @@ export async function startSearchIndexerLoop(deps: {
   stop: () => Promise<void>;
 }> {
   const pollMs = deps.pollIntervalMs ?? 120;
-  const batchSize = deps.batchSize ?? 50;
+  const batchSize = deps.batchSize ?? 100;
+  const lagWarnPending = deps.lagWarnPendingThreshold ?? 500;
+  const lagWarnAgeSec = deps.lagWarnAgeSecThreshold ?? 30;
   const indexUid = deps.indexUid ?? MEILI_SEARCH_INDEX_UID;
 
   await deps.meiliClient.ensureIndexSettings(indexUid);
@@ -681,6 +772,34 @@ export async function startSearchIndexerLoop(deps: {
   let draining = false;
   let dirty = false;
   let activeDrainPromise: Promise<void> | null = null;
+  let lastBacklogWarnAt = 0;
+
+  const updateBacklogMetrics = async (): Promise<void> => {
+    if (!deps.metrics) return;
+    try {
+      const snap = await inspectSearchOutboxBacklog(deps.searchIndexerPool);
+      deps.metrics.searchOutboxPendingGauge.set(snap.pendingCount);
+      deps.metrics.searchOutboxDlqGauge.set(snap.dlqCount);
+      deps.metrics.searchOutboxOldestAgeSec.set(snap.oldestPendingAgeSec);
+      if (snap.pendingCount >= lagWarnPending || snap.oldestPendingAgeSec >= lagWarnAgeSec) {
+        const now = Date.now();
+        if (now - lastBacklogWarnAt >= 15_000) {
+          lastBacklogWarnAt = now;
+          deps.metrics.searchOutboxLagWarningsTotal.inc();
+          deps.logger.warn(
+            {
+              pendingCount: snap.pendingCount,
+              dlqCount: snap.dlqCount,
+              oldestPendingAgeSec: snap.oldestPendingAgeSec,
+            },
+            "Search outbox backlog exceeded warning threshold",
+          );
+        }
+      }
+    } catch {
+      // Không chặn vòng drain nếu lỗi tạm thời lúc đọc metric backlog
+    }
+  };
 
   const drain = async (): Promise<void> => {
     if (stopped || paused) return;
@@ -692,6 +811,7 @@ export async function startSearchIndexerLoop(deps: {
     draining = true;
     const run = (async () => {
       try {
+        let totalProcessed = 0;
         do {
           dirty = false;
           const count = await processSearchOutboxBatch({
@@ -701,10 +821,17 @@ export async function startSearchIndexerLoop(deps: {
             indexUid,
             waitForMeiliTasks: true,
           });
+          totalProcessed += count;
+          if (count > 0) {
+            deps.metrics?.searchOutboxIndexedTotal.inc(count);
+          }
           if (count === batchSize) {
             dirty = true;
           }
         } while (dirty && !stopped && !paused);
+        if (totalProcessed > 0 || deps.metrics) {
+          await updateBacklogMetrics();
+        }
       } catch (err) {
         deps.logger.error({ err }, "Search indexer drain error");
       } finally {

@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { Writable } from "node:stream";
 import pino from "pino";
-import { getActiveTraceParent, initTelemetry, runWithTraceParent } from "./index.js";
+import {
+  createServiceMetrics,
+  getActiveTraceParent,
+  initTelemetry,
+  runWithTraceParent,
+} from "./index.js";
 
 describe("@nexushub/observability", () => {
   it("propagates identical traceId across API -> outbox traceparent -> Worker span", async () => {
@@ -66,5 +71,21 @@ describe("@nexushub/observability", () => {
     expect(line).not.toContain("Bearer xyz");
     expect(line).toContain("[REDACTED]");
     expect(line).toContain("visible");
+  });
+
+  it("exposes search outbox backlog and lag metrics in Prometheus registry", async () => {
+    const m = createServiceMetrics("obs-search-metrics-test");
+    m.searchOutboxPendingGauge.set(120);
+    m.searchOutboxOldestAgeSec.set(4.5);
+    m.searchOutboxDlqGauge.set(0);
+    m.searchOutboxIndexedTotal.inc(50);
+    m.searchOutboxLagWarningsTotal.inc(1);
+
+    const text = await m.registry.metrics();
+    expect(text).toContain("nexushub_search_outbox_pending_count");
+    expect(text).toContain("nexushub_search_outbox_oldest_age_seconds");
+    expect(text).toContain("nexushub_search_outbox_dlq_count");
+    expect(text).toContain("nexushub_search_outbox_indexed_total");
+    expect(text).toContain("nexushub_search_outbox_lag_warnings_total");
   });
 });

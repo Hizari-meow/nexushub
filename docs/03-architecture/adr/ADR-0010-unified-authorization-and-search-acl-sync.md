@@ -1,7 +1,7 @@
 # ADR-0010: Mô hình Phân quyền Thống nhất & Đồng bộ ACL vào Search Index
 
-- **Trạng thái:** Accepted (Cập nhật v1.2 sau thực nghiệm `SPIKE-03`)
-- **Ngày:** 2026-11-27
+- **Trạng thái:** Accepted (Cập nhật v1.3 — bổ sung tách 3 khóa Meilisearch & quyết định dùng Tenant Token nội bộ GĐ5)
+- **Ngày:** 2026-11-27 (Cập nhật GĐ5: 2026-12-03)
 - **Người đề xuất:** `[VAI: Solution Architect]` & `[VAI: Security Engineer]`
 - **Người duyệt:** `[VAI: Tech Lead / Scrum Master]`
 
@@ -25,8 +25,16 @@ NexusHub cần mô hình phân quyền thống nhất qua `AuthorizationFacade`,
      - Vòng lặp dừng ngay khi: **(a) gom đủ `limit` item hợp lệ**, hoặc **(b) Meilisearch hết kết quả (`fetchedRawHits.length < batchSize`)**, hoặc **(c) chạm trần an toàn `MAX_FETCH_ROUNDS = 3`** (tránh vòng lặp vô hạn nếu toàn bộ index bị khoá quyền).
      - API cắt đúng `limit` item, trả về `nextCursor` trỏ tới vị trí `rawOffset` tương ứng ngay sau item hợp lệ thứ `limit` (nếu còn dữ liệu phía sau).
 3. **Hỗ trợ Tiếng Việt & Giới hạn Bộ lọc ACL:**
-   - Index thêm trường `content_folded` (`đ→d`, `Đ→D`, bỏ dấu Unicode) để hỗ trợ tìm kiếm không dấu, bên cạnh `content` gốc.
-   - *Lưu ý trung thực:* Trong `SPIKE-03`, 5 mẫu câu thử tiếng Việt đều khớp trên cả raw Meilisearch `1.12.8` lẫn `content_folded`, nhưng kết quả này **mới chỉ kiểm tra trên 5 mẫu**; đồng thời hiệu năng khi user có hàng trăm `acl_tokens` trên tập hàng chục nghìn tài liệu sẽ được kiểm chứng ở mini-spike đầu GĐ5 (`RSK-021`).
+   - Index thêm trường `title_folded` / `content_folded` (`đ→d`, `Đ→D`, bỏ dấu Unicode) bên cạnh `title` / `content` gốc; đã kiểm chứng trên `50.000` tài liệu × `100/300/500` scopes ở [spike-03b-report.md](../../05-quality/spike-03b-report.md).
+
+### 2.3 Phân tách 3 Khóa Meilisearch & Đánh giá Tenant Token (Cập nhật GĐ5)
+1. **Tách khóa nguyên tắc quyền tối thiểu:**
+   - `MEILI_MASTER_KEY`: chỉ dùng duy nhất ở bước khởi tạo (`meili-init` / `bootstrap-meili-keys.ts`); `prod-env.ts` cấm truyền vào `api` hoặc `worker`.
+   - `MEILI_INDEXER_KEY`: cấp riêng cho `apps/worker` và CLI `reindex` (`documents.*`, `indexes.*`, `settings.*`, `tasks.get`, `stats.get` trên `nexushub_search*`; không có quyền quản trị `/keys`).
+   - `MEILI_SEARCH_KEY`: cấp riêng cho `apps/api` với duy nhất `actions: ["search"]` trên `nexushub_search*`; cổng Meilisearch không mở ra ngoài mạng nội bộ.
+2. **Đánh giá Meilisearch Tenant Token như lớp bảo vệ bổ sung:**
+   - *Phương án bị loại — Cấp Tenant Token cho trình duyệt gọi thẳng Meilisearch:* **Loại bỏ**, vì (a) phải mở cổng Meilisearch ra ngoài, (b) bỏ qua bước **PostgreSQL `postCheck` fail-closed** khiến tài liệu vừa thu hồi quyền bị lộ trong khoảng trễ đồng bộ chỉ mục và lộ `estimatedTotalHits`, (c) nhồi `500` `acl_tokens` (`~21,7 KB`) vào JWT `Authorization` vượt trần header `8 KB` của reverse proxy.
+   - *Phương án được chọn — Ký Tenant Token ngắn hạn (`60 s`) khoá `workspace_id` cho kết nối nội bộ `API -> Meilisearch`:* **Áp dụng làm lớp phòng thủ chiều sâu bổ sung** khi cấu hình `MEILI_SEARCH_KEY_UID`. Hàm `createMeiliWorkspaceTenantToken` ký HS256 cục bộ bằng `MEILI_SEARCH_KEY` (`< 0,05 ms`, không gọi mạng) với `searchRules: { nexushub_search: { filter: 'workspace_id = "<wsId>"' } }` (`< 300 B`). Nhờ đó bản thân động cơ Rust của Meilisearch tự giao (`AND`) điều kiện `workspace_id` đã ký với biểu thức `filter` của truy vấn — ngăn chặn rò rỉ chéo tenant ngay cả khi phát sinh lỗi ghép chuỗi bộ lọc ở tầng ứng dụng, trong khi vẫn giữ nguyên toàn bộ hậu kiểm PostgreSQL `FORCE RLS`.
 
 ## 3. Hệ quả & Đánh đổi (Consequences)
 - **Tích cực:** Đã chứng minh `0` rò rỉ trong 1.5s index lag; giải quyết triệt để lỗi trang rỗng/lệch offset khi post-check loại bỏ nhiều kết quả.

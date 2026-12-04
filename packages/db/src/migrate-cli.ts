@@ -25,6 +25,7 @@ const BOOTSTRAP_FILES = new Set([
   "0004_partition_direct_access_lockdown.sql",
   "0005_schema_owner_migrations.sql",
   "0006_auth_role_bootstrap.sql",
+  "0019_search_indexer_role_bootstrap.sql",
 ]);
 
 async function canUseSchemaOwner(pool: Pool): Promise<boolean> {
@@ -38,9 +39,9 @@ async function canUseSchemaOwner(pool: Pool): Promise<boolean> {
       throw new Error("Migration role nexushub_schema_owner must not have SUPERUSER or BYPASSRLS");
     }
     const appliedRes = await pool.query<{ filename: string }>(
-      `SELECT filename FROM schema_migrations WHERE filename = '0006_auth_role_bootstrap.sql'`,
+      `SELECT filename FROM schema_migrations WHERE filename IN ('0006_auth_role_bootstrap.sql', '0019_search_indexer_role_bootstrap.sql')`,
     );
-    return appliedRes.rows.length > 0;
+    return appliedRes.rows.length === 2;
   } catch {
     return false;
   }
@@ -73,6 +74,7 @@ if (!alreadyBootstrapped) {
       ["app_rls_user", process.env.PG_APP_PASS],
       ["auth_lookup_user", process.env.PG_AUTH_PASS],
       ["worker_system_user", process.env.PG_WORKER_PASS],
+      ["search_indexer_user", process.env.PG_SEARCH_INDEXER_PASS],
       ["nexushub_schema_owner", process.env.PG_SCHEMA_OWNER_PASS],
     ];
     for (const [roleName, passVal] of roleCredentials) {

@@ -21,3 +21,5 @@ export * from "./workspace/workspace.controller.js";
 export * from "./workspace/workspace.service.js";
 export * from "./wiki/wiki.controller.js";
 export * from "./wiki/wiki.service.js";
+export * from "./search/search.controller.js";
+export * from "./search/search.service.js";

@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "run": "node --experimental-strip-types run-spike-03.ts"
+    "run": "node --experimental-strip-types run-spike-03.ts",
+    "run:03b": "node --experimental-strip-types run-spike-03b.ts"
   },
   "dependencies": {
     "meilisearch": "^0.46.0",

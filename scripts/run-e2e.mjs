@@ -5,6 +5,7 @@ import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import { Pool } from "pg";
 import { GenericContainer } from "testcontainers";
 import { runMigrations } from "@nexushub/db";
+import { bootstrapMeiliScopedKeys } from "@nexushub/shared/meili-client";
 
 const BOOTSTRAP_FILES = new Set([
   "0001_roles_and_core.sql",
@@ -13,6 +14,7 @@ const BOOTSTRAP_FILES = new Set([
   "0004_partition_direct_access_lockdown.sql",
   "0005_schema_owner_migrations.sql",
   "0006_auth_role_bootstrap.sql",
+  "0019_search_indexer_role_bootstrap.sql",
 ]);
 
 function getFreePort() {
@@ -53,7 +55,8 @@ function runCommand(cmd, args, env) {
 }
 
 async function main() {
-  const [pgContainer, redisContainer, apiPort, gatewayPort, workerPort, webPort] =
+  const meiliMasterKey = "nexushub_meili_dev_key_12345";
+  const [pgContainer, redisContainer, meiliContainer, apiPort, gatewayPort, workerPort, webPort] =
     await Promise.all([
       new PostgreSqlContainer("postgres:16-alpine")
         .withDatabase("nexushub_e2e")
@@ -61,6 +64,14 @@ async function main() {
         .withPassword("nexushub_owner_dev_pass")
         .start(),
       new GenericContainer("redis:7.2-alpine").withExposedPorts(6379).start(),
+      new GenericContainer("getmeili/meilisearch:v1.12")
+        .withEnvironment({
+          MEILI_MASTER_KEY: meiliMasterKey,
+          MEILI_NO_ANALYTICS: "true",
+          MEILI_ENV: "development",
+        })
+        .withExposedPorts(7700)
+        .start(),
       getFreePort(),
       getFreePort(),
       getFreePort(),
@@ -78,6 +89,12 @@ async function main() {
     const pgDb = pgContainer.getDatabase();
     const redisHost = redisContainer.getHost();
     const redisPort = String(redisContainer.getMappedPort(6379));
+    const meiliUrl = `http://${meiliContainer.getHost()}:${meiliContainer.getMappedPort(7700)}`;
+    await waitForHttp(`${meiliUrl}/health`);
+    const meiliKeys = await bootstrapMeiliScopedKeys({
+      host: meiliUrl,
+      masterKey: meiliMasterKey,
+    });
 
     const ownerPool = new Pool({ connectionString: pgContainer.getConnectionUri(), max: 5 });
     await runMigrations(ownerPool, { filter: (f) => BOOTSTRAP_FILES.has(f) });
@@ -103,8 +120,11 @@ async function main() {
       PG_AUTH_PASS: "auth_lookup_dev_pass",
       PG_WORKER_USER: "worker_system_user",
       PG_WORKER_PASS: "worker_sys_dev_pass",
+      PG_SEARCH_INDEXER_USER: "search_indexer_user",
+      PG_SEARCH_INDEXER_PASS: "search_idx_dev_pass",
       REDIS_HOST: redisHost,
       REDIS_PORT: redisPort,
+      MEILI_URL: meiliUrl,
       API_PORT: String(apiPort),
       GATEWAY_PORT: String(gatewayPort),
       WORKER_PORT: String(workerPort),
@@ -113,11 +133,25 @@ async function main() {
       JWT_SECRET: "nexushub_e2e_jwt_secret_minimum_32_bytes_key",
       INTERNAL_API_SECRET: "nexushub_e2e_internal_api_secret_key",
     };
+    delete commonEnv.MEILI_MASTER_KEY;
 
-    apiProc = spawn("node", ["apps/api/dist/main.js"], { stdio: "inherit", env: commonEnv });
+    apiProc = spawn("node", ["apps/api/dist/main.js"], {
+      stdio: "inherit",
+      env: {
+        ...commonEnv,
+        MEILI_SEARCH_KEY: meiliKeys.searchKey,
+        MEILI_SEARCH_KEY_UID: meiliKeys.searchKeyUid,
+      },
+    });
     await waitForHttp(`http://127.0.0.1:${apiPort}/readyz`);
 
-    workerProc = spawn("node", ["apps/worker/dist/main.js"], { stdio: "inherit", env: commonEnv });
+    workerProc = spawn("node", ["apps/worker/dist/main.js"], {
+      stdio: "inherit",
+      env: {
+        ...commonEnv,
+        MEILI_INDEXER_KEY: meiliKeys.indexerKey,
+      },
+    });
     await waitForHttp(`http://127.0.0.1:${workerPort}/readyz`);
 
     gatewayProc = spawn("node", ["apps/gateway/dist/main.js"], {
@@ -154,6 +188,7 @@ async function main() {
     workerProc?.kill("SIGTERM");
     apiProc?.kill("SIGTERM");
     await redisContainer.stop();
+    await meiliContainer.stop();
     await pgContainer.stop();
   }
 }

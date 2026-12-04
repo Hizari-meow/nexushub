@@ -8,9 +8,11 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AuthService, TokenService, createApiApp } from "@nexushub/api";
 import { ErrorCode, PASSWORD_MIN_LENGTH } from "@nexushub/shared";
+import { bootstrapMeiliScopedKeys } from "@nexushub/shared/meili-client";
 import { createGatewayServer, WsClient } from "@nexushub/gateway";
 import { createLogger, createServiceMetrics } from "@nexushub/observability";
 import {
+  startMeiliTestContainer,
   startPostgresTestEnv,
   startRedisTestContainer,
   type PostgresTestEnv,
@@ -44,6 +46,7 @@ function getSetCookieHeaders(res: Response): string[] {
 describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
   let pgEnv: PostgresTestEnv;
   let redisEnv: Awaited<ReturnType<typeof startRedisTestContainer>>;
+  let meiliEnv: Awaited<ReturnType<typeof startMeiliTestContainer>>;
   let apiRedis: Redis;
   let gwRedis: Redis;
   let gwRedisSub: Redis;
@@ -54,7 +57,15 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
   const allowedOrigin = "http://127.0.0.1:3005";
 
   beforeAll(async () => {
-    [pgEnv, redisEnv] = await Promise.all([startPostgresTestEnv(), startRedisTestContainer()]);
+    [pgEnv, redisEnv, meiliEnv] = await Promise.all([
+      startPostgresTestEnv(),
+      startRedisTestContainer(),
+      startMeiliTestContainer(),
+    ]);
+    const meiliKeys = await bootstrapMeiliScopedKeys({
+      host: meiliEnv.url,
+      masterKey: meiliEnv.masterKey,
+    });
 
     const pgHost = pgEnv.container.getHost();
     const pgPort = pgEnv.container.getPort();
@@ -78,6 +89,11 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
       appPool: apiAppPool,
       authPool: apiAuthPool,
       redis: apiRedis,
+      meiliConfig: {
+        host: meiliEnv.url,
+        searchKey: meiliKeys.searchKey,
+        searchKeyUid: meiliKeys.searchKeyUid,
+      },
       allowedOrigins: [allowedOrigin],
     });
     await apiApp.listen(0, "127.0.0.1");
@@ -102,6 +118,7 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
     await closeGateway?.();
     await apiApp?.close();
     await Promise.allSettled([gwRedisSub?.quit(), gwRedis?.quit(), apiRedis?.quit()]);
+    await meiliEnv?.stop();
     await redisEnv?.stop();
     await pgEnv?.stop();
   });

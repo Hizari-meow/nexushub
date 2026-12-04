@@ -131,7 +131,11 @@ export async function apiRequest<T>(
     !path.startsWith("/api/v1/auth/login") &&
     !path.startsWith("/api/v1/auth/register")
   ) {
-    const refreshed = await refreshAccessToken();
+    // Nếu một request song song vừa cập nhật accessToken xong thì tái sử dụng ngay, tránh xoay vòng refresh dư thừa
+    const refreshed =
+      inMemoryAccessToken && inMemoryAccessToken !== activeToken
+        ? inMemoryAccessToken
+        : await refreshAccessToken();
     if (refreshed) {
       activeToken = refreshed;
       res = await fetch(path, {

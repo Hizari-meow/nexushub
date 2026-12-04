@@ -47,6 +47,8 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
     expect(tableNames).toContain("wiki_space_members");
     expect(tableNames).toContain("wiki_pages");
     expect(tableNames).toContain("wiki_page_links");
+    expect(tableNames).toContain("search_outbox_events");
+    expect(tableNames).toContain("search_index_state");
     for (const row of res.rows) {
       expect(row.relrowsecurity, `Table ${row.table_name} missing ENABLE ROW LEVEL SECURITY`).toBe(
         true,
@@ -66,6 +68,7 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
       parent_force_rls: boolean;
       app_direct_priv: boolean;
       worker_direct_priv: boolean;
+      indexer_direct_priv: boolean;
       public_direct_priv: boolean;
     }>(`
       SELECT
@@ -75,6 +78,7 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
         p.relforcerowsecurity AS parent_force_rls,
         has_table_privilege('app_rls_user', c.oid, 'SELECT, INSERT, UPDATE, DELETE') AS app_direct_priv,
         has_table_privilege('worker_system_user', c.oid, 'SELECT, INSERT, UPDATE, DELETE') AS worker_direct_priv,
+        has_table_privilege('search_indexer_user', c.oid, 'SELECT, INSERT, UPDATE, DELETE') AS indexer_direct_priv,
         has_table_privilege('public', c.oid, 'SELECT, INSERT, UPDATE, DELETE') AS public_direct_priv
       FROM information_schema.columns col
       JOIN pg_class c ON c.relname = col.table_name
@@ -102,13 +106,17 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
         `worker_system_user must NOT have direct table privilege on partition ${part.partition_name}`,
       ).toBe(false);
       expect(
+        part.indexer_direct_priv,
+        `search_indexer_user must NOT have direct table privilege on partition ${part.partition_name}`,
+      ).toBe(false);
+      expect(
         part.public_direct_priv,
         `PUBLIC must NOT have direct table privilege on partition ${part.partition_name}`,
       ).toBe(false);
     }
   });
 
-  it("verifies neither app_rls_user, worker_system_user, nor auth_lookup_user has BYPASSRLS or SUPERUSER", async () => {
+  it("verifies app_rls_user, worker_system_user, auth_lookup_user, and search_indexer_user do NOT have BYPASSRLS or SUPERUSER", async () => {
     const res = await env.ownerPool.query<{
       rolname: string;
       rolsuper: boolean;
@@ -116,11 +124,11 @@ describe("CI-RLS-CHECK: Mọi bảng có workspace_id phải bật ENABLE + FORC
     }>(`
       SELECT rolname, rolsuper, rolbypassrls
       FROM pg_roles
-      WHERE rolname IN ('app_rls_user', 'worker_system_user', 'auth_lookup_user')
+      WHERE rolname IN ('app_rls_user', 'worker_system_user', 'auth_lookup_user', 'search_indexer_user')
       ORDER BY rolname;
     `);
 
-    expect(res.rows).toHaveLength(3);
+    expect(res.rows).toHaveLength(4);
     for (const role of res.rows) {
       expect(role.rolsuper, `${role.rolname} must not be SUPERUSER`).toBe(false);
       expect(role.rolbypassrls, `${role.rolname} must not have global BYPASSRLS`).toBe(false);

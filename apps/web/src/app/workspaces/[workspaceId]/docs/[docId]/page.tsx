@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { DocRole, WorkspaceRole } from "@nexushub/shared";
 import { CollabDocEditor } from "../../../../../components/collab-doc-editor";
+import { GlobalSearchModal } from "../../../../../components/global-search-modal";
 import { apiRequest, ensureAccessToken } from "../../../../../lib/api-client";
 
 interface DocDetail {
@@ -244,6 +245,7 @@ export default function CollabDocPage() {
             Phân quyền: {doc.aclMode} · Vai trò của bạn: {myRole}
           </p>
         </div>
+        <GlobalSearchModal workspaceId={workspaceId} />
       </header>
 
       {statusMessage ? (

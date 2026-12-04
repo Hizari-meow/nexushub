@@ -1,8 +1,11 @@
 const KNOWN_WEAK_SECRET_SUBSTRINGS = [
   "nexushub_dev_",
+  "nexushub_meili_dev_key",
+  "meili_dev_",
   "app_rls_dev_pass",
   "auth_lookup_dev_pass",
   "worker_sys_dev_pass",
+  "search_idx_dev_pass",
   "nexushub_schema_dev_pass",
   "nexushub_owner_dev_pass",
   "changeme",
@@ -14,7 +17,7 @@ const KNOWN_WEAK_SECRET_SUBSTRINGS = [
   "secret_here",
 ];
 
-export type ServiceSecurityProfile = "api" | "gateway" | "worker" | "migrate";
+export type ServiceSecurityProfile = "api" | "gateway" | "worker" | "migrate" | "meili-bootstrap";
 
 export type EnvMap = Record<string, string | undefined>;
 
@@ -105,14 +108,31 @@ export function assertProductionSecurityConfig(
     }
     assertStrongEnvSecret(env, "PG_APP_PASS", 12, "DATABASE_APP_URL");
     assertStrongEnvSecret(env, "PG_AUTH_PASS", 12, "DATABASE_AUTH_URL");
+    assertStrongEnvSecret(env, "MEILI_SEARCH_KEY", 16);
+    if (env.MEILI_MASTER_KEY || env.MEILI_INDEXER_KEY) {
+      throw new Error(
+        "SECURITY CONFIG ERROR: Dịch vụ API chỉ được phép nhận khóa chỉ-tìm MEILI_SEARCH_KEY; cấm truyền MEILI_MASTER_KEY hoặc MEILI_INDEXER_KEY vào API ngoài dev/test.",
+      );
+    }
   }
 
   if (profile === "worker") {
     assertStrongEnvSecret(env, "PG_WORKER_PASS", 12, "DATABASE_WORKER_URL");
+    assertStrongEnvSecret(env, "PG_SEARCH_INDEXER_PASS", 12, "DATABASE_SEARCH_INDEXER_URL");
+    assertStrongEnvSecret(env, "MEILI_INDEXER_KEY", 16);
+    if (env.MEILI_MASTER_KEY) {
+      throw new Error(
+        "SECURITY CONFIG ERROR: Dịch vụ Worker chỉ được phép nhận khóa ghi chỉ mục MEILI_INDEXER_KEY; cấm truyền MEILI_MASTER_KEY vào Worker ngoài dev/test.",
+      );
+    }
   }
 
   if (profile === "migrate") {
     assertStrongEnvSecret(env, "PG_SCHEMA_OWNER_PASS", 12, "DATABASE_MIGRATE_URL");
+  }
+
+  if (profile === "meili-bootstrap") {
+    assertStrongEnvSecret(env, "MEILI_MASTER_KEY", 32);
   }
 }
 

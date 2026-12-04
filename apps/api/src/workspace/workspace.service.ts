@@ -786,23 +786,4 @@ export class WorkspaceService {
     }
     return channel;
   }
-
-  /**
-   * Placeholder Search cho GĐ2b: chứng minh mọi truy vấn tìm kiếm tương lai đều lọc theo
-   * guest_resource_grants & quyền thành viên ngay ở tầng DB (không lộ tài nguyên hoặc totalHits thô).
-   */
-  async searchResourcesPlaceholder(
-    workspaceId: string,
-    userId: string,
-    role: WorkspaceRole,
-    query: string,
-  ) {
-    const visibleChannels = await this.listVisibleChannels(workspaceId, userId, role);
-    const q = query.trim().toLowerCase();
-    const matched = visibleChannels.filter((c) => !q || c.name.toLowerCase().includes(q));
-    return {
-      items: matched.map((c) => ({ resourceType: "CHANNEL", id: c.id, title: c.name })),
-      returnedCount: matched.length,
-    };
-  }
 }

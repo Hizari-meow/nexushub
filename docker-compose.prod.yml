@@ -49,6 +49,50 @@ services:
       timeout: 5s
       retries: 10
 
+  # Dịch vụ tìm kiếm Meilisearch v1.12: chỉ nằm trong mạng internal (TUYỆT ĐỐI không publish ports ra host/Internet)
+  meilisearch:
+    image: getmeili/meilisearch:v1.12
+    restart: unless-stopped
+    environment:
+      MEILI_ENV: production
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY is required}
+      MEILI_NO_ANALYTICS: "true"
+    volumes:
+      - nexushub_meili_data:/meili_data
+    networks:
+      - internal
+    mem_limit: 768m
+    cpus: "1.00"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:7700/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # Bước khởi tạo khóa Meilisearch một lần (chỉ bước này nhận MEILI_MASTER_KEY để sinh khóa ghi cho worker & khóa chỉ-tìm cho api)
+  meili-init:
+    image: nexushub/api:prod
+    profiles: ["migrate"]
+    restart: "no"
+    command:
+      [
+        "node",
+        "-e",
+        "Promise.all([import('@nexushub/shared'),import('@nexushub/shared/meili-client')]).then(async ([s,m])=>{s.assertProductionSecurityConfig('meili-bootstrap');const r=await m.bootstrapMeiliScopedKeys({host:m.resolveMeiliUrlFromEnv(),masterKey:process.env.MEILI_MASTER_KEY});console.log(JSON.stringify({status:'ok',indexUid:r.indexUid,MEILI_SEARCH_KEY_UID:r.searchKeyUid,MEILI_SEARCH_KEY:r.searchKey,MEILI_INDEXER_KEY:r.indexerKey},null,2));}).catch(e=>{console.error(e);process.exit(1)})",
+      ]
+    environment:
+      NODE_ENV: production
+      MEILI_URL: http://meilisearch:7700
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY is required}
+    depends_on:
+      meilisearch:
+        condition: service_healthy
+    networks:
+      - internal
+    mem_limit: 256m
+    cpus: "0.50"
+
   # Bước migrate tách riêng chạy dưới role không phải superuser (nexushub_schema_owner).
   # Lần bootstrap đầu tiên (DB trống), truyền PG_OWNER_PASS để tạo role + đồng bộ mật khẩu mạnh từ .env.production.
   migrate:
@@ -71,6 +115,7 @@ services:
       PG_APP_PASS: ${PG_APP_PASS:?PG_APP_PASS is required}
       PG_AUTH_PASS: ${PG_AUTH_PASS:?PG_AUTH_PASS is required}
       PG_WORKER_PASS: ${PG_WORKER_PASS:?PG_WORKER_PASS is required}
+      PG_SEARCH_INDEXER_PASS: ${PG_SEARCH_INDEXER_PASS:?PG_SEARCH_INDEXER_PASS is required}
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     depends_on:
       postgres:
@@ -104,6 +149,9 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      MEILI_URL: http://meilisearch:7700
+      MEILI_SEARCH_KEY: ${MEILI_SEARCH_KEY:?MEILI_SEARCH_KEY is required}
+      MEILI_SEARCH_KEY_UID: ${MEILI_SEARCH_KEY_UID:-}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:?INTERNAL_API_SECRET is required}
       COOKIE_SECURE: "true"
@@ -112,6 +160,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      meilisearch:
         condition: service_healthy
     networks:
       - edge
@@ -195,13 +245,19 @@ services:
       PG_DB: ${PG_DB:-nexushub}
       PG_WORKER_USER: ${PG_WORKER_USER:-worker_system_user}
       PG_WORKER_PASS: ${PG_WORKER_PASS:?PG_WORKER_PASS is required}
+      PG_SEARCH_INDEXER_USER: ${PG_SEARCH_INDEXER_USER:-search_indexer_user}
+      PG_SEARCH_INDEXER_PASS: ${PG_SEARCH_INDEXER_PASS:?PG_SEARCH_INDEXER_PASS is required}
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      MEILI_URL: http://meilisearch:7700
+      MEILI_INDEXER_KEY: ${MEILI_INDEXER_KEY:?MEILI_INDEXER_KEY is required}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      meilisearch:
         condition: service_healthy
     networks:
       - internal
@@ -293,5 +349,6 @@ volumes:
   nexushub_pg_data:
   nexushub_pg_backups:
   nexushub_redis_data:
+  nexushub_meili_data:
   nexushub_caddy_data:
   nexushub_caddy_config:

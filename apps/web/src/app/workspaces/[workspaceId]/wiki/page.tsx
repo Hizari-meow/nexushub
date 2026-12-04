@@ -9,6 +9,7 @@ import type {
   WikiSpaceRole,
   WorkspaceRole,
 } from "@nexushub/shared";
+import { GlobalSearchModal } from "../../../../components/global-search-modal";
 import { apiRequest, ensureAccessToken } from "../../../../lib/api-client";
 
 interface WikiSpace {
@@ -223,10 +224,11 @@ export default function WikiHomePage() {
     ]);
     setSpaces(spRes.items);
     setQueue(qRes.items);
-    if (!selectedSpaceId && spRes.items[0]) {
-      setSelectedSpaceId(spRes.items[0].id);
+    if (spRes.items[0]) {
+      const firstId = spRes.items[0].id;
+      setSelectedSpaceId((prev) => prev || firstId);
     }
-  }, [selectedSpaceId, workspaceId]);
+  }, [workspaceId]);
 
   const loadTreeBranch = useCallback(
     async (spaceId: string, archived: boolean, parentKey: string, offset = 0, append = false) => {
@@ -432,6 +434,7 @@ export default function WikiHomePage() {
             kỳ
           </p>
         </div>
+        <GlobalSearchModal workspaceId={workspaceId} />
       </header>
 
       {error ? (

@@ -13,7 +13,10 @@
     - `DATABASE_MIGRATE_URL` hoặc `PG_SCHEMA_OWNER_PASS` (chạy migration `0006+` bằng `nexushub_schema_owner`, `NOSUPERUSER NOBYPASSRLS`)
     - `DATABASE_APP_URL` hoặc `PG_APP_PASS` (`app_rls_user`, chịu `FORCE RLS`)
     - `DATABASE_WORKER_URL` hoặc `PG_WORKER_PASS` (`worker_system_user`, `NOBYPASSRLS`)
+    - `DATABASE_SEARCH_INDEXER_URL` hoặc `PG_SEARCH_INDEXER_PASS` (`search_indexer_user`, `NOBYPASSRLS`, chỉ đọc cột chỉ mục)
     - `DATABASE_AUTH_URL` hoặc `PG_AUTH_PASS` (`auth_lookup_user`, `NOBYPASSRLS`)
+    - `MEILI_MASTER_KEY` (tối thiểu 32 ký tự ngẫu nhiên — **chỉ cấp cho container `meilisearch` và bước khởi tạo `meili-init`**; `prod-env.ts` từ chối khởi động nếu biến này xuất hiện ở `api` hoặc `worker`)
+    - `MEILI_SEARCH_KEY` (+ tuỳ chọn `MEILI_SEARCH_KEY_UID`, chỉ có quyền `["search"]` cấp riêng cho `api`) và `MEILI_INDEXER_KEY` (quyền ghi tài liệu chỉ mục cấp riêng cho `worker` & CLI `reindex`)
     - `JWT_SECRET` (tối thiểu 32 bytes ngẫu nhiên, ví dụ `openssl rand -base64 48`)
     - `COOKIE_SECURE=true` (bắt buộc bật dưới HTTPS ở staging/production)
     - `ALLOWED_WS_ORIGINS` (danh sách domain web hợp lệ cách nhau bởi dấu phẩy, phục vụ `Origin` check chống CSWSH)
@@ -78,6 +81,9 @@ Các endpoint `/internal/v1/*` phục vụ giao tiếp nội bộ giữa Gateway
 | **Yjs Write & Awareness Rate Limit** | `YJS_RATE_LIMIT_MAX` / `YJS_AWARENESS_RATE_LIMIT_MAX` | Write: **`240` updates / `5 s`** (~`48/s`, từ chối bằng `RATE_LIMITED` không ngắt socket); Awareness: tối đa `4 KiB`/frame (`4009 AWARENESS_TOO_LARGE`) & **`30` frames / `5 s`** (`AWARENESS_RATE_LIMITED`) | [`apps/gateway/src/yjs-docs.ts`](../../apps/gateway/src/yjs-docs.ts) |
 | **Yjs Active Rooms & Idle Eviction** | `YJS_MAX_ROOMS_PER_GATEWAY` / `YJS_ROOM_IDLE_TTL_MS` / `YJS_BATCH_DEBOUNCE_MS` | Tối đa **`1.000` phòng mở**/Gateway (vượt trả `ROOM_LIMIT_EXCEEDED`, đóng `4013`); flush DB theo lô **`400 ms`**; thu hồi phòng không hoạt động sau TTL (mặc định **`300.000 ms` (`5 phút`)**, luôn flush trước khi huỷ) | [`apps/gateway/src/yjs-docs.ts`](../../apps/gateway/src/yjs-docs.ts) |
 | **Worker Yjs Compaction Triggers & Lag Alert** | `DOC_COMPACT_INTERVAL_MS` / `DOC_COMPACT_MIN_UPDATES` / `DOC_COMPACT_MIN_BYTES` / `DOC_COMPACT_LAG_WARN_*` | Chạy mỗi **`30.000 ms`**; kích hoạt gộp snapshot khi **`>= 20` updates HOẶC `>= 262.144` bytes (`256 KiB`)**; phát cảnh báo log + tăng metric `nexushub_doc_compaction_lag_warnings_total` nếu tụt hậu (`>= 1.000` updates/tài liệu, `>= 4 MiB`/tài liệu, hoặc tuổi backlog `>= 300 s`) | [`apps/worker/src/doc-compactor.ts`](../../apps/worker/src/doc-compactor.ts), [`packages/observability/src/index.ts`](../../packages/observability/src/index.ts) |
+| **Search Rate Limit & Input Guard** | `SEARCH_RATE_LIMIT_MAX` / `SEARCH_RATE_LIMIT_WINDOW_SEC` / `MAX_SEARCH_QUERY_CHARS` | **`60` lượt / `60 s`** mỗi `(workspaceId, userId)`; giới hạn **`200`** ký tự truy vấn, `DEFAULT_SEARCH_LIMIT = 20`, `MAX_SEARCH_LIMIT = 50`, `MAX_SEARCH_FETCH_ROUNDS = 3` | [`apps/api/src/search/search.controller.ts`](../../apps/api/src/search/search.controller.ts), [`apps/api/src/search/search.service.ts`](../../apps/api/src/search/search.service.ts), [`packages/shared/src/search-utils.ts`](../../packages/shared/src/search-utils.ts) |
+| **Meilisearch 3-Key Split & Tenant Token** | `MEILI_URL` / `MEILI_SEARCH_KEY` / `MEILI_SEARCH_KEY_UID` / `MEILI_INDEXER_KEY` / `MEILI_MASTER_KEY` | Phân tách 3 khóa (`api` chỉ-tìm + Tenant Token HS256 `ttlSeconds = 60`; `worker` chỉ ghi; `MEILI_MASTER_KEY` chỉ dùng cho `meili-init` và bị `assertProductionSecurityConfig` chặn trên `api`/`worker`) | [`packages/shared/src/meili-client.ts`](../../packages/shared/src/meili-client.ts), [`packages/shared/src/prod-env.ts`](../../packages/shared/src/prod-env.ts) |
+| **Worker Search Indexer** | `pollIntervalMs` / `batchSize` / `PG_SEARCH_INDEXER_USER` | Poll backup **`120 ms`** (kèm `outbox:wakeup`), lô **`50`** sự kiện/lần dưới role tối thiểu `search_indexer_user` (`FORCE RLS`); tìm kiếm `ARCHIVED` giới hạn **`200`** trang gần nhất trên PostgreSQL | [`apps/worker/src/search-indexer.ts`](../../apps/worker/src/search-indexer.ts), [`apps/api/src/search/search.service.ts`](../../apps/api/src/search/search.service.ts) |
 
 ---
 
@@ -92,7 +98,8 @@ Kiến trúc triển khai không phụ thuộc nhà cung cấp cloud (chạy tr�
   - [apps/web/Dockerfile](../../apps/web/Dockerfile): kích thước đo thật **`314 MB`** (`76.8 MB` content size, Next.js `standalone`). Giới hạn `mem_limit: 512m`, `cpus: 0.75`, `read_only: true`.
 - **Cô lập mạng trong [docker-compose.prod.yml](../../docker-compose.prod.yml):**
   - Chỉ **duy nhất `caddy`** mở cổng ra host (`80`, `443`).
-  - PostgreSQL (`postgres`), Redis (`redis`), `worker` nằm hoàn toàn trong mạng `internal: true` — không mở cổng ra host/Internet.
+  - PostgreSQL (`postgres`), Redis (`redis`), Meilisearch (`meilisearch`), `worker` nằm hoàn toàn trong mạng `internal: true` — không mở cổng ra host/Internet (`0` khai báo `ports:` cho `meilisearch`).
+  - Phân tách 3 khóa Meilisearch: chạy `docker compose -f docker-compose.prod.yml --env-file .env.production run --rm meili-init` (hoặc [scripts/bootstrap-meili-keys.ts](../../scripts/bootstrap-meili-keys.ts)) một lần với `MEILI_MASTER_KEY` để sinh `MEILI_SEARCH_KEY` (`actions: ["search"]` cho `api`), `MEILI_SEARCH_KEY_UID` (phục vụ ký Tenant Token khoá `workspace_id` nội bộ) và `MEILI_INDEXER_KEY` (cho `worker`). `assertProductionSecurityConfig` từ chối khởi chạy ngoài dev/test nếu khóa yếu/mẫu hoặc nếu truyền nhầm `MEILI_MASTER_KEY` vào `api`/`worker`.
   - [deploy/caddy/Caddyfile.prod](../../deploy/caddy/Caddyfile.prod) tự cấp TLS HTTPS (Let's Encrypt), giới hạn `request_body { max_size 2MB }` (API Express thêm `API_MAX_BODY_SIZE=1mb`), chèn đủ security headers (`Strict-Transport-Security`, `Content-Security-Policy` với `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`), và **trả `404` ngay tại lớp biên** cho `/internal*`, `/api/v1/internal*`, `/metrics`.
 
 ### Các bước cài đặt lần đầu trên Linux Server sạch
@@ -116,6 +123,9 @@ docker compose -f docker-compose.prod.yml --env-file .env.production up -d --wai
 
 # 4. Chạy migration như một bước tách biệt dưới nexushub_schema_owner (lần đầu bootstrap đồng bộ luôn mật khẩu mạnh cho các role DB)
 docker compose -f docker-compose.prod.yml --env-file .env.production run --rm migrate
+
+# 4b. Khởi tạo bộ 3 khóa Meilisearch (chỉ dùng MEILI_MASTER_KEY tại bước này; điền MEILI_SEARCH_KEY, MEILI_SEARCH_KEY_UID, MEILI_INDEXER_KEY vào .env.production rồi xóa MEILI_MASTER_KEY khỏi env runtime)
+docker compose -f docker-compose.prod.yml --env-file .env.production run --rm meili-init
 
 # 5. Khởi động toàn bộ dịch vụ ứng dụng + Caddy HTTPS reverse proxy
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d
@@ -146,7 +156,7 @@ TARGET_BASE_URL="https://chat.example.com" node scripts/smoke-test-prod.mjs
   ```
   Script xuất file định dạng custom (`pg_dump -Fc --no-owner`, **giữ nguyên `GRANT`/`REVOKE` phân quyền role tối thiểu**), tạo checksum `.sha256` và kiểm thử đọc mục lục bằng `pg_restore --list`. Khuyến nghị đồng bộ `/var/backups/nexushub` sang ổ cứng / object storage ngoài máy chủ chính.
 - **Kết quả bài kiểm tra khôi phục THẬT (chạy bởi [scripts/verify-backup-restore.mjs](../../scripts/verify-backup-restore.mjs)):**
-  - Dump `nexushub_src` (`postgres:16-alpine` đã migrate đủ 18 file + seed dữ liệu mẫu đa tenant) → tạo database **mới hoàn toàn** (`nexushub_restored`) → `pg_restore --no-owner --role=nexushub_schema_owner -1`.
+  - Dump `nexushub_src` (`postgres:16-alpine` đã migrate đủ migration + seed dữ liệu mẫu đa tenant) → tạo database **mới hoàn toàn** (`nexushub_restored`) → `pg_restore --no-owner --role=nexushub_schema_owner -1`.
   - Kết quả đo được: kích thước dump **`174.948` bytes**, thời gian dump **`293,14 ms`**, thời gian khôi phục **`1.045,77 ms`**, đối khớp `100%` số dòng (`workspaces=2, users=1, channels=1, documents=1, wiki_pages=1`), **`0` vi phạm `CI-RLS-CHECK`** (cả bảng cha `FORCE RLS` lẫn `0` quyền trực tiếp trên partition con `messages_*`), và kiểm chứng `app_rls_user` cô lập tenant trên DB vừa khôi phục đạt `passed`.
 - **Giả định RPO / RTO trung thực cho mô hình 1 máy chủ Linux:**
   - **RPO (Recovery Point Objective):** Tối đa **6 giờ** nếu cron chạy `0 */6 * * *` (hoặc **24 giờ** nếu chạy hằng ngày), vì chỉ dùng `pg_dump` định kỳ chứ chưa bật streaming WAL archiving / PITR liên tục.

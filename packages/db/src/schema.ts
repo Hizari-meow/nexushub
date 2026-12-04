@@ -469,6 +469,38 @@ export const wikiPageLinks = pgTable(
   (t) => [primaryKey({ columns: [t.workspaceId, t.sourceDocumentId, t.targetDocumentId] })],
 );
 
+export const searchOutboxEvents = pgTable("search_outbox_events", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  workspaceId: uuid("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  entityType: text("entity_type").notNull(),
+  entityId: uuid("entity_id").notNull(),
+  op: text("op").notNull(),
+  entityVersion: bigint("entity_version", { mode: "number" }).notNull(),
+  availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
+  status: text("status").notNull().default("PENDING"),
+  retryCount: integer("retry_count").notNull().default(0),
+  processedAt: timestamp("processed_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const searchIndexState = pgTable(
+  "search_index_state",
+  {
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    docKey: text("doc_key").notNull(),
+    entityType: text("entity_type").notNull(),
+    entityId: uuid("entity_id").notNull(),
+    lastVersion: bigint("last_version", { mode: "number" }).notNull().default(0),
+    isDeleted: boolean("is_deleted").notNull().default(false),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.docKey] })],
+);
+
 export const schema = {
   workspaces,
   channels,
@@ -497,5 +529,7 @@ export const schema = {
   wikiSpaceMembers,
   wikiPages,
   wikiPageLinks,
+  searchOutboxEvents,
+  searchIndexState,
 };
 export type NexusSchema = typeof schema;

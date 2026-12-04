@@ -3,6 +3,7 @@ import * as Y from "yjs";
 import * as syncProtocol from "y-protocols/sync";
 import * as encoding from "lib0/encoding";
 import { WsClient } from "@nexushub/gateway";
+import { issueIsolatedWorkspaceAccessToken } from "./helpers/api-token";
 
 test("two-browser collaborative TipTap editing, awareness, offline y-indexeddb merge, live downgrade, versions & XSS/CSP defense", async ({
   browser,
@@ -177,30 +178,21 @@ test("two-browser collaborative TipTap editing, awareness, offline y-indexeddb m
     const cfg = (await (await alicePage.request.get("/api/runtime-config")).json()) as {
       wsUrl: string;
     };
+    const docUrlObj = new URL(docUrl);
+    const wsIdFromDocUrl = docUrlObj.pathname.split("/")[2]!;
     const docId = docUrl.split("/").pop()!;
-    const rogueStatus = await alicePage.evaluate(
-      async ({ wsUrl, id }) => {
-        const csrfCookie = document.cookie
-          .split("; ")
-          .find((r) => r.startsWith("__Host-nexushub_csrf=") || r.startsWith("nexushub_csrf="));
-        const csrfVal = csrfCookie
-          ? decodeURIComponent(csrfCookie.split("=").slice(1).join("="))
-          : "";
-        const refRes = await fetch("/api/v1/auth/refresh", {
-          method: "POST",
-          headers: csrfVal ? { "X-CSRF-Token": csrfVal } : {},
-          credentials: "include",
-        });
-        const { accessToken } = (await refRes.json()) as { accessToken?: string };
-        const tkRes = await fetch("/api/v1/ws-ticket", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${accessToken ?? ""}` },
-        });
-        const { ticket } = (await tkRes.json()) as { ticket: string };
-        return { wsUrl, docId: id, ticket };
-      },
-      { wsUrl: cfg.wsUrl, id: docId },
-    );
+    const aliceApiToken = await issueIsolatedWorkspaceAccessToken({
+      baseOrigin: docUrlObj.origin,
+      email: `alice-doc-${uniqueSuffix}@example.com`,
+      password: "alice doc strong passphrase",
+      workspaceId: wsIdFromDocUrl,
+    });
+    const tkRes = await fetch(`${docUrlObj.origin}/api/v1/ws-ticket`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${aliceApiToken}` },
+    });
+    const { ticket } = (await tkRes.json()) as { ticket: string };
+    const rogueStatus = { wsUrl: cfg.wsUrl, docId, ticket };
 
     const rogueWsCloseCode = await new Promise<number>((resolve, reject) => {
       const originUrl = new URL(docUrl).origin;

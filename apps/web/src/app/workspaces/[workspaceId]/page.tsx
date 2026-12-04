@@ -105,6 +105,11 @@ export default function WorkspaceDetailPage() {
   const syncMessagesFromBuffer = useCallback(() => {
     const ordered = [...bufferRef.current.getMessages()];
     setMessages(ordered);
+    const oldestSeq = bufferRef.current.getOldestSeq();
+    if (bufferRef.current.getEvictedFloorSeq() > 0 && oldestSeq > 1) {
+      setHasMoreHistory(true);
+      setNextBeforeSeq((prev) => (prev === null || prev < oldestSeq ? oldestSeq : prev));
+    }
     const confirmedClientIds = new Set(ordered.map((m) => m.clientMessageId));
     setPendingOutgoing((prev) => prev.filter((p) => !confirmedClientIds.has(p.clientMessageId)));
     const pId = threadParentIdRef.current;
@@ -753,7 +758,7 @@ export default function WorkspaceDetailPage() {
     }>(
       `/api/v1/workspaces/${workspaceId}/channels/${activeChannelId}/messages?beforeSeq=${nextBeforeSeq}&limit=30`,
     );
-    bufferRef.current.seed(hist.items);
+    bufferRef.current.prependHistory(hist.items);
     syncMessagesFromBuffer();
     setHasMoreHistory(hist.hasMore);
     setNextBeforeSeq(hist.nextBeforeSeq);

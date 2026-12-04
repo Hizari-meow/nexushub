@@ -6,6 +6,8 @@ import {
   assertProductionSecurityConfig,
   assertSeedDemoAllowed,
   ChannelReorderBuffer,
+  DEFAULT_MAX_BUFFER_MESSAGES,
+  MAX_EXPANDED_BUFFER_MESSAGES,
   createWsHeartbeatWatchdog,
   CreateChannelSchema,
   CreateInviteSchema,
@@ -399,5 +401,68 @@ describe("@nexushub/shared constants and schemas", () => {
         COOKIE_SECURE: "false",
       }),
     ).toThrow(/COOKIE_SECURE/);
+  });
+
+  it("evicts oldest messages and auxiliary metadata when exceeding DEFAULT_MAX_BUFFER_MESSAGES and bounds prependHistory (RSK-026)", () => {
+    expect(DEFAULT_MAX_BUFFER_MESSAGES).toBe(500);
+    expect(MAX_EXPANDED_BUFFER_MESSAGES).toBe(2_000);
+
+    const buf = new ChannelReorderBuffer();
+    const makeMsg = (seq: number): ChatMessageItem => ({
+      id: `bounded-${seq}`,
+      workspaceId: "ws-1",
+      channelId: "ch-1",
+      seq,
+      clientMessageId: `cmid-bounded-${seq}`,
+      senderId: "u-1",
+      senderDisplayName: "Alice",
+      content: `tin số ${seq}`,
+      editVersion: 0,
+      reactionVersion: 0,
+      createdAt: "2026-12-04T00:00:00.000Z",
+    });
+
+    // Bơm 700 tin liên tiếp + edit/reaction/delete trên phần đầu để kiểm tra dọn Map/Set phụ
+    for (let seq = 1; seq <= 700; seq++) {
+      buf.push(makeMsg(seq));
+      buf.applyEdit(seq, `edited ${seq}`, "2026-12-04T00:01:00.000Z", 1);
+      buf.applyReaction(seq, "👍", "u-2", true, 1);
+      if (seq <= 150) {
+        buf.applyDelete(seq, "2026-12-04T00:02:00.000Z");
+      }
+    }
+
+    const stats = buf.getBufferStats();
+    expect(stats.size).toBe(DEFAULT_MAX_BUFFER_MESSAGES);
+    expect(stats.evictedFloorSeq).toBe(200);
+    expect(stats.evictedCount).toBe(200);
+    expect(stats.deletedSeqCount).toBe(0);
+    expect(stats.editVersionCount).toBe(DEFAULT_MAX_BUFFER_MESSAGES);
+    expect(stats.reactionVersionCount).toBe(DEFAULT_MAX_BUFFER_MESSAGES);
+    expect(buf.getOldestSeq()).toBe(201);
+    expect(buf.getLatestSeq()).toBe(700);
+    expect(buf.getHighestContiguousSeq()).toBe(700);
+
+    // Sự kiện trễ của seq đã bị xả (<= 200) không làm phình lại Map/Set phụ
+    buf.push(makeMsg(50));
+    buf.applyEdit(50, "stale edit", "2026-12-04T00:03:00.000Z", 9);
+    buf.applyDelete(50, "2026-12-04T00:03:00.000Z");
+    buf.applyReaction(50, "❤️", "u-3", true, 5);
+    expect(buf.getBufferStats().size).toBe(DEFAULT_MAX_BUFFER_MESSAGES);
+    expect(buf.getBufferStats().deletedSeqCount).toBe(0);
+    expect(buf.getBufferStats().pendingMutationKeys).toBe(0);
+
+    // prependHistory mở rộng dần tối đa tới MAX_EXPANDED_BUFFER_MESSAGES (2.000) chứ không tăng vô hạn
+    const smallBuf = new ChannelReorderBuffer(10);
+    const seedItems = Array.from({ length: 10 }, (_, idx) => makeMsg(2_501 + idx));
+    smallBuf.seed(seedItems);
+    const giantHistory = Array.from({ length: 2_500 }, (_, idx) => makeMsg(idx + 1));
+    smallBuf.prependHistory(giantHistory);
+
+    const expandedStats = smallBuf.getBufferStats();
+    expect(expandedStats.windowLimit).toBe(MAX_EXPANDED_BUFFER_MESSAGES);
+    expect(expandedStats.size).toBe(MAX_EXPANDED_BUFFER_MESSAGES);
+    expect(smallBuf.getOldestSeq()).toBe(511);
+    expect(smallBuf.getLatestSeq()).toBe(2_510);
   });
 });

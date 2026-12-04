@@ -94,10 +94,67 @@ export function escapeHtmlStrict(text: string): string {
  * thành mảng đoạn văn bản an toàn `SearchHighlightSegment[]` và HTML chỉ chứa duy nhất thẻ `<mark>...</mark>` không thuộc tính.
  * Mọi thẻ HTML/XSS trong nội dung gốc (`<script>`, `<img onerror=...>`, `<mark onclick=...>`) đều bị escape 100%.
  */
+function sliceSegmentsWindow(
+  segments: SearchHighlightSegment[],
+  maxChars: number,
+): SearchHighlightSegment[] {
+  const totalLen = segments.reduce((sum, seg) => sum + seg.text.length, 0);
+  if (totalLen <= maxChars) return segments;
+
+  // Neo cửa sổ ~48 ký tự trước đoạn khớp đầu tiên để giữ ngữ cảnh khi tắt crop phía Meilisearch
+  let offset = 0;
+  let firstMatchOffset = -1;
+  for (const seg of segments) {
+    if (seg.match) {
+      firstMatchOffset = offset;
+      break;
+    }
+    offset += seg.text.length;
+  }
+
+  const windowStart = firstMatchOffset > 48 ? firstMatchOffset - 48 : 0;
+  const windowEnd = Math.min(totalLen, windowStart + maxChars);
+
+  const sliced: SearchHighlightSegment[] = [];
+  if (windowStart > 0) {
+    sliced.push({ text: "…", match: false });
+  }
+
+  let cursor = 0;
+  for (const seg of segments) {
+    const segEnd = cursor + seg.text.length;
+    if (segEnd > windowStart && cursor < windowEnd) {
+      const localStart = Math.max(0, windowStart - cursor);
+      const localEnd = Math.min(seg.text.length, windowEnd - cursor);
+      const part = seg.text.slice(localStart, localEnd);
+      if (part.length > 0) {
+        const prev = sliced[sliced.length - 1];
+        if (prev && prev.match === seg.match) {
+          prev.text += part;
+        } else {
+          sliced.push({ text: part, match: seg.match });
+        }
+      }
+    }
+    cursor = segEnd;
+  }
+
+  if (windowEnd < totalLen) {
+    const prev = sliced[sliced.length - 1];
+    if (prev && !prev.match) {
+      prev.text += "…";
+    } else {
+      sliced.push({ text: "…", match: false });
+    }
+  }
+  return sliced;
+}
+
 export function parseSentinelHighlight(
   formattedText: string,
   openSentinel: string,
   closeSentinel: string,
+  maxChars?: number,
 ): { segments: SearchHighlightSegment[]; safeHtml: string } {
   if (!formattedText) {
     return { segments: [], safeHtml: "" };
@@ -152,13 +209,16 @@ export function parseSentinelHighlight(
     }
   }
 
-  const safeHtml = merged
+  const finalSegments =
+    typeof maxChars === "number" && maxChars > 0 ? sliceSegmentsWindow(merged, maxChars) : merged;
+
+  const safeHtml = finalSegments
     .map((seg) =>
       seg.match ? `<mark>${escapeHtmlStrict(seg.text)}</mark>` : escapeHtmlStrict(seg.text),
     )
     .join("");
 
-  return { segments: merged, safeHtml };
+  return { segments: finalSegments, safeHtml };
 }
 
 /**

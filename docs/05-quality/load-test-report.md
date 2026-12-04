@@ -240,3 +240,40 @@ Mỗi truy vấn được đo xen kẽ trên cùng 60 câu hỏi × 3 vòng (`18
   1. Trên cùng máy chủ 16-core chạy `Meilisearch` đơn lẻ, **nút thắt cổ chai vật lý không nằm ở CPU Worker** (CPU thực tế mỗi Worker chỉ `4,72%–5,18%`, RAM `47–48 MiB`), mà nằm ở **hàng đợi task ghi đơn luồng (single index write queue + LMDB commit/fsync) của 1 chỉ mục `nexushub_search` trong Meilisearch** kết hợp cạnh tranh pool/CPU PostgreSQL giữa `2` Worker poll `50 ms` với các luồng API ghi.
   2. Khi chia làm 2 Worker cùng lấy lô `100` trên hai tập shard rời nhau, kích thước lô gửi tới Meilisearch mỗi lần bị **xé nhỏ**, làm tăng số lượng task LMDB phải commit tuần tự trên Meilisearch (đối chiếu với lúc `reindex` gửi lô `5.000` docs đạt tới `~3.250 docs/s`). Tuy nhiên phần `peakQueueDepth` giảm rõ rệt (`482 -> 110`, thấp hơn `4,4×`) và hoàn toàn không xảy ra deadlock/DLQ (`0`).
   3. **Hướng mở rộng thực tế khi tải ghi tổng vượt `> 170 ev/s` kéo dài (`RSK-039`):** (a) Tăng `batchSize` (`250–500`) + gộp debounce cửa sổ ngắn (`250–500 ms`) để Meilisearch commit ít task lớn thay vì nhiều task nhỏ; (b) Dùng `2+` Sharded Workers **chỉ khi** nút cổ chai là parse Yjs `DOC`/`WIKI_PAGE` nặng ở Node Worker; (c) Nếu vẫn chạm trần IOPS/LMDB của 1 Meilisearch index ở quy mô lớn hơn nữa, tách index theo shard/tenant nhóm lớn.
+
+### 8.8 Giải thích Vì sao `Meilisearch p95 ~ 47 ms` ở GĐ5 so với `10–12 ms` ở `SPIKE-03B` & Tối ưu (3 Vòng Trên `50.000` Tài liệu)
+
+**Nguồn đo mới:**
+- Phân tách yếu tố (`3` vòng × `50.000` docs): `node scripts/run-benchmark-gd5.mjs --meili-ablation` ([benchmark-gd5-meili-ablation.json](./benchmark-gd5-meili-ablation.json))
+- Đối chứng TCP `fetch` vs `node:http Keep-Alive + TCP_NODELAY`: `node scripts/run-benchmark-gd5.mjs --meili-tcp-probe`
+- Đo lại `3` vòng xen kẽ Trước/Sau xuyên API HTTP: `node scripts/run-benchmark-gd5.mjs --meili-opt-compare` ([benchmark-gd5-meili-opt.json](./benchmark-gd5-meili-opt.json))
+
+#### a) Kết quả Thí nghiệm Tách Yếu tố (`50.000` docs, gộp `3` vòng = `180` truy vấn/ô)
+
+| Biến thể thử nghiệm trên Meilisearch `v1.12` | HTTP Client `p50` | **HTTP Client `p95`** | Meili `processingTimeMs` (`p50 / p95`) | Kích thước JSON TB | Ý nghĩa |
+|---|---|---|---|---:|---|
+| **`A0` Baseline GĐ5 (`500` scopes, `highlight + crop 36 + Tenant Token`)** | `9,92 ms` | **`47,21 ms`** | `4 / 5 ms` | `40.767 B` | Thời gian xử lý trong Meili chỉ **`5 ms`** (`p95`) |
+| **`A1` Tắt `attributesToCrop` (`500` scopes)** | `10,06 ms` | `47,16 ms` | `4 / 6 ms` | `40.767 B` | Riêng tắt `crop` chưa đổi `p95` HTTP |
+| **`A2` Tắt `crop` + rút gọn `attributesToRetrieve` (`5` trường)** | `9,26 ms` | `47,63 ms` | `4 / 5 ms` | `18.101 B` (`-55,6%`) | Giảm `55,6%` byte trả về |
+| **`A3` Chỉ highlight `title` + `slim` attrs** | `9,56 ms` | `49,69 ms` | `3 / 4 ms` | `15.526 B` | Highlight tốn `~1 ms` trong Meili (`5 -> 4 ms`) |
+| **`A4` Tắt cả `highlight` & `crop` (`slim`, `5.192 B`)** | **`47,19 ms`** | `49,52 ms` | `3 / 4 ms` | `5.192 B` | Response nhỏ hơn càng hay dính khựng `+40 ms` trên `fetch`! |
+| **`A5` Chỉ lấy `id, entity_id, kind` (`2.383 B`)** | **`47,03 ms`** | `50,22 ms` | `3 / 4 ms` | `2.383 B` | Xác nhận khựng `40 ms` nằm ở lớp TCP/HTTP của `fetch`, không ở engine |
+| **`A6` Dùng `MEILI_SEARCH_KEY` tĩnh (tắt Tenant Token HS256)** | `9,32 ms` | `46,61 ms` | `4 / 5 ms` | `40.767 B` | Tenant Token HS256 không gây chậm đáng kể (`~0 ms`) |
+| **`A7` vs `A8` (20 câu hit ít vs 40 câu lặp corpus `VN_SUBJECTS/ACTIONS`)** | `10,67` / `9,42 ms` | `47,57` / `46,09 ms` | `3/5` vs `4/5 ms` | `27.209` / `47.547 B` | Độ chọn lọc câu truy vấn chỉ chênh `~0–1 ms` |
+| **`A9` Baseline GĐ5 với `100` scopes** | `8,35 ms` | `45,12 ms` | `3 / 4 ms` | `42.075 B` | Khác biệt `100` vs `500` scopes chỉ `~1–2 ms` |
+| **`A10` & `A11` Tải đồng thời `4` / `8` luồng (`500` scopes)** | `16,63` / `29,79 ms` | `49,45` / `56,60 ms` | `4/6` & `5/9 ms` | `40.767 B` | Ở `8` luồng đồng thời, `processingTimeMs p95` tăng từ `5 -> 9 ms` |
+
+#### b) Nguyên nhân Gốc Đã Chứng minh & So sánh Tối ưu `3` Vòng (`Before` vs `After`)
+
+1. **Nguyên nhân gốc (`+40 ms` nhảy bậc ở `fetch` / `undici` trên Linux Docker Bridge):** Trong mọi biến thể trên, thời gian thực thi bên trong Meilisearch (`processingTimeMs`) chỉ là **`3–6 ms` (`p95`)** (`highlight + crop` tốn ~`1–2 ms`, Tenant Token `~0 ms`, `500` scopes `+1 ms`). Khoảng nhảy đột ngột lên **`~47 ms`** không xuất hiện ở `SPIKE-03B` (`10–12 ms` chạy từ macOS host qua port-forward) mà xuất hiện khi `MeiliHttpClient` gọi `globalThis.fetch` (`undici`) giữa 2 Linux container qua Docker bridge (`internal: true`), làm `5–55%` số request (nhất là gói response nhỏ `A4/A5`) bị dính đúng một chu kỳ **TCP Delayed ACK của Linux (`TCP_DELACK_MIN = 40 ms`)**.
+2. **Kiểm chứng trực tiếp (`--meili-tcp-probe`):** Chuyển sang `node:http` (`keepAlive: true`, `noDelay: true`, gửi single-buffer `Content-Length`) kéo riêng `Meilisearch HTTP p95` (`500` scopes, vẫn giữ nguyên highlight + crop + Tenant Token) từ **`47,14 ms` -> `8,77 ms`** (`p99: 48,46 -> 8,90 ms`), và khi kết hợp tắt `attributesToCrop` + rút gọn `attributesToRetrieve: ["id", "entity_id", "kind", "title", "content"]` giảm tiếp xuống **`6,90 ms`** (`-85,4%`).
+3. **Thay đổi sản phẩm đã áp dụng:** (i) Chuyển `MeiliHttpClient` ([meili-client.ts](../../packages/shared/src/meili-client.ts)) sang `node:http/https` (`keepAlive: true`, `TCP_NODELAY`, `Content-Length` tường minh); (ii) `SearchService` ([search.service.ts](../../apps/api/src/search/search.service.ts)) rút gọn `attributesToRetrieve` còn `5` trường thiết yếu (bỏ `title_folded`, `content_folded`, `acl_tokens`, `updated_at*`, giảm `55,6%` payload), tắt `attributesToCrop` phía Meilisearch và cắt cửa sổ snippet `160/220` ký tự ngay trong `parseSentinelHighlight` ([search-utils.ts](../../packages/shared/src/search-utils.ts)) với nguyên tắc thoát XSS `<mark>` giữ nguyên 100%.
+
+| Phạm vi (`50k` docs, `3` vòng xen kẽ = `180` mẫu) | Chế độ | `Meilisearch p50 / p95 / p99` (ms) | **Tổng HTTP E2E `p50 / p95 / p99` (ms)** | Tổng HTTP `p95` từng vòng (`R1 / R2 / R3`) | Mức giảm `p95` E2E |
+|---|---|---|---|---|---|
+| **`100` scopes** | Trước (`legacy_fetch_crop`) | `8,17 / 44,83 / 46,18` | `23,32 / 59,11 / 61,98` | `59,69 / 58,81 / 58,55` | — |
+| **`100` scopes** | **Sau (`node:http noDelay + slim`)** | **`5,32 / 6,74 / 7,78`** (`-85,0%`) | **`19,44 / 24,98 / 31,31`** | **`26,51 / 23,10 / 24,06`** | **`-57,7%`** (`< 30%` ngưỡng `85 ms`) |
+| **`300` scopes** | Trước (`legacy_fetch_crop`) | `8,71 / 45,52 / 46,37` | `23,89 / 59,57 / 61,80` | `59,91 / 59,21 / 59,24` | — |
+| **`300` scopes** | **Sau (`node:http noDelay + slim`)** | **`5,91 / 7,45 / 8,58`** (`-83,6%`) | **`20,35 / 24,58 / 28,79`** | **`24,58 / 24,20 / 24,10`** | **`-58,7%`** |
+| **`500` scopes** | Trước (`legacy_fetch_crop`) | `9,27 / 46,29 / 46,84` | `24,89 / 60,31 / 62,92` | `60,00 / 60,52 / 59,12` | — |
+| **`500` scopes** | **Sau (`node:http noDelay + slim`)** | **`6,56 / 7,83 / 8,99`** (`-83,1%`) | **`21,24 / 25,35 / 28,07`** | **`24,73 / 27,21 / 25,03`** | **`-58,0%`** (`~4×` dưới trần `100 ms`) |

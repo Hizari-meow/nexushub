@@ -279,6 +279,8 @@ function buildComposeYaml(
       PG_SEARCH_INDEXER_PASS: ${pgSearchIdxPass}
       MEILI_URL: http://meilisearch:7700
       MEILI_INDEXER_KEY: ${keys.indexerKey}
+      MEILI_SEARCH_KEY: ${keys.searchKey}
+      MEILI_SEARCH_KEY_UID: ${keys.searchKeyUid}
       BENCH_API_ORIGIN: http://api:3100
     networks:
       - gd5_internal
@@ -406,6 +408,117 @@ async function main() {
     const writeNoTrigAll = [];
     const writeWithTrigAll = [];
     const perRoundDetails = [];
+
+    const meiliTcpProbe = process.argv.includes("--meili-tcp-probe");
+    if (meiliTcpProbe) {
+      const out = runDocker([
+        "compose",
+        "-p",
+        projectName,
+        "-f",
+        composeFile,
+        "run",
+        "--rm",
+        "bench-driver",
+        "node",
+        "/app/bench-gd5-container-worker.mjs",
+        "meili-tcp-probe",
+      ]).trim();
+      console.log(JSON.stringify(JSON.parse(out.split("\n").pop()), null, 2));
+      return;
+    }
+
+    const meiliAblationOnly = process.argv.includes("--meili-ablation");
+    if (meiliAblationOnly) {
+      console.log(
+        "[GD5-BENCH] 3/4 Running 3 rounds of 50k Meilisearch factor ablation (highlight, crop, payload, tenant token, selectivity, concurrency)...",
+      );
+      const variantAgg = {};
+      const roundsOut = [];
+      for (let r = 1; r <= rounds; r++) {
+        console.log(`  -> Meili Ablation Round ${r}/${rounds}...`);
+        const out = runDocker([
+          "compose",
+          "-p",
+          projectName,
+          "-f",
+          composeFile,
+          "run",
+          "--rm",
+          "bench-driver",
+          "node",
+          "/app/bench-gd5-container-worker.mjs",
+          "meili-ablation-50k",
+          "--round",
+          String(r),
+        ]).trim();
+        const parsed = JSON.parse(out.split("\n").pop());
+        const compactVariants = {};
+        for (const [k, v] of Object.entries(parsed.variants)) {
+          if (!variantAgg[k]) {
+            variantAgg[k] = {
+              concurrency: v.concurrency,
+              httpMs: [],
+              meiliProcessingMs: [],
+              bytes: [],
+            };
+          }
+          variantAgg[k].httpMs.push(...v.rawHttpMs);
+          variantAgg[k].meiliProcessingMs.push(...v.rawProcessingMs);
+          variantAgg[k].bytes.push(v.avgResponseBytes);
+          compactVariants[k] = {
+            httpMs: v.httpMs,
+            meiliProcessingMs: v.meiliProcessingMs,
+            avgResponseBytes: v.avgResponseBytes,
+          };
+        }
+        roundsOut.push({
+          round: r,
+          indexedCount: parsed.indexedCount,
+          reindexMs: parsed.reindexMs,
+          variants: compactVariants,
+        });
+        console.log(
+          `     [Round ${r}] A0(base) p95=${compactVariants.A0_gd5_baseline_500.httpMs.p95}ms | A1(no-crop) p95=${compactVariants.A1_no_crop_500.httpMs.p95}ms | A2(slim) p95=${compactVariants.A2_no_crop_slim_attrs_500.httpMs.p95}ms | A4(no-hl/crop) p95=${compactVariants.A4_no_hl_no_crop_slim_500.httpMs.p95}ms | A7(selective) p95=${compactVariants.A7_selective_20_queries_500.httpMs.p95}ms`,
+        );
+      }
+
+      const combined = {};
+      for (const [k, bucket] of Object.entries(variantAgg)) {
+        combined[k] = {
+          concurrency: bucket.concurrency,
+          httpMs: summarize(bucket.httpMs),
+          meiliProcessingMs: summarize(bucket.meiliProcessingMs),
+          avgResponseBytes: Math.round(
+            bucket.bytes.reduce((s, x) => s + x, 0) / Math.max(1, bucket.bytes.length),
+          ),
+        };
+      }
+      const dockerVer = runDocker(["version", "--format", "{{.Server.Version}}"]).trim();
+      const cpus = os.cpus();
+      const ablationReport = {
+        generatedAt: new Date().toISOString(),
+        networkTopology: {
+          type: "docker-compose bridge (internal: true)",
+          hostMappedPortsCount: 0,
+        },
+        machineSpecs: {
+          os: `${os.type()} ${os.release()} (${os.arch()})`,
+          cpuModel: cpus[0]?.model ?? "unknown",
+          logicalCores: cpus.length,
+          totalRamGiB: Number((os.totalmem() / 1024 ** 3).toFixed(2)),
+          dockerEngineVersion: dockerVer,
+        },
+        roundsCount: rounds,
+        combined,
+        perRoundDetails: roundsOut,
+      };
+      const outPath = path.resolve("docs/05-quality/benchmark-gd5-meili-ablation.json");
+      fs.writeFileSync(outPath, JSON.stringify(ablationReport, null, 2));
+      console.log(`[GD5-BENCH] Saved Meilisearch ablation report to ${outPath}`);
+      console.log(JSON.stringify(combined, null, 2));
+      return;
+    }
 
     const indexerScalingOnly = process.argv.includes("--indexer-scaling");
     if (indexerScalingOnly) {
@@ -667,9 +780,12 @@ async function main() {
     }
 
     const breakdownOnly = process.argv.includes("--breakdown-only");
-    if (breakdownOnly) {
+    const meiliOptCompare = process.argv.includes("--meili-opt-compare");
+    if (breakdownOnly || meiliOptCompare) {
       console.log(
-        "[GD5-BENCH] 3/4 Running 3 rounds of 50k phase-breakdown (Before legacy_3x vs After adaptive) inside Docker Compose internal network...",
+        meiliOptCompare
+          ? "[GD5-BENCH] 3/4 Running 3 rounds of 50k Meili transport+payload optimization (Before legacy_fetch_crop vs After optimized_nodelay_slim)..."
+          : "[GD5-BENCH] 3/4 Running 3 rounds of 50k phase-breakdown (Before legacy_3x vs After adaptive) inside Docker Compose internal network...",
       );
       const makeAgg = () => ({
         totalHttp: [],
@@ -715,7 +831,7 @@ async function main() {
       const roundsOut = [];
       for (let r = 1; r <= rounds; r++) {
         console.log(`  -> Breakdown Round ${r}/${rounds}...`);
-        const out = runDocker([
+        const workerArgs = [
           "compose",
           "-p",
           projectName,
@@ -729,7 +845,9 @@ async function main() {
           "phase-breakdown-50k",
           "--round",
           String(r),
-        ]).trim();
+        ];
+        if (meiliOptCompare) workerArgs.push("--meili-opt-compare");
+        const out = runDocker(workerArgs).trim();
         const parsed = JSON.parse(out.split("\n").pop());
         const cStats = captureContainerStats(projectName);
         const meiliContainerKey = Object.keys(cStats).find((k) => k.includes("meilisearch"));
@@ -790,7 +908,11 @@ async function main() {
         },
         perRoundDetails: roundsOut,
       };
-      const breakdownJsonPath = path.resolve("docs/05-quality/benchmark-gd5-breakdown.json");
+      const breakdownJsonPath = path.resolve(
+        meiliOptCompare
+          ? "docs/05-quality/benchmark-gd5-meili-opt.json"
+          : "docs/05-quality/benchmark-gd5-breakdown.json",
+      );
       fs.writeFileSync(breakdownJsonPath, JSON.stringify(breakdownReport, null, 2));
       console.log(`[GD5-BENCH] Saved breakdown report to ${breakdownJsonPath}`);
       console.log(JSON.stringify(breakdownReport.combined50k, null, 2));

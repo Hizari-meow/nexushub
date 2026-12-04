@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import http from "node:http";
+import https from "node:https";
 import { isLocalDevOrTestEnv, type EnvMap } from "./prod-env.js";
 
 export const MEILI_SEARCH_INDEX_UID = "nexushub_search";
@@ -35,6 +37,7 @@ export interface MeiliSearchRequest {
   filter: string;
   offset?: number;
   limit?: number;
+  attributesToRetrieve?: string[];
   attributesToHighlight?: string[];
   highlightPreTag?: string;
   highlightPostTag?: string;
@@ -68,15 +71,116 @@ export class MeiliHttpError extends Error {
   }
 }
 
+export interface MeiliHttpClientOptions {
+  timeoutMs?: number;
+  useFetch?: boolean;
+}
+
 export class MeiliHttpClient {
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
+  private readonly useFetch: boolean;
+  private readonly parsedBaseUrl: URL;
+  private readonly httpAgent: http.Agent | null;
+  private readonly httpsAgent: https.Agent | null;
 
   constructor(
     host: string,
     private readonly apiKey: string,
-    private readonly timeoutMs = 8_000,
+    timeoutOrOptions: number | MeiliHttpClientOptions = 8_000,
   ) {
     this.baseUrl = host.replace(/\/+$/, "");
+    this.parsedBaseUrl = new URL(this.baseUrl);
+    const opts =
+      typeof timeoutOrOptions === "number" ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+    this.timeoutMs = opts.timeoutMs ?? 8_000;
+    this.useFetch = Boolean(opts.useFetch);
+    if (!this.useFetch) {
+      this.httpAgent =
+        this.parsedBaseUrl.protocol === "http:"
+          ? new http.Agent({ keepAlive: true, noDelay: true, maxSockets: 64 })
+          : null;
+      this.httpsAgent =
+        this.parsedBaseUrl.protocol === "https:"
+          ? new https.Agent({ keepAlive: true, noDelay: true, maxSockets: 64 })
+          : null;
+    } else {
+      this.httpAgent = null;
+      this.httpsAgent = null;
+    }
+  }
+
+  close(): void {
+    this.httpAgent?.destroy();
+    this.httpsAgent?.destroy();
+  }
+
+  private async rawRequest(
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+    bodyStr?: string,
+  ): Promise<{ status: number; bodyText: string }> {
+    if (this.useFetch) {
+      const res = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: bodyStr,
+        signal: globalThis.AbortSignal.timeout(this.timeoutMs),
+      });
+      const bodyText = res.status === 204 ? "" : await res.text();
+      return { status: res.status, bodyText };
+    }
+
+    // Dùng node:http/https Keep-Alive + TCP_NODELAY + Content-Length tường minh để loại bỏ
+    // khựng TCP Delayed ACK (~40 ms trên Linux bridge Docker) gặp ở fetch/undici.
+    const payloadBuf = bodyStr !== undefined ? Buffer.from(bodyStr, "utf8") : null;
+    const reqHeaders: Record<string, string> = { ...headers };
+    if (payloadBuf !== null) {
+      reqHeaders["Content-Length"] = String(payloadBuf.byteLength);
+    }
+
+    const basePath = this.parsedBaseUrl.pathname === "/" ? "" : this.parsedBaseUrl.pathname;
+    const isHttps = this.parsedBaseUrl.protocol === "https:";
+    const transport = isHttps ? https : http;
+    const agent = isHttps ? (this.httpsAgent ?? undefined) : (this.httpAgent ?? undefined);
+
+    return new Promise<{ status: number; bodyText: string }>((resolve, reject) => {
+      const req = transport.request(
+        {
+          protocol: this.parsedBaseUrl.protocol,
+          hostname: this.parsedBaseUrl.hostname,
+          port: this.parsedBaseUrl.port ? Number(this.parsedBaseUrl.port) : isHttps ? 443 : 80,
+          path: `${basePath}${path}`,
+          method,
+          agent,
+          headers: reqHeaders,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer | string) => {
+            chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+          });
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode ?? 500,
+              bodyText: chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "",
+            });
+          });
+          res.on("error", reject);
+        },
+      );
+      req.setNoDelay(true);
+      req.setTimeout(this.timeoutMs, () => {
+        req.destroy(new Error(`Meilisearch request timed out after ${this.timeoutMs}ms`));
+      });
+      req.on("error", reject);
+      if (payloadBuf !== null) {
+        req.end(payloadBuf);
+      } else {
+        req.end();
+      }
+    });
   }
 
   private async request<T>(
@@ -92,22 +196,18 @@ export class MeiliHttpClient {
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
-    if (body !== undefined) {
+    const bodyStr = body !== undefined ? JSON.stringify(body) : undefined;
+    if (bodyStr !== undefined) {
       headers["Content-Type"] = "application/json";
     }
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: globalThis.AbortSignal.timeout(this.timeoutMs),
-    });
+    const res = await this.rawRequest(method, path, headers, bodyStr);
 
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       let errMsg = `Meilisearch HTTP ${res.status} on ${method} ${path}`;
       let errCode: string | undefined;
       try {
-        const errJson = (await res.json()) as { message?: string; code?: string };
+        const errJson = JSON.parse(res.bodyText) as { message?: string; code?: string };
         if (errJson.message) errMsg = errJson.message;
         errCode = errJson.code;
       } catch {
@@ -116,10 +216,10 @@ export class MeiliHttpClient {
       throw new MeiliHttpError(errMsg, res.status, errCode);
     }
 
-    if (res.status === 204) {
+    if (res.status === 204 || !res.bodyText) {
       return undefined as T;
     }
-    return (await res.json()) as T;
+    return JSON.parse(res.bodyText) as T;
   }
 
   async health(): Promise<boolean> {

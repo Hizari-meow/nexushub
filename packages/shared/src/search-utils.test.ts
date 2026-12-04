@@ -43,6 +43,20 @@ describe("GĐ5 Search Shared Utilities (Vietnamese Folding, Safe XSS Highlight, 
     ]);
   });
 
+  it("crops long highlighted text around the first sentinel match cleanly without breaking XSS escaping", () => {
+    const open = "__NH_OPEN_crop__";
+    const close = "__NH_CLOSE_crop__";
+    const longPrefix = "A ".repeat(80);
+    const longSuffix = " B".repeat(80);
+    const input = `${longPrefix}${open}từ khoá mục tiêu${close}${longSuffix}`;
+    const { segments, safeHtml } = parseSentinelHighlight(input, open, close, 120);
+
+    expect(safeHtml.startsWith("…")).toBe(true);
+    expect(safeHtml.endsWith("…")).toBe(true);
+    expect(safeHtml).toContain("<mark>từ khoá mục tiêu</mark>");
+    expect(segments.reduce((n, s) => n + s.text.length, 0)).toBeLessThanOrEqual(124);
+  });
+
   it("highlights accented Vietnamese words when searched with unaccented/d-stroke query and escapes XSS", () => {
     const raw = `Tài liệu <svg onload=alert(1)> hướng dẫn Đường dẫn cấu hình hệ thống nội bộ.`;
     const { segments, safeHtml } = buildFoldedAwareHighlight(raw, "duong dan cau hinh");

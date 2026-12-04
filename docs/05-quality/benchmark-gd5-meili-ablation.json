@@ -1,0 +1,964 @@
+{
+  "generatedAt": "2026-12-04T14:15:16.878Z",
+  "networkTopology": {
+    "type": "docker-compose bridge (internal: true)",
+    "hostMappedPortsCount": 0
+  },
+  "machineSpecs": {
+    "os": "Darwin 24.6.0 (x64)",
+    "cpuModel": "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+    "logicalCores": 16,
+    "totalRamGiB": 16,
+    "dockerEngineVersion": "29.8.0"
+  },
+  "roundsCount": 3,
+  "combined": {
+    "A0_gd5_baseline_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 180,
+        "p50": 9.92,
+        "p95": 47.21,
+        "p99": 48.7,
+        "min": 4.74,
+        "max": 49.34
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 4,
+        "p95": 5,
+        "p99": 6,
+        "min": 1,
+        "max": 7
+      },
+      "avgResponseBytes": 40767
+    },
+    "A1_no_crop_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 180,
+        "p50": 10.06,
+        "p95": 47.16,
+        "p99": 49.45,
+        "min": 5.59,
+        "max": 49.68
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 4,
+        "p95": 6,
+        "p99": 7,
+        "min": 1,
+        "max": 7
+      },
+      "avgResponseBytes": 40767
+    },
+    "A2_no_crop_slim_attrs_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 180,
+        "p50": 9.26,
+        "p95": 47.63,
+        "p99": 48.48,
+        "min": 5.47,
+        "max": 49.78
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 4,
+        "p95": 5,
+        "p99": 6,
+        "min": 1,
+        "max": 6
+      },
+      "avgResponseBytes": 18101
+    },
+    "A3_title_hl_only_slim_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 180,
+        "p50": 9.56,
+        "p95": 49.69,
+        "p99": 51.59,
+        "min": 4.39,
+        "max": 96.38
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 3,
+        "p95": 4,
+        "p99": 5,
+        "min": 1,
+        "max": 5
+      },
+      "avgResponseBytes": 15526
+    },
+    "A4_no_hl_no_crop_slim_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 180,
+        "p50": 47.19,
+        "p95": 49.52,
+        "p99": 50.14,
+        "min": 4.43,
+        "max": 50.41
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 3,
+        "p95": 4,
+        "p99": 4,
+        "min": 1,
+        "max": 4
+      },
+      "avgResponseBytes": 5192
+    },
+    "A5_id_only_minimal_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 180,
+        "p50": 47.03,
+        "p95": 50.22,
+        "p99": 51.29,
+        "min": 4.67,
+        "max": 65.7
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 3,
+        "p95": 4,
+        "p99": 5,
+        "min": 1,
+        "max": 8
+      },
+      "avgResponseBytes": 2383
+    },
+    "A6_direct_search_key_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 180,
+        "p50": 9.32,
+        "p95": 46.61,
+        "p99": 47.13,
+        "min": 4.23,
+        "max": 86.55
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 4,
+        "p95": 5,
+        "p99": 6,
+        "min": 1,
+        "max": 7
+      },
+      "avgResponseBytes": 40767
+    },
+    "A7_selective_20_queries_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 60,
+        "p50": 10.67,
+        "p95": 47.57,
+        "p99": 57.33,
+        "min": 5.25,
+        "max": 62.04
+      },
+      "meiliProcessingMs": {
+        "count": 60,
+        "p50": 3,
+        "p95": 5,
+        "p99": 6,
+        "min": 1,
+        "max": 8
+      },
+      "avgResponseBytes": 27209
+    },
+    "A8_template_40_queries_500": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 120,
+        "p50": 9.42,
+        "p95": 46.09,
+        "p99": 46.43,
+        "min": 4.55,
+        "max": 48.4
+      },
+      "meiliProcessingMs": {
+        "count": 120,
+        "p50": 4,
+        "p95": 5,
+        "p99": 6,
+        "min": 1,
+        "max": 7
+      },
+      "avgResponseBytes": 47547
+    },
+    "A9_gd5_baseline_100": {
+      "concurrency": 1,
+      "httpMs": {
+        "count": 180,
+        "p50": 8.35,
+        "p95": 45.12,
+        "p99": 46.38,
+        "min": 3.1,
+        "max": 47.62
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 3,
+        "p95": 4,
+        "p99": 5,
+        "min": 0,
+        "max": 5
+      },
+      "avgResponseBytes": 42075
+    },
+    "A10_concurrent_4_500": {
+      "concurrency": 4,
+      "httpMs": {
+        "count": 180,
+        "p50": 16.63,
+        "p95": 49.45,
+        "p99": 54.76,
+        "min": 5.47,
+        "max": 55.42
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 4,
+        "p95": 6,
+        "p99": 7,
+        "min": 1,
+        "max": 9
+      },
+      "avgResponseBytes": 40767
+    },
+    "A11_concurrent_8_500": {
+      "concurrency": 8,
+      "httpMs": {
+        "count": 180,
+        "p50": 29.79,
+        "p95": 56.6,
+        "p99": 68.75,
+        "min": 8.23,
+        "max": 71.44
+      },
+      "meiliProcessingMs": {
+        "count": 180,
+        "p50": 5,
+        "p95": 9,
+        "p99": 13,
+        "min": 1,
+        "max": 16
+      },
+      "avgResponseBytes": 40767
+    }
+  },
+  "perRoundDetails": [
+    {
+      "round": 1,
+      "indexedCount": 50000,
+      "reindexMs": 12766.34,
+      "variants": {
+        "A0_gd5_baseline_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 10.19,
+            "p95": 46.83,
+            "p99": 48.49,
+            "min": 5.25,
+            "max": 49.34
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 6,
+            "p99": 6,
+            "min": 1,
+            "max": 7
+          },
+          "avgResponseBytes": 40766
+        },
+        "A1_no_crop_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 10.02,
+            "p95": 47.14,
+            "p99": 49.45,
+            "min": 5.59,
+            "max": 49.68
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 6,
+            "p99": 6,
+            "min": 1,
+            "max": 7
+          },
+          "avgResponseBytes": 40766
+        },
+        "A2_no_crop_slim_attrs_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 8.88,
+            "p95": 47.63,
+            "p99": 47.86,
+            "min": 6.79,
+            "max": 48.48
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 5,
+            "p99": 5,
+            "min": 1,
+            "max": 6
+          },
+          "avgResponseBytes": 18101
+        },
+        "A3_title_hl_only_slim_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 10.38,
+            "p95": 50.45,
+            "p99": 51.59,
+            "min": 4.47,
+            "max": 96.38
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 5,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 15526
+        },
+        "A4_no_hl_no_crop_slim_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 47.09,
+            "p95": 49.36,
+            "p99": 49.46,
+            "min": 5.12,
+            "max": 49.96
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 1,
+            "max": 4
+          },
+          "avgResponseBytes": 5192
+        },
+        "A5_id_only_minimal_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 46.86,
+            "p95": 49.03,
+            "p99": 49.07,
+            "min": 4.91,
+            "max": 49.41
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 2,
+            "max": 4
+          },
+          "avgResponseBytes": 2383
+        },
+        "A6_direct_search_key_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 8.99,
+            "p95": 46.61,
+            "p99": 46.75,
+            "min": 4.23,
+            "max": 46.8
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 5,
+            "p99": 5,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 40766
+        },
+        "A7_selective_20_queries_500": {
+          "httpMs": {
+            "count": 20,
+            "p50": 8.98,
+            "p95": 47.46,
+            "p99": 47.46,
+            "min": 5.25,
+            "max": 47.57
+          },
+          "meiliProcessingMs": {
+            "count": 20,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 27209
+        },
+        "A8_template_40_queries_500": {
+          "httpMs": {
+            "count": 40,
+            "p50": 9.13,
+            "p95": 46.17,
+            "p99": 47.08,
+            "min": 4.55,
+            "max": 48.4
+          },
+          "meiliProcessingMs": {
+            "count": 40,
+            "p50": 4,
+            "p95": 5,
+            "p99": 5,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 47545
+        },
+        "A9_gd5_baseline_100": {
+          "httpMs": {
+            "count": 60,
+            "p50": 8.92,
+            "p95": 45.12,
+            "p99": 45.21,
+            "min": 3.89,
+            "max": 46.24
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 0,
+            "max": 5
+          },
+          "avgResponseBytes": 42075
+        },
+        "A10_concurrent_4_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 18,
+            "p95": 47.09,
+            "p99": 49.45,
+            "min": 6.09,
+            "max": 49.85
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 6,
+            "p99": 6,
+            "min": 1,
+            "max": 6
+          },
+          "avgResponseBytes": 40766
+        },
+        "A11_concurrent_8_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 23.28,
+            "p95": 50.98,
+            "p99": 52.37,
+            "min": 9.56,
+            "max": 53.01
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 5,
+            "p95": 7,
+            "p99": 7,
+            "min": 1,
+            "max": 11
+          },
+          "avgResponseBytes": 40766
+        }
+      }
+    },
+    {
+      "round": 2,
+      "indexedCount": 50000,
+      "reindexMs": 14642.51,
+      "variants": {
+        "A0_gd5_baseline_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 9.71,
+            "p95": 47.27,
+            "p99": 48.7,
+            "min": 4.74,
+            "max": 48.82
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 5,
+            "p99": 6,
+            "min": 1,
+            "max": 7
+          },
+          "avgResponseBytes": 40768
+        },
+        "A1_no_crop_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 9.72,
+            "p95": 47.33,
+            "p99": 49.04,
+            "min": 5.78,
+            "max": 49.36
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 5,
+            "p99": 6,
+            "min": 1,
+            "max": 6
+          },
+          "avgResponseBytes": 40768
+        },
+        "A2_no_crop_slim_attrs_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 9.69,
+            "p95": 47.73,
+            "p99": 47.93,
+            "min": 5.68,
+            "max": 49.78
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 6,
+            "p99": 6,
+            "min": 1,
+            "max": 6
+          },
+          "avgResponseBytes": 18101
+        },
+        "A3_title_hl_only_slim_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 10.66,
+            "p95": 49.51,
+            "p99": 50.05,
+            "min": 4.92,
+            "max": 51.47
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 5,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 15526
+        },
+        "A4_no_hl_no_crop_slim_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 47.4,
+            "p95": 49.87,
+            "p99": 50.26,
+            "min": 4.71,
+            "max": 50.41
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 1,
+            "max": 4
+          },
+          "avgResponseBytes": 5192
+        },
+        "A5_id_only_minimal_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 46.99,
+            "p95": 49.62,
+            "p99": 50.22,
+            "min": 4.72,
+            "max": 51.28
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 2383
+        },
+        "A6_direct_search_key_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 9.26,
+            "p95": 46.98,
+            "p99": 47.92,
+            "min": 5.32,
+            "max": 86.55
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 6,
+            "p99": 6,
+            "min": 1,
+            "max": 7
+          },
+          "avgResponseBytes": 40768
+        },
+        "A7_selective_20_queries_500": {
+          "httpMs": {
+            "count": 20,
+            "p50": 10.36,
+            "p95": 47.39,
+            "p99": 47.39,
+            "min": 5.77,
+            "max": 47.73
+          },
+          "meiliProcessingMs": {
+            "count": 20,
+            "p50": 3,
+            "p95": 5,
+            "p99": 5,
+            "min": 1,
+            "max": 6
+          },
+          "avgResponseBytes": 27209
+        },
+        "A8_template_40_queries_500": {
+          "httpMs": {
+            "count": 40,
+            "p50": 10.08,
+            "p95": 45.84,
+            "p99": 46.25,
+            "min": 7.07,
+            "max": 46.43
+          },
+          "meiliProcessingMs": {
+            "count": 40,
+            "p50": 4,
+            "p95": 6,
+            "p99": 6,
+            "min": 1,
+            "max": 7
+          },
+          "avgResponseBytes": 47548
+        },
+        "A9_gd5_baseline_100": {
+          "httpMs": {
+            "count": 60,
+            "p50": 8.2,
+            "p95": 45.03,
+            "p99": 46.38,
+            "min": 3.1,
+            "max": 47.62
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 5,
+            "min": 0,
+            "max": 5
+          },
+          "avgResponseBytes": 42075
+        },
+        "A10_concurrent_4_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 15.75,
+            "p95": 49.57,
+            "p99": 51.79,
+            "min": 5.47,
+            "max": 52.8
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 5,
+            "p95": 6,
+            "p99": 6,
+            "min": 1,
+            "max": 7
+          },
+          "avgResponseBytes": 40768
+        },
+        "A11_concurrent_8_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 27.02,
+            "p95": 50.2,
+            "p99": 55.26,
+            "min": 8.23,
+            "max": 57.75
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 5,
+            "p95": 7,
+            "p99": 8,
+            "min": 1,
+            "max": 13
+          },
+          "avgResponseBytes": 40768
+        }
+      }
+    },
+    {
+      "round": 3,
+      "indexedCount": 50000,
+      "reindexMs": 13123.02,
+      "variants": {
+        "A0_gd5_baseline_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 9.8,
+            "p95": 46.9,
+            "p99": 47.29,
+            "min": 4.84,
+            "max": 47.41
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 5,
+            "p99": 5,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 40768
+        },
+        "A1_no_crop_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 10.42,
+            "p95": 47.05,
+            "p99": 47.95,
+            "min": 6.26,
+            "max": 49.68
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 5,
+            "p99": 7,
+            "min": 2,
+            "max": 7
+          },
+          "avgResponseBytes": 40768
+        },
+        "A2_no_crop_slim_attrs_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 9.15,
+            "p95": 47.26,
+            "p99": 47.5,
+            "min": 5.47,
+            "max": 48.6
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 5,
+            "p99": 5,
+            "min": 2,
+            "max": 5
+          },
+          "avgResponseBytes": 18101
+        },
+        "A3_title_hl_only_slim_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 8.46,
+            "p95": 49.29,
+            "p99": 50.99,
+            "min": 4.39,
+            "max": 52.36
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 15526
+        },
+        "A4_no_hl_no_crop_slim_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 47.27,
+            "p95": 49.44,
+            "p99": 49.62,
+            "min": 4.43,
+            "max": 50.14
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 1,
+            "max": 4
+          },
+          "avgResponseBytes": 5192
+        },
+        "A5_id_only_minimal_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 47.53,
+            "p95": 51.25,
+            "p99": 53.99,
+            "min": 4.67,
+            "max": 65.7
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 5,
+            "min": 1,
+            "max": 8
+          },
+          "avgResponseBytes": 2383
+        },
+        "A6_direct_search_key_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 9.5,
+            "p95": 45.92,
+            "p99": 46.38,
+            "min": 5.53,
+            "max": 46.71
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 5,
+            "p99": 6,
+            "min": 1,
+            "max": 6
+          },
+          "avgResponseBytes": 40768
+        },
+        "A7_selective_20_queries_500": {
+          "httpMs": {
+            "count": 20,
+            "p50": 11.41,
+            "p95": 57.33,
+            "p99": 57.33,
+            "min": 7.71,
+            "max": 62.04
+          },
+          "meiliProcessingMs": {
+            "count": 20,
+            "p50": 4,
+            "p95": 5,
+            "p99": 5,
+            "min": 2,
+            "max": 8
+          },
+          "avgResponseBytes": 27209
+        },
+        "A8_template_40_queries_500": {
+          "httpMs": {
+            "count": 40,
+            "p50": 9.15,
+            "p95": 45.86,
+            "p99": 45.97,
+            "min": 5.94,
+            "max": 46.26
+          },
+          "meiliProcessingMs": {
+            "count": 40,
+            "p50": 4,
+            "p95": 5,
+            "p99": 5,
+            "min": 1,
+            "max": 5
+          },
+          "avgResponseBytes": 47548
+        },
+        "A9_gd5_baseline_100": {
+          "httpMs": {
+            "count": 60,
+            "p50": 8.22,
+            "p95": 44.72,
+            "p99": 45.88,
+            "min": 4.35,
+            "max": 46.63
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 3,
+            "p95": 4,
+            "p99": 4,
+            "min": 0,
+            "max": 4
+          },
+          "avgResponseBytes": 42074
+        },
+        "A10_concurrent_4_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 15.9,
+            "p95": 51.34,
+            "p99": 55.13,
+            "min": 8.14,
+            "max": 55.42
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 4,
+            "p95": 7,
+            "p99": 8,
+            "min": 2,
+            "max": 9
+          },
+          "avgResponseBytes": 40768
+        },
+        "A11_concurrent_8_500": {
+          "httpMs": {
+            "count": 60,
+            "p50": 39.22,
+            "p95": 65.52,
+            "p99": 70.54,
+            "min": 16.68,
+            "max": 71.44
+          },
+          "meiliProcessingMs": {
+            "count": 60,
+            "p50": 6,
+            "p95": 10,
+            "p99": 15,
+            "min": 2,
+            "max": 16
+          },
+          "avgResponseBytes": 40768
+        }
+      }
+    }
+  ]
+}

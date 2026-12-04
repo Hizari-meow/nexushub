@@ -153,3 +153,144 @@ test("global search E2E: Cmd+K shortcut, Vietnamese unaccented search, XSS-safe 
     await bobCtx.close();
   }
 });
+
+test("GlobalSearchModal debounces fast typing to bounded requests and aborts superseded in-flight requests via AbortController", async ({
+  browser,
+}) => {
+  test.setTimeout(60_000);
+  const suffix = `${Date.now().toString(36)}-debounce`;
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+
+  try {
+    await page.goto("/register");
+    await page.locator("#displayName").fill("Debounce User");
+    await page.locator("#email").fill(`debounce-${suffix}@example.com`);
+    await page.locator("#password").fill("debounce strong passphrase");
+    await page.getByRole("button", { name: "Đăng ký" }).click();
+    await expect(page).toHaveURL(/\/workspaces$/);
+
+    await page.locator('input[name="workspaceName"]').fill(`Debounce WS ${suffix}`);
+    await page.getByRole("button", { name: "Tạo mới" }).click();
+    await expect(page).toHaveURL(/\/workspaces\/[0-9a-f-]+$/);
+    const wsId = page.url().split("/").pop()!;
+
+    const requestedQueries: string[] = [];
+    const abortedQueries: string[] = [];
+    let releaseSlowResolve: (() => void) | null = null;
+    const slowRequestStarted = new Promise<void>((resolve) => {
+      releaseSlowResolve = resolve;
+    });
+    let allowSlowFinish!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      allowSlowFinish = resolve;
+    });
+
+    page.on("requestfailed", (req) => {
+      if (req.url().includes(`/api/v1/workspaces/${wsId}/search?`)) {
+        const u = new URL(req.url());
+        const qVal = u.searchParams.get("q") ?? "";
+        abortedQueries.push(qVal);
+      }
+    });
+
+    await page.route(`**/api/v1/workspaces/${wsId}/search?*`, async (route) => {
+      const url = new URL(route.request().url());
+      const q = url.searchParams.get("q") ?? "";
+      requestedQueries.push(q);
+
+      if (q === "slowquery") {
+        releaseSlowResolve?.();
+        await slowGate;
+        await route
+          .fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              items: [
+                {
+                  id: "msg_11111111-1111-4111-8111-111111111111",
+                  entityId: "11111111-1111-4111-8111-111111111111",
+                  kind: "MESSAGE",
+                  title: "#general — Stale Slow Query Result",
+                  titleSegments: [{ text: "#general — Stale Slow Query Result", match: false }],
+                  titleHtml: "#general — Stale Slow Query Result",
+                  snippetSegments: [{ text: "Dữ liệu cũ không được hiển thị", match: false }],
+                  snippetHtml: "Dữ liệu cũ không được hiển thị",
+                  channelId: null,
+                  channelName: "general",
+                  spaceId: null,
+                  spaceName: null,
+                  seq: 1,
+                  isArchived: false,
+                  updatedAt: new Date().toISOString(),
+                },
+              ],
+              nextCursor: null,
+              hasMore: false,
+            }),
+          })
+          .catch(() => undefined);
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          items: [
+            {
+              id: "msg_22222222-2222-4222-8222-222222222222",
+              entityId: "22222222-2222-4222-8222-222222222222",
+              kind: "MESSAGE",
+              title: `#general — Latest Result (${q})`,
+              titleSegments: [{ text: `#general — Latest Result (${q})`, match: false }],
+              titleHtml: `#general — Latest Result (${q})`,
+              snippetSegments: [{ text: "Chỉ hiển thị truy vấn cuối", match: false }],
+              snippetHtml: "Chỉ hiển thị truy vấn cuối",
+              channelId: null,
+              channelName: "general",
+              spaceId: null,
+              spaceName: null,
+              seq: 2,
+              isArchived: false,
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+          nextCursor: null,
+          hasMore: false,
+        }),
+      });
+    });
+
+    await page.keyboard.press("Control+k");
+    const searchInput = page.getByTestId("global-search-input");
+    await expect(searchInput).toBeFocused();
+
+    // 1. Gõ nhanh "golangfast" (8 ký tự liên tiếp cách nhau 25ms < debounce 200ms) -> chỉ gửi đúng 1 request cuối!
+    await searchInput.pressSequentially("golangfast", { delay: 25 });
+    await expect(page.getByText("#general — Latest Result (golangfast)")).toBeVisible({
+      timeout: 5_000,
+    });
+    expect(requestedQueries).toEqual(["golangfast"]);
+
+    // 2. Gửi truy vấn "slowquery" bị treo chậm trên mạng, trong lúc đang bay người dùng gõ đè "finalquery" ->
+    // AbortController phải huỷ request "slowquery" đang treo và UI chỉ hiển thị kết quả của "finalquery" (không dính lỗi / không bị response chậm ghi đè)!
+    await searchInput.fill("slowquery");
+    await slowRequestStarted;
+
+    await searchInput.fill("finalquery");
+    await expect(page.getByText("#general — Latest Result (finalquery)")).toBeVisible({
+      timeout: 5_000,
+    });
+    expect(abortedQueries).toContain("slowquery");
+
+    allowSlowFinish();
+    await page.waitForTimeout(250);
+    await expect(page.getByText("#general — Latest Result (finalquery)")).toBeVisible();
+    await expect(page.getByText("#general — Stale Slow Query Result")).toHaveCount(0);
+    await expect(page.getByTestId("global-search-error")).toHaveCount(0);
+  } finally {
+    await ctx.close();
+  }
+});

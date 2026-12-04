@@ -2,12 +2,14 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   Inject,
   Post,
   Req,
   Res,
+  UnauthorizedException,
   UseGuards,
 } from "@nestjs/common";
 import type { Response } from "express";
@@ -124,16 +126,20 @@ export class AuthController {
         readRefreshCookie(req.cookies),
         extractClientIp(req),
       );
-      setAuthCookies(res, result.cookies);
+      if (result.cookies) {
+        setAuthCookies(res, result.cookies);
+      }
       return {
         mode: result.mode,
         accessToken: result.accessToken,
         expiresInSeconds: result.expiresInSeconds,
         workspace: result.workspace,
-        csrfToken: result.cookies.csrfToken,
+        ...(result.cookies ? { csrfToken: result.cookies.csrfToken } : {}),
       };
     } catch (err) {
-      clearAuthCookies(res);
+      if (err instanceof UnauthorizedException || err instanceof ForbiddenException) {
+        clearAuthCookies(res);
+      }
       throw err;
     }
   }

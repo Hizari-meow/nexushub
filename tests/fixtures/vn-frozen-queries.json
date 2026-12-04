@@ -1,0 +1,332 @@
+{
+  "version": "1.0.0",
+  "purpose": "Independent frozen Vietnamese search evaluation suite (>= 30 NEW queries) locked BEFORE execution and never used for tuning.",
+  "corpus": [
+    {
+      "key": "frz-msg-01",
+      "kind": "MESSAGE",
+      "title": "finance-ops",
+      "content": "Kế toán lưu ý hạn cuối xuất hóa đơn điện tử thuế suất VAT 8% cho lô hàng quý tư là trước 17h00 ngày 28."
+    },
+    {
+      "key": "frz-msg-02",
+      "kind": "MESSAGE",
+      "title": "platform-infra",
+      "content": "Cụm Kubernetes vừa báo Pod bị loại khỏi node vì vượt ngưỡng bộ nhớ ép buộc OOMKilled trên dịch vụ xuất báo cáo."
+    },
+    {
+      "key": "frz-msg-03",
+      "kind": "MESSAGE",
+      "title": "webhooks-dev",
+      "content": "Đối tác ngân hàng vừa trả mã lỗi HTTP 429 khi webhook thử gửi lại liên tục năm lần trong một phút."
+    },
+    {
+      "key": "frz-msg-04",
+      "kind": "MESSAGE",
+      "title": "design-system",
+      "content": "Đội giao diện đã bổ sung biến màu chế độ ban đêm và kiểm tra độ tương phản chữ đạt chuẩn tiếp cận WCAG."
+    },
+    {
+      "key": "frz-msg-05",
+      "kind": "MESSAGE",
+      "title": "qa-automation",
+      "content": "Khi chạy kiểm thử Playwright bị rớt ngẫu nhiên trên CI, hãy tải tệp trace đính kèm để soi lại từng khung hình."
+    },
+    {
+      "key": "frz-msg-06",
+      "kind": "MESSAGE",
+      "title": "warehouse-sync",
+      "content": "Kho tổng vừa đối soát lệch số lượng tồn đầu kỳ sau đợt quét mã vạch kiểm kê cuối tuần."
+    },
+    {
+      "key": "frz-msg-07",
+      "kind": "MESSAGE",
+      "title": "hr-training",
+      "content": "Nhắc mọi nhân viên mới hoàn thành bài đào tạo nhận diện lừa đảo qua thư điện tử trước khi hết tuần thử việc đầu tiên."
+    },
+    {
+      "key": "frz-msg-08",
+      "kind": "MESSAGE",
+      "title": "legal-privacy",
+      "content": "Yêu cầu xóa dữ liệu cá nhân theo quy định bảo mật châu Âu phải hoàn tất trong vòng bảy mươi hai giờ kể từ lúc xác minh."
+    },
+    {
+      "key": "frz-wiki-01",
+      "kind": "WIKI_PAGE",
+      "title": "Hướng dẫn cấu hình đăng nhập một lần qua SAML 2.0",
+      "content": "Quản trị viên tải lên tệp siêu dữ liệu XML từ nhà cung cấp danh tính và đối chiếu dấu vân tay chứng thư số SHA-256 trước khi kích hoạt."
+    },
+    {
+      "key": "frz-wiki-02",
+      "kind": "WIKI_PAGE",
+      "title": "Quy trình khấu trừ thuế thu nhập cá nhân và bảo hiểm bắt buộc",
+      "content": "Phòng nhân sự tổng hợp bảng kê giảm trừ gia cảnh và mức đóng bảo hiểm xã hội hàng tháng để chuyển khoản đúng hạn."
+    },
+    {
+      "key": "frz-wiki-03",
+      "kind": "WIKI_PAGE",
+      "title": "Sổ tay xử lý phình chỉ mục B-tree và làm sạch bảng PostgreSQL",
+      "content": "Khi tỷ lệ trang chết vượt ba mươi phần trăm, chạy kiểm tra tình trạng autovacuum và dựng lại chỉ mục không chặn luồng ghi."
+    },
+    {
+      "key": "frz-wiki-04",
+      "kind": "WIKI_PAGE",
+      "title": "Chính sách lưu trữ nguội nhật ký kiểm toán dài hạn",
+      "content": "Bản ghi lịch sử truy cập quá chín mươi ngày được nén và chuyển sang vùng lưu trữ nguội chỉ đọc để tiết kiệm chi phí đĩa."
+    },
+    {
+      "key": "frz-wiki-05",
+      "kind": "WIKI_PAGE",
+      "title": "Định mức bồi thường bảo hiểm thiết bị làm việc từ xa",
+      "content": "Nhân sự làm mất hoặc hư hỏng máy tính xách tay công ty cấp cần lập biên bản sự việc và báo bộ phận tài sản trong hai mươi bốn giờ."
+    },
+    {
+      "key": "frz-wiki-06",
+      "kind": "WIKI_PAGE",
+      "title": "Bảng quy ước đặt tên nhánh phát hành và gắn thẻ phiên bản",
+      "content": "Mọi bản vá khẩn cấp phải tách từ nhánh chính và đính kèm mã băm đối chiếu toàn vẹn sau khi đóng gói."
+    },
+    {
+      "key": "frz-doc-01",
+      "kind": "DOC",
+      "title": "Thỏa thuận bảo mật thông tin NDA với nhà cung cấp hạ tầng",
+      "content": "Bên tiếp nhận cam kết không tiết lộ mã nguồn, danh sách khách hàng và khóa tích hợp nội bộ cho bất kỳ bên thứ ba nào."
+    },
+    {
+      "key": "frz-doc-02",
+      "kind": "DOC",
+      "title": "Kế hoạch tối ưu bộ nhớ đệm CI runner giảm thời gian dựng mã",
+      "content": "Tách riêng lớp phụ thuộc pnpm theo tệp khóa lockfile và ghim bản dựng nền để rút ngắn thời gian chạy kiểm thử tự động."
+    },
+    {
+      "key": "frz-doc-03",
+      "kind": "DOC",
+      "title": "Báo cáo khảo sát mức độ hài lòng khách hàng doanh nghiệp NPS",
+      "content": "Nhóm khách hàng vừa và nhỏ đánh giá cao tốc độ phản hồi hỗ trợ kỹ thuật nhưng mong muốn cải thiện tài liệu hướng dẫn tích hợp."
+    },
+    {
+      "key": "frz-doc-04",
+      "kind": "DOC",
+      "title": "Quy chuẩn đồng bộ thanh toán bù trừ qua cổng đối soát ban đêm",
+      "content": "Hệ thống tự động gom các giao dịch treo lúc nửa đêm và đối chiếu sai số theo từng đồng trước khi chốt sổ kế toán."
+    }
+  ],
+  "queries": [
+    {
+      "id": "FRZ-01",
+      "group": "accented_exact",
+      "query": "hóa đơn điện tử VAT 8%",
+      "expectedDocKey": "frz-msg-01"
+    },
+    {
+      "id": "FRZ-02",
+      "group": "accented_exact",
+      "query": "chế độ ban đêm độ tương phản",
+      "expectedDocKey": "frz-msg-04"
+    },
+    {
+      "id": "FRZ-03",
+      "group": "accented_exact",
+      "query": "xóa dữ liệu cá nhân châu Âu",
+      "expectedDocKey": "frz-msg-08"
+    },
+    {
+      "id": "FRZ-04",
+      "group": "accented_exact",
+      "query": "khấu trừ thuế thu nhập cá nhân",
+      "expectedDocKey": "frz-wiki-02"
+    },
+    {
+      "id": "FRZ-05",
+      "group": "accented_exact",
+      "query": "lưu trữ nguội nhật ký kiểm toán",
+      "expectedDocKey": "frz-wiki-04"
+    },
+    {
+      "id": "FRZ-06",
+      "group": "accented_exact",
+      "query": "thỏa thuận bảo mật nhà cung cấp",
+      "expectedDocKey": "frz-doc-01"
+    },
+    {
+      "id": "FRZ-07",
+      "group": "unaccented_natural",
+      "query": "bo nho ep buoc dich vu xuat bao cao",
+      "expectedDocKey": "frz-msg-02"
+    },
+    {
+      "id": "FRZ-08",
+      "group": "unaccented_natural",
+      "query": "thu gui lai nam lan trong mot phut",
+      "expectedDocKey": "frz-msg-03"
+    },
+    {
+      "id": "FRZ-09",
+      "group": "unaccented_natural",
+      "query": "kiem thu bi rot ngau nhien tren ci",
+      "expectedDocKey": "frz-msg-05"
+    },
+    {
+      "id": "FRZ-10",
+      "group": "unaccented_natural",
+      "query": "nhan dien lua dao qua thu dien tu",
+      "expectedDocKey": "frz-msg-07"
+    },
+    {
+      "id": "FRZ-11",
+      "group": "unaccented_natural",
+      "query": "ty le trang chet va autovacuum",
+      "expectedDocKey": "frz-wiki-03"
+    },
+    {
+      "id": "FRZ-12",
+      "group": "unaccented_natural",
+      "query": "khach hang vua va nho hai long",
+      "expectedDocKey": "frz-doc-03"
+    },
+    {
+      "id": "FRZ-13",
+      "group": "d_stroke_mixed",
+      "query": "doi soat lech ton dau ky ma vach",
+      "expectedDocKey": "frz-msg-06"
+    },
+    {
+      "id": "FRZ-14",
+      "group": "d_stroke_mixed",
+      "query": "dang nhap mot lan nha cung cap danh tinh",
+      "expectedDocKey": "frz-wiki-01"
+    },
+    {
+      "id": "FRZ-15",
+      "group": "d_stroke_mixed",
+      "query": "Dinh muc boi thuong hu hong may tinh xach tay",
+      "expectedDocKey": "frz-wiki-05"
+    },
+    {
+      "id": "FRZ-16",
+      "group": "d_stroke_mixed",
+      "query": "dat ten nhanh va dong goi ban va",
+      "expectedDocKey": "frz-wiki-06"
+    },
+    {
+      "id": "FRZ-17",
+      "group": "d_stroke_mixed",
+      "query": "dong bo thanh toan bu tru ban dem",
+      "expectedDocKey": "frz-doc-04"
+    },
+    {
+      "id": "FRZ-18",
+      "group": "d_stroke_mixed",
+      "query": "Doi giao dien da bo sung chuan tiep can",
+      "expectedDocKey": "frz-msg-04"
+    },
+    {
+      "id": "FRZ-19",
+      "group": "typo_medium_long",
+      "query": "chi muc B-tree va lam sach bgan PostgreSQL",
+      "expectedDocKey": "frz-wiki-03"
+    },
+    {
+      "id": "FRZ-20",
+      "group": "typo_medium_long",
+      "query": "toan ven sau khi dogngoi phien ban",
+      "expectedDocKey": "frz-wiki-06"
+    },
+    {
+      "id": "FRZ-21",
+      "group": "typo_medium_long",
+      "query": "khong tiet lo ma nguno danh sach khach",
+      "expectedDocKey": "frz-doc-01"
+    },
+    {
+      "id": "FRZ-22",
+      "group": "typo_medium_long",
+      "query": "giam thoi gian dugn ma ci runenr",
+      "expectedDocKey": "frz-doc-02"
+    },
+    {
+      "id": "FRZ-23",
+      "group": "typo_medium_long",
+      "query": "danh gia bao hiem xaa hoi giam tru",
+      "expectedDocKey": "frz-wiki-02"
+    },
+    {
+      "id": "FRZ-24",
+      "group": "typo_medium_long",
+      "query": "webhok doi tac ngan hang bi chan",
+      "expectedDocKey": "frz-msg-03"
+    },
+    {
+      "id": "FRZ-25",
+      "group": "technical_codes_mixed",
+      "query": "Kubernetes Pod OOMKilled node",
+      "expectedDocKey": "frz-msg-02"
+    },
+    {
+      "id": "FRZ-26",
+      "group": "technical_codes_mixed",
+      "query": "HTTP 429 webhook",
+      "expectedDocKey": "frz-msg-03"
+    },
+    {
+      "id": "FRZ-27",
+      "group": "technical_codes_mixed",
+      "query": "SAML 2.0 XML SHA-256",
+      "expectedDocKey": "frz-wiki-01"
+    },
+    {
+      "id": "FRZ-28",
+      "group": "technical_codes_mixed",
+      "query": "Playwright trace CI",
+      "expectedDocKey": "frz-msg-05"
+    },
+    {
+      "id": "FRZ-29",
+      "group": "technical_codes_mixed",
+      "query": "pnpm lockfile runner",
+      "expectedDocKey": "frz-doc-02"
+    },
+    {
+      "id": "FRZ-30",
+      "group": "technical_codes_mixed",
+      "query": "WCAG tương phản",
+      "expectedDocKey": "frz-msg-04"
+    },
+    {
+      "id": "FRZ-31",
+      "group": "adversarial_colloquial",
+      "query": "k co hoa don vat 8%",
+      "expectedDocKey": "frz-msg-01"
+    },
+    {
+      "id": "FRZ-32",
+      "group": "adversarial_colloquial",
+      "query": "bh thiết bị làm việc từ xa",
+      "expectedDocKey": "frz-wiki-05"
+    },
+    {
+      "id": "FRZ-33",
+      "group": "adversarial_colloquial",
+      "query": "xao du lieu ca nhan gdpr",
+      "expectedDocKey": "frz-msg-08"
+    },
+    {
+      "id": "FRZ-34",
+      "group": "adversarial_colloquial",
+      "query": "kiểm kê ton kho cuối tuần",
+      "expectedDocKey": "frz-msg-06"
+    },
+    {
+      "id": "FRZ-35",
+      "group": "adversarial_colloquial",
+      "query": "baor hieemr xã hội thuế tncn",
+      "expectedDocKey": "frz-wiki-02"
+    },
+    {
+      "id": "FRZ-36",
+      "group": "adversarial_colloquial",
+      "query": "chốt số sai lệch đối soát nửa đêm",
+      "expectedDocKey": "frz-doc-04"
+    }
+  ]
+}

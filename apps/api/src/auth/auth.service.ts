@@ -36,6 +36,20 @@ export interface SessionCookiesOutput {
   maxAgeSeconds: number;
 }
 
+const DEFAULT_REFRESH_REUSE_GRACE_MS = 3_000;
+
+function resolveRefreshReuseGraceMs(): number {
+  const envRaw = process.env.AUTH_REFRESH_GRACE_MS?.trim();
+  if (!envRaw) {
+    return DEFAULT_REFRESH_REUSE_GRACE_MS;
+  }
+  const raw = Number(envRaw);
+  if (!Number.isFinite(raw) || raw < 0) {
+    return DEFAULT_REFRESH_REUSE_GRACE_MS;
+  }
+  return Math.min(15_000, Math.floor(raw));
+}
+
 @Injectable()
 export class AuthService {
   constructor(
@@ -335,12 +349,19 @@ export class AuthService {
       );
       const familyId = curRes.rows[0]?.token_family_id ?? crypto.randomUUID();
 
-      await client.query(
+      const updRes = await client.query<{ id: string }>(
         `UPDATE refresh_sessions
          SET revoked_at = now(), replaced_by_session_id = $1
-         WHERE id = $2 AND revoked_at IS NULL`,
+         WHERE id = $2 AND revoked_at IS NULL
+         RETURNING id`,
         [newSessionId, input.currentSessionId],
       );
+      if (curRes.rows.length > 0 && updRes.rows.length === 0) {
+        throw new UnauthorizedException({
+          code: ErrorCode.UNAUTHORIZED,
+          message: "Phiên làm việc đã bị đăng xuất hoặc thu hồi",
+        });
+      }
       await client.query(
         `INSERT INTO refresh_sessions (id, workspace_id, user_id, token_family_id, token_hash, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -385,7 +406,7 @@ export class AuthService {
     accessToken: string;
     expiresInSeconds: number;
     workspace: WorkspaceSummary | null;
-    cookies: SessionCookiesOutput;
+    cookies: SessionCookiesOutput | null;
   }> {
     if (!rawRefreshToken) {
       throw new UnauthorizedException({
@@ -395,18 +416,38 @@ export class AuthService {
     }
 
     const tokenHash = this.passwordService.sha256Hex(rawRefreshToken);
+    const graceWindowMs = resolveRefreshReuseGraceMs();
 
     const outcome = await this.dbService.withAuthTx(async ({ client }) => {
+      // Xếp hàng tuần tự mọi giao dịch refresh trên cùng `tokenHash` bằng advisory lock giao dịch
+      // TRƯỚC câu SELECT để tránh RLS policy `auth_lookup_sessions_update (USING revoked_at IS NULL)`
+      // lọc mất dòng khi `SELECT ... FOR UPDATE` chờ giao dịch khác commit.
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [tokenHash]);
+
       const res = await client.query<{
         id: string;
         workspace_id: string | null;
         user_id: string;
         token_family_id: string;
         revoked_at: Date | null;
+        replaced_by_session_id: string | null;
+        revoked_age_ms: number | null;
         expires_at: Date;
       }>(
-        `SELECT id, workspace_id, user_id, token_family_id, revoked_at, expires_at
-         FROM refresh_sessions WHERE token_hash = $1 LIMIT 1`,
+        `SELECT id,
+                workspace_id,
+                user_id,
+                token_family_id,
+                revoked_at,
+                replaced_by_session_id,
+                CASE WHEN revoked_at IS NOT NULL
+                  THEN EXTRACT(EPOCH FROM (clock_timestamp() - revoked_at)) * 1000
+                  ELSE NULL
+                END::double precision AS revoked_age_ms,
+                expires_at
+         FROM refresh_sessions
+         WHERE token_hash = $1
+         LIMIT 1`,
         [tokenHash],
       );
       const session = res.rows[0];
@@ -414,8 +455,76 @@ export class AuthService {
         return { status: "INVALID" as const };
       }
 
-      // PHÁT HIỆN TÁI SỬ DỤNG (Reuse Detection): thu hồi toàn bộ họ token_family_id!
+      // CỬA SỔ ÂN HẠN NGẮN CHO HAI TAB CÙNG LÀM MỚI ĐỒNG THỜI + PHÁT HIỆN TÁI SỬ DỤNG SAU ÂN HẠN:
+      // Dùng clock_timestamp() thay vì now() vì Request B có thể đã BEGIN trước Request A rồi mới chờ lock FOR UPDATE.
+      // Chỉ cho phép trong <= graceWindowMs KHI phiên gốc được xoay vòng (`replaced_by_session_id IS NOT NULL`,
+      // không phải logout) và phiên kế nhiệm cùng scope vẫn đang ACTIVE (chưa xoay vòng tiếp / chưa bị thu hồi).
       if (session.revoked_at !== null) {
+        const withinGraceWindow =
+          graceWindowMs > 0 &&
+          session.replaced_by_session_id !== null &&
+          session.revoked_age_ms !== null &&
+          session.revoked_age_ms >= -50 &&
+          session.revoked_age_ms <= graceWindowMs;
+
+        if (withinGraceWindow) {
+          const repRes = await client.query<{
+            id: string;
+            workspace_id: string | null;
+            user_id: string;
+            revoked_at: Date | null;
+            expires_at: Date;
+          }>(
+            `SELECT id, workspace_id, user_id, revoked_at, expires_at
+             FROM refresh_sessions
+             WHERE id = $1
+             LIMIT 1`,
+            [session.replaced_by_session_id],
+          );
+          const replacement = repRes.rows[0];
+
+          if (
+            replacement &&
+            replacement.revoked_at === null &&
+            replacement.expires_at > new Date() &&
+            replacement.user_id === session.user_id &&
+            replacement.workspace_id === session.workspace_id
+          ) {
+            let graceWorkspace: WorkspaceSummary | null = null;
+            if (replacement.workspace_id) {
+              const wsRes = await client.query<WorkspaceSummary>(
+                `SELECT w.id, w.slug, w.name, m.role
+                 FROM workspace_memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN users u ON u.id = m.user_id
+                 WHERE m.user_id = $1 AND m.workspace_id = $2 AND m.status = 'ACTIVE' AND u.status = 'ACTIVE'
+                 LIMIT 1`,
+                [replacement.user_id, replacement.workspace_id],
+              );
+              graceWorkspace = wsRes.rows[0] ?? null;
+              if (!graceWorkspace) {
+                return { status: "REVOKED_MEMBERSHIP" as const };
+              }
+            } else {
+              const uRes = await client.query<{ id: string }>(
+                `SELECT id FROM users WHERE id = $1 AND status = 'ACTIVE' LIMIT 1`,
+                [replacement.user_id],
+              );
+              if (uRes.rows.length === 0) {
+                return { status: "REVOKED_MEMBERSHIP" as const };
+              }
+            }
+
+            return {
+              status: "GRACE" as const,
+              userId: replacement.user_id,
+              sessionId: replacement.id,
+              workspace: graceWorkspace,
+            };
+          }
+        }
+
+        // Ngoài cửa sổ ân hạn hoặc phiên kế nhiệm đã bị xoay/thu hồi -> PHÁT HIỆN TÁI SỬ DỤNG: thu hồi toàn bộ họ token_family_id!
         const familyRows = await client.query<{ id: string }>(
           `SELECT id FROM refresh_sessions WHERE token_family_id = $1`,
           [session.token_family_id],
@@ -432,7 +541,11 @@ export class AuthService {
             session.workspace_id,
             session.user_id,
             session.token_family_id,
-            JSON.stringify({ replayedSessionId: session.id }),
+            JSON.stringify({
+              replayedSessionId: session.id,
+              revokedAgeMs:
+                session.revoked_age_ms !== null ? Math.round(session.revoked_age_ms) : null,
+            }),
             ipAddress,
           ],
         );
@@ -449,7 +562,8 @@ export class AuthService {
           `SELECT w.id, w.slug, w.name, m.role
            FROM workspace_memberships m
            JOIN workspaces w ON w.id = m.workspace_id
-           WHERE m.user_id = $1 AND m.workspace_id = $2 AND m.status = 'ACTIVE'
+           JOIN users u ON u.id = m.user_id
+           WHERE m.user_id = $1 AND m.workspace_id = $2 AND m.status = 'ACTIVE' AND u.status = 'ACTIVE'
            LIMIT 1`,
           [session.user_id, session.workspace_id],
         );
@@ -464,12 +578,16 @@ export class AuthService {
       const newRefreshHash = this.passwordService.sha256Hex(newRefreshToken);
       const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000);
 
-      await client.query(
+      const rotateRes = await client.query<{ id: string }>(
         `UPDATE refresh_sessions
          SET revoked_at = now(), replaced_by_session_id = $1
-         WHERE id = $2 AND revoked_at IS NULL`,
+         WHERE id = $2 AND revoked_at IS NULL
+         RETURNING id`,
         [newSessionId, session.id],
       );
+      if (rotateRes.rows.length === 0) {
+        return { status: "INVALID" as const };
+      }
       await client.query(
         `INSERT INTO refresh_sessions (id, workspace_id, user_id, token_family_id, token_hash, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -503,6 +621,30 @@ export class AuthService {
         code: ErrorCode.UNAUTHORIZED,
         message: "Phát hiện tái sử dụng Refresh Token — toàn bộ họ phiên đã bị thu hồi",
       });
+    }
+
+    if (outcome.status === "GRACE") {
+      const signedGrace = outcome.workspace
+        ? await this.tokenService.signAccessToken({
+            userId: outcome.userId,
+            sessionId: outcome.sessionId,
+            scope: "workspace",
+            workspaceId: outcome.workspace.id,
+            role: outcome.workspace.role,
+          })
+        : await this.tokenService.signAccessToken({
+            userId: outcome.userId,
+            sessionId: outcome.sessionId,
+            scope: "preauth",
+          });
+
+      return {
+        mode: outcome.workspace ? "workspace" : "preauth",
+        accessToken: signedGrace.token,
+        expiresInSeconds: signedGrace.expiresInSeconds,
+        workspace: outcome.workspace,
+        cookies: null,
+      };
     }
 
     if (outcome.status !== "ROTATED") {
@@ -545,18 +687,33 @@ export class AuthService {
     if (!rawRefreshToken) return;
     const tokenHash = this.passwordService.sha256Hex(rawRefreshToken);
 
-    const revokedSessionId = await this.dbService.withAuthTx(async ({ client }) => {
-      const res = await client.query<{ id: string }>(
-        `UPDATE refresh_sessions SET revoked_at = now()
-         WHERE token_hash = $1 AND revoked_at IS NULL
-         RETURNING id`,
+    const revokedSessionIds = await this.dbService.withAuthTx(async ({ client }) => {
+      // Khoá tuần tự cùng khoá với `refreshSession` và thu hồi cả `token_family_id`
+      // để tránh cuộc đua giữa tab vừa xoay vòng token (`RT1->RT2`) và tab bấm Đăng xuất (`RT1`).
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [tokenHash]);
+      const found = await client.query<{ token_family_id: string }>(
+        `SELECT token_family_id FROM refresh_sessions WHERE token_hash = $1 LIMIT 1`,
         [tokenHash],
       );
-      return res.rows[0]?.id ?? null;
+      const familyId = found.rows[0]?.token_family_id;
+      if (!familyId) {
+        return [];
+      }
+      const res = await client.query<{ id: string }>(
+        `UPDATE refresh_sessions SET revoked_at = now()
+         WHERE token_family_id = $1 AND revoked_at IS NULL
+         RETURNING id`,
+        [familyId],
+      );
+      return res.rows.map((r) => r.id);
     });
 
-    if (revokedSessionId) {
-      await this.redis.set(`revoked:session:${revokedSessionId}`, "1", "EX", 15 * 60);
+    if (revokedSessionIds.length > 0) {
+      await Promise.all(
+        revokedSessionIds.map((sid) =>
+          this.redis.set(`revoked:session:${sid}`, "1", "EX", 15 * 60),
+        ),
+      );
     }
   }
 

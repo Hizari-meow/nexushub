@@ -367,6 +367,271 @@ async function main() {
     const writeWithTrigAll = [];
     const perRoundDetails = [];
 
+    const writeImpactOnly = process.argv.includes("--write-impact-only");
+    if (writeImpactOnly) {
+      console.log(
+        "[GD5-BENCH] 3/4 Running 3 rounds of normal + hot-channel (20x100) write-impact & indexer throughput benchmark...",
+      );
+      const normBeforeAll = [];
+      const normAfterAll = [];
+      const normLagAll = [];
+      const hotBeforeAll = [];
+      const hotAfterAll = [];
+      const hotLagAll = [];
+      const roundsOut = [];
+
+      for (let r = 1; r <= rounds; r++) {
+        console.log(`  -> Write-Impact Round ${r}/${rounds}...`);
+        const out = runDocker([
+          "compose",
+          "-p",
+          projectName,
+          "-f",
+          composeFile,
+          "run",
+          "--rm",
+          "bench-driver",
+          "node",
+          "/app/bench-gd5-container-worker.mjs",
+          "hot-channel-write-impact",
+          "--round",
+          String(r),
+        ]).trim();
+        const parsed = JSON.parse(out.split("\n").pop());
+        normBeforeAll.push(...parsed.normalLoad.before.raw);
+        normAfterAll.push(...parsed.normalLoad.after.raw);
+        normLagAll.push(...parsed.normalLoad.rawSyncLag);
+        hotBeforeAll.push(...parsed.hotChannel20x100.before.raw);
+        hotAfterAll.push(...parsed.hotChannel20x100.after.raw);
+        hotLagAll.push(...parsed.hotChannel20x100.rawSyncLag);
+
+        roundsOut.push({
+          round: r,
+          normalLoad: {
+            before: {
+              p50: parsed.normalLoad.before.p50,
+              p95: parsed.normalLoad.before.p95,
+              p99: parsed.normalLoad.before.p99,
+              throughputMsgPerSec: parsed.normalLoad.before.throughputMsgPerSec,
+            },
+            after: {
+              p50: parsed.normalLoad.after.p50,
+              p95: parsed.normalLoad.after.p95,
+              p99: parsed.normalLoad.after.p99,
+              throughputMsgPerSec: parsed.normalLoad.after.throughputMsgPerSec,
+            },
+            syncLagMs: parsed.normalLoad.syncLagMs,
+            peakQueueDepth: parsed.normalLoad.peakQueueDepth,
+          },
+          hotChannel20x100: {
+            before: {
+              p50: parsed.hotChannel20x100.before.p50,
+              p95: parsed.hotChannel20x100.before.p95,
+              p99: parsed.hotChannel20x100.before.p99,
+              throughputMsgPerSec: parsed.hotChannel20x100.before.throughputMsgPerSec,
+            },
+            after: {
+              p50: parsed.hotChannel20x100.after.p50,
+              p95: parsed.hotChannel20x100.after.p95,
+              p99: parsed.hotChannel20x100.after.p99,
+              throughputMsgPerSec: parsed.hotChannel20x100.after.throughputMsgPerSec,
+            },
+            syncLagMs: parsed.hotChannel20x100.syncLagMs,
+            peakQueueDepth: parsed.hotChannel20x100.peakQueueDepth,
+            drainTotalMs: parsed.hotChannel20x100.drainTotalMs,
+            indexerEffectiveThroughputEventsPerSec:
+              parsed.hotChannel20x100.indexerEffectiveThroughputEventsPerSec,
+          },
+          workerPrometheusMetricsPresent: parsed.workerPrometheusMetricsPresent,
+        });
+        console.log(
+          `     [Round ${r}] Hot 20x100: before p50/p95=${parsed.hotChannel20x100.before.p50}/${parsed.hotChannel20x100.before.p95}ms (${parsed.hotChannel20x100.before.throughputMsgPerSec} msg/s) -> after ${parsed.hotChannel20x100.after.p50}/${parsed.hotChannel20x100.after.p95}ms (${parsed.hotChannel20x100.after.throughputMsgPerSec} msg/s) | peakQueue=${parsed.hotChannel20x100.peakQueueDepth} | indexer=${parsed.hotChannel20x100.indexerEffectiveThroughputEventsPerSec} ev/s`,
+        );
+      }
+
+      const dockerVer = runDocker(["version", "--format", "{{.Server.Version}}"]).trim();
+      const cpus = os.cpus();
+      const writeReport = {
+        generatedAt: new Date().toISOString(),
+        networkTopology: {
+          type: "docker-compose bridge (internal: true)",
+          hostMappedPortsCount: 0,
+        },
+        machineSpecs: {
+          os: `${os.type()} ${os.release()} (${os.arch()})`,
+          cpuModel: cpus[0]?.model ?? "unknown",
+          logicalCores: cpus.length,
+          totalRamGiB: Number((os.totalmem() / 1024 ** 3).toFixed(2)),
+          dockerEngineVersion: dockerVer,
+        },
+        serverSqlStatementCountPerSendMessage: {
+          clientSideSqlStatements: 6,
+          triggerDmlStatements: 1,
+          totalServerSqlDmlAndTxStatements: 7,
+          breakdown:
+            "3 tx control (BEGIN, SET LOCAL, COMMIT) + 3 API SQL (membership check, idempotency check, single-CTE UPDATE/INSERT) + 1 trigger DML (INSERT INTO search_outbox_events trong trg_search_messages_fn -> enqueue_search_outbox_item)",
+        },
+        roundsCount: rounds,
+        combined: {
+          normalLoad: {
+            before: summarize(normBeforeAll),
+            after: summarize(normAfterAll),
+            syncLagMs: summarize(normLagAll),
+            peakQueueDepthMax: Math.max(...roundsOut.map((x) => x.normalLoad.peakQueueDepth)),
+          },
+          hotChannel20x100: {
+            before: summarize(hotBeforeAll),
+            after: summarize(hotAfterAll),
+            syncLagMs: summarize(hotLagAll),
+            peakQueueDepthMax: Math.max(...roundsOut.map((x) => x.hotChannel20x100.peakQueueDepth)),
+            indexerThroughputEventsPerSecRounds: roundsOut.map(
+              (x) => x.hotChannel20x100.indexerEffectiveThroughputEventsPerSec,
+            ),
+            indexerThroughputEventsPerSecMax: Math.max(
+              ...roundsOut.map((x) => x.hotChannel20x100.indexerEffectiveThroughputEventsPerSec),
+            ),
+          },
+        },
+        perRoundDetails: roundsOut,
+      };
+      const writeJsonPath = path.resolve("docs/05-quality/benchmark-gd5-write-impact.json");
+      fs.writeFileSync(writeJsonPath, JSON.stringify(writeReport, null, 2));
+      console.log(`[GD5-BENCH] Saved write-impact report to ${writeJsonPath}`);
+      console.log(JSON.stringify(writeReport.combined, null, 2));
+      return;
+    }
+
+    const breakdownOnly = process.argv.includes("--breakdown-only");
+    if (breakdownOnly) {
+      console.log(
+        "[GD5-BENCH] 3/4 Running 3 rounds of 50k phase-breakdown (Before legacy_3x vs After adaptive) inside Docker Compose internal network...",
+      );
+      const makeAgg = () => ({
+        totalHttp: [],
+        authAndHttpOverhead: [],
+        rateLimit: [],
+        scopeRead: [],
+        meili: [],
+        pgPostCheck: [],
+        format: [],
+        totalService: [],
+        rawHitsSum: 0,
+        queriesCount: 0,
+      });
+      const agg = {
+        100: { before: makeAgg(), after: makeAgg() },
+        300: { before: makeAgg(), after: makeAgg() },
+        500: { before: makeAgg(), after: makeAgg() },
+      };
+      const pushBucket = (dst, src) => {
+        dst.totalHttp.push(...src.totalHttp);
+        dst.authAndHttpOverhead.push(...src.authAndHttpOverhead);
+        dst.rateLimit.push(...src.rateLimit);
+        dst.scopeRead.push(...src.scopeRead);
+        dst.meili.push(...src.meili);
+        dst.pgPostCheck.push(...src.pgPostCheck);
+        dst.format.push(...src.format);
+        dst.totalService.push(...src.totalService);
+        dst.rawHitsSum += src.rawHitsSum;
+        dst.queriesCount += src.totalHttp.length;
+      };
+      const sumAgg = (b) => ({
+        totalHttp: summarize(b.totalHttp),
+        authAndHttpOverhead: summarize(b.authAndHttpOverhead),
+        rateLimit: summarize(b.rateLimit),
+        scopeRead: summarize(b.scopeRead),
+        meili: summarize(b.meili),
+        pgPostCheck: summarize(b.pgPostCheck),
+        format: summarize(b.format),
+        totalService: summarize(b.totalService),
+        avgRawHitsPerQuery: Number((b.rawHitsSum / Math.max(1, b.queriesCount)).toFixed(1)),
+      });
+
+      const roundsOut = [];
+      for (let r = 1; r <= rounds; r++) {
+        console.log(`  -> Breakdown Round ${r}/${rounds}...`);
+        const out = runDocker([
+          "compose",
+          "-p",
+          projectName,
+          "-f",
+          composeFile,
+          "run",
+          "--rm",
+          "bench-driver",
+          "node",
+          "/app/bench-gd5-container-worker.mjs",
+          "phase-breakdown-50k",
+          "--round",
+          String(r),
+        ]).trim();
+        const parsed = JSON.parse(out.split("\n").pop());
+        const cStats = captureContainerStats(projectName);
+        const meiliContainerKey = Object.keys(cStats).find((k) => k.includes("meilisearch"));
+        const meiliRamMiB = meiliContainerKey ? cStats[meiliContainerKey].usedMiB : 0;
+
+        for (const sc of [100, 300, 500]) {
+          pushBucket(agg[sc].before, parsed[`scopes${sc}`].beforeRaw);
+          pushBucket(agg[sc].after, parsed[`scopes${sc}`].afterRaw);
+        }
+        roundsOut.push({
+          round: r,
+          indexedCount: parsed.indexedCount,
+          reindexMs: parsed.reindexMs,
+          meiliRamMiB,
+          scopes100: {
+            before: parsed.scopes100.beforeSummary,
+            after: parsed.scopes100.afterSummary,
+          },
+          scopes300: {
+            before: parsed.scopes300.beforeSummary,
+            after: parsed.scopes300.afterSummary,
+          },
+          scopes500: {
+            before: parsed.scopes500.beforeSummary,
+            after: parsed.scopes500.afterSummary,
+          },
+        });
+        console.log(
+          `     [Round ${r}] 500 scopes: Before p50/p95=${parsed.scopes500.beforeSummary.totalHttp.p50}/${parsed.scopes500.beforeSummary.totalHttp.p95}ms -> After p50/p95=${parsed.scopes500.afterSummary.totalHttp.p50}/${parsed.scopes500.afterSummary.totalHttp.p95}ms (meiliRam=${meiliRamMiB}MiB)`,
+        );
+      }
+
+      const dockerVer = runDocker(["version", "--format", "{{.Server.Version}}"]).trim();
+      const cpus = os.cpus();
+      const breakdownReport = {
+        generatedAt: new Date().toISOString(),
+        networkTopology: {
+          type: "docker-compose bridge (internal: true)",
+          hostMappedPortsCount: 0,
+        },
+        machineSpecs: {
+          os: `${os.type()} ${os.release()} (${os.arch()})`,
+          cpuModel: cpus[0]?.model ?? "unknown",
+          logicalCores: cpus.length,
+          totalRamGiB: Number((os.totalmem() / 1024 ** 3).toFixed(2)),
+          dockerEngineVersion: dockerVer,
+        },
+        roundsCount: rounds,
+        lockedCriteriaFromSpike03B: {
+          p95MaxMs: 100,
+          p99MaxMs: 200,
+          borderlineWarningMs: 85,
+        },
+        combined50k: {
+          scopes100: { beforeLegacyBatch60: sumAgg(agg[100].before), afterAdaptiveBatch: sumAgg(agg[100].after) },
+          scopes300: { beforeLegacyBatch60: sumAgg(agg[300].before), afterAdaptiveBatch: sumAgg(agg[300].after) },
+          scopes500: { beforeLegacyBatch60: sumAgg(agg[500].before), afterAdaptiveBatch: sumAgg(agg[500].after) },
+        },
+        perRoundDetails: roundsOut,
+      };
+      const breakdownJsonPath = path.resolve("docs/05-quality/benchmark-gd5-breakdown.json");
+      fs.writeFileSync(breakdownJsonPath, JSON.stringify(breakdownReport, null, 2));
+      console.log(`[GD5-BENCH] Saved breakdown report to ${breakdownJsonPath}`);
+      console.log(JSON.stringify(breakdownReport.combined50k, null, 2));
+      return;
+    }
+
     console.log("[GD5-BENCH] 3/4 Running 3 full rounds inside Docker Compose internal network...");
     for (let r = 1; r <= rounds; r++) {
       console.log(`  -> Round ${r}/${rounds}...`);

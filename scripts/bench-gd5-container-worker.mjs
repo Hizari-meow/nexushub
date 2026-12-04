@@ -142,6 +142,7 @@ async function apiJson(apiBase, jwt, method, path, body, extraHeaders = {}) {
   const text = await res.text();
   return {
     status: res.status,
+    headers: res.headers,
     data: text ? JSON.parse(text) : {},
   };
 }
@@ -542,6 +543,455 @@ async function main() {
   const meiliClient = new MeiliHttpClient(meiliUrl, indexerKey, 60_000);
 
   try {
+    if (mode === "hot-channel-write-impact") {
+      // Dọn sạch workspace & index cũ
+      await ownerPool.query(`ALTER TABLE messages DISABLE TRIGGER trg_search_messages`);
+      await ownerPool.query(`ALTER TABLE documents DISABLE TRIGGER trg_search_documents`);
+      await ownerPool.query(`ALTER TABLE wiki_pages DISABLE TRIGGER trg_search_wiki_pages`);
+      await ownerPool.query(`ALTER TABLE channels DISABLE TRIGGER trg_search_channels`);
+      await ownerPool.query(
+        `ALTER TABLE workspace_memberships DISABLE TRIGGER trg_search_memberships`,
+      );
+      await ownerPool.query(`DELETE FROM search_outbox_events`);
+      await ownerPool.query(`DELETE FROM search_index_state`);
+      await ownerPool.query(`DELETE FROM wiki_pages`);
+      await ownerPool.query(`DELETE FROM documents`);
+      await ownerPool.query(`DELETE FROM workspaces`);
+      await ownerPool.query(`ALTER TABLE messages ENABLE TRIGGER trg_search_messages`);
+      await ownerPool.query(`ALTER TABLE documents ENABLE TRIGGER trg_search_documents`);
+      await ownerPool.query(`ALTER TABLE wiki_pages ENABLE TRIGGER trg_search_wiki_pages`);
+      await ownerPool.query(`ALTER TABLE channels ENABLE TRIGGER trg_search_channels`);
+      await ownerPool.query(
+        `ALTER TABLE workspace_memberships ENABLE TRIGGER trg_search_memberships`,
+      );
+
+      const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${indexerKey}` },
+      });
+      if (delIdxRes.ok) {
+        const taskInfo = await delIdxRes.json();
+        if (taskInfo?.taskUid !== undefined) {
+          await meiliClient.waitForTask(taskInfo.taskUid, 60_000);
+        }
+      }
+      await meiliClient.ensureIndexSettings("nexushub_search");
+
+      const tag = `hc-r${round}-${Date.now().toString(36)}`;
+      const pass = "hot_channel_strong_pass_2026";
+
+      const registerAndGetPreauth = async (email, displayName) => {
+        const reg = await fetch(`${apiBase}/api/v1/auth/register`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email, password: pass, displayName }),
+        });
+        if (!reg.ok) {
+          throw new Error(`Register ${email} failed: ${reg.status} ${await reg.text()}`);
+        }
+        return reg.json();
+      };
+
+      const ownerReg = await registerAndGetPreauth(`hc-owner-${tag}@nexushub.local`, "HC Owner");
+      const wsRes = await apiJson(apiBase, ownerReg.accessToken, "POST", "/api/v1/workspaces", {
+        name: `Hot Channel WS R${round}`,
+        slug: `hc-ws-${tag}`,
+      });
+      if (wsRes.status !== 201 || !wsRes.data?.workspace?.id) {
+        throw new Error(`Create workspace failed (${wsRes.status}): ${JSON.stringify(wsRes.data)}`);
+      }
+      const wsId = wsRes.data.workspace.id;
+      const ownerJwt = wsRes.data.accessToken;
+      const chList = await apiJson(apiBase, ownerJwt, "GET", `/api/v1/workspaces/${wsId}/channels`);
+      if (chList.status !== 200 || !Array.isArray(chList.data?.channels) || chList.data.channels.length === 0) {
+        throw new Error(`List channels failed (${chList.status}): ${JSON.stringify(chList.data)}`);
+      }
+      const generalChId = chList.data.channels[0].id;
+
+      // Tạo 20 người gửi đồng thời cho kênh nóng qua đúng luồng invite/accept
+      const senders = [{ jwt: ownerJwt, email: `hc-owner-${tag}@nexushub.local` }];
+      for (let s = 1; s < 20; s++) {
+        const reg = await registerAndGetPreauth(
+          `hc-sender-${s}-${tag}@nexushub.local`,
+          `HC Sender ${s}`,
+        );
+        const inv = await apiJson(apiBase, ownerJwt, "POST", `/api/v1/workspaces/${wsId}/invites`, {
+          role: "MEMBER",
+        });
+        await apiJson(apiBase, reg.accessToken, "POST", "/api/v1/invites/accept", {
+          token: inv.data.token,
+        });
+        const sel = await apiJson(
+          apiBase,
+          reg.accessToken,
+          "POST",
+          "/api/v1/auth/select-workspace",
+          { workspaceId: wsId },
+        );
+        senders.push({ jwt: sel.data.accessToken, email: `hc-sender-${s}-${tag}@nexushub.local` });
+      }
+
+      const sendOneMsg = async (jwt, content) => {
+        const t0 = performance.now();
+        const res = await apiJson(
+          apiBase,
+          jwt,
+          "POST",
+          `/api/v1/workspaces/${wsId}/channels/${generalChId}/messages`,
+          {
+            content,
+            clientMessageId: crypto.randomUUID(),
+          },
+        );
+        const dt = performance.now() - t0;
+        if (res.status !== 201) {
+          throw new Error(`sendMessage failed HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+        }
+        return dt;
+      };
+
+      const waitOutboxDrain = async (timeoutMs = 120_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const r = await ownerPool.query(
+            `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'PENDING'`,
+          );
+          if ((r.rows[0]?.c ?? 0) === 0) return;
+          await new Promise((res) => setTimeout(res, 60));
+        }
+        throw new Error("Timed out waiting for search_outbox_events to drain");
+      };
+
+      // --- A. TẢI THƯỜNG (1 người gửi × 120 tin tuần tự) ---
+      await waitOutboxDrain();
+      await ownerPool.query(`ALTER TABLE messages DISABLE TRIGGER trg_search_messages`);
+      const normalBeforeRaw = [];
+      const tNormB0 = performance.now();
+      for (let i = 0; i < 120; i++) {
+        normalBeforeRaw.push(await sendOneMsg(ownerJwt, `Tai thuong truoc trigger ${round}-${i}`));
+      }
+      const normalBeforeMs = performance.now() - tNormB0;
+
+      await ownerPool.query(`ALTER TABLE messages ENABLE TRIGGER trg_search_messages`);
+      let peakQueueNormal = 0;
+      let samplingNormal = true;
+      const normalSampler = (async () => {
+        while (samplingNormal) {
+          const r = await ownerPool.query(
+            `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'PENDING'`,
+          );
+          peakQueueNormal = Math.max(peakQueueNormal, r.rows[0]?.c ?? 0);
+          await new Promise((res) => setTimeout(res, 60));
+        }
+      })();
+
+      const normalAfterRaw = [];
+      const normalSyncLagRaw = [];
+      const tNormA0 = performance.now();
+      for (let i = 0; i < 120; i++) {
+        const isProbe = i % 5 === 0 && normalSyncLagRaw.length < 20;
+        const probeToken = isProbe ? `normlag_${round}_${i}_${crypto.randomBytes(3).toString("hex")}` : null;
+        const tWriteStart = performance.now();
+        normalAfterRaw.push(
+          await sendOneMsg(
+            ownerJwt,
+            probeToken
+              ? `Tin nhan do do tre tai thuong ${probeToken}`
+              : `Tai thuong sau trigger ${round}-${i}`,
+          ),
+        );
+        if (probeToken) {
+          const deadline = Date.now() + 15_000;
+          while (Date.now() < deadline) {
+            const sRes = await apiJson(
+              apiBase,
+              ownerJwt,
+              "GET",
+              `/api/v1/workspaces/${wsId}/search?q=${encodeURIComponent(probeToken)}&type=MESSAGE&limit=5`,
+            );
+            if ((sRes.data.items ?? []).length > 0) {
+              normalSyncLagRaw.push(performance.now() - tWriteStart);
+              break;
+            }
+            await new Promise((res) => setTimeout(res, 25));
+          }
+        }
+      }
+      const normalAfterMs = performance.now() - tNormA0;
+      await waitOutboxDrain();
+      samplingNormal = false;
+      await normalSampler;
+
+      // --- B. KÊNH NÓNG (20 người gửi × 100 tin = 2.000 tin đồng thời trên 1 kênh) ---
+      await ownerPool.query(`ALTER TABLE messages DISABLE TRIGGER trg_search_messages`);
+      const hotBeforeRaw = [];
+      const tHotB0 = performance.now();
+      await Promise.all(
+        senders.map(async (s, sIdx) => {
+          for (let m = 0; m < 100; m++) {
+            const dt = await sendOneMsg(s.jwt, `Kenh nong truoc trigger r${round} s${sIdx} m${m}`);
+            hotBeforeRaw.push(dt);
+          }
+        }),
+      );
+      const hotBeforeTotalMs = performance.now() - tHotB0;
+
+      await ownerPool.query(`ALTER TABLE messages ENABLE TRIGGER trg_search_messages`);
+      let peakQueueHot = 0;
+      let samplingHot = true;
+      const hotQueueSamples = [];
+      const hotSampler = (async () => {
+        while (samplingHot) {
+          const r = await ownerPool.query(
+            `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'PENDING'`,
+          );
+          const qLen = r.rows[0]?.c ?? 0;
+          peakQueueHot = Math.max(peakQueueHot, qLen);
+          hotQueueSamples.push(qLen);
+          await new Promise((res) => setTimeout(res, 80));
+        }
+      })();
+
+      const hotAfterRaw = [];
+      const hotProbeTokens = [];
+      const tHotA0 = performance.now();
+      await Promise.all(
+        senders.map(async (s, sIdx) => {
+          for (let m = 0; m < 100; m++) {
+            // Lấy 20 tin mốc rải đều (mỗi sender gửi 1 tin mốc ở tin thứ 50) để đo độ trễ searchable giữa bão tải
+            const isProbe = m === 50;
+            const probeToken = isProbe
+              ? `hotlag_${round}_${sIdx}_${crypto.randomBytes(3).toString("hex")}`
+              : null;
+            const tSent = performance.now();
+            const dt = await sendOneMsg(
+              s.jwt,
+              probeToken
+                ? `Kenh nong sau trigger ${probeToken}`
+                : `Kenh nong sau trigger r${round} s${sIdx} m${m}`,
+            );
+            hotAfterRaw.push(dt);
+            if (probeToken) {
+              hotProbeTokens.push({ token: probeToken, sentAt: tSent });
+            }
+          }
+        }),
+      );
+      const hotAfterWriteMs = performance.now() - tHotA0;
+
+      // Chờ Worker lập chỉ mục xử lý hết 2.000 sự kiện & đo độ trễ tìm thấy các tin mốc
+      const hotSyncLagRaw = [];
+      await Promise.all(
+        hotProbeTokens.map(async (p) => {
+          const deadline = Date.now() + 60_000;
+          while (Date.now() < deadline) {
+            const sRes = await apiJson(
+              apiBase,
+              ownerJwt,
+              "GET",
+              `/api/v1/workspaces/${wsId}/search?q=${encodeURIComponent(p.token)}&type=MESSAGE&limit=5`,
+            );
+            if ((sRes.data.items ?? []).length > 0) {
+              hotSyncLagRaw.push(performance.now() - p.sentAt);
+              return;
+            }
+            await new Promise((res) => setTimeout(res, 60));
+          }
+        }),
+      );
+      await waitOutboxDrain();
+      const hotDrainTotalMs = performance.now() - tHotA0;
+      samplingHot = false;
+      await hotSampler;
+
+      // Xác minh Prometheus /metrics của Worker có xuất đủ metric search_outbox
+      const workerMetricsText = await (await fetch("http://worker:3102/metrics")).text();
+      const metricsPresent = {
+        pendingGauge: workerMetricsText.includes("nexushub_search_outbox_pending_count"),
+        oldestAgeGauge: workerMetricsText.includes("nexushub_search_outbox_oldest_age_seconds"),
+        dlqGauge: workerMetricsText.includes("nexushub_search_outbox_dlq_count"),
+        indexedTotalCounter: workerMetricsText.includes("nexushub_search_outbox_indexed_total"),
+        lagWarningsCounter: workerMetricsText.includes("nexushub_search_outbox_lag_warnings_total"),
+      };
+
+      console.log(
+        JSON.stringify({
+          round,
+          normalLoad: {
+            before: {
+              ...summarize(normalBeforeRaw),
+              throughputMsgPerSec: Number((120 / (normalBeforeMs / 1000)).toFixed(1)),
+              raw: normalBeforeRaw,
+            },
+            after: {
+              ...summarize(normalAfterRaw),
+              throughputMsgPerSec: Number((120 / (normalAfterMs / 1000)).toFixed(1)),
+              raw: normalAfterRaw,
+            },
+            syncLagMs: summarize(normalSyncLagRaw),
+            rawSyncLag: normalSyncLagRaw,
+            peakQueueDepth: peakQueueNormal,
+          },
+          hotChannel20x100: {
+            before: {
+              ...summarize(hotBeforeRaw),
+              throughputMsgPerSec: Number((2000 / (hotBeforeTotalMs / 1000)).toFixed(1)),
+              totalWriteMs: Number(hotBeforeTotalMs.toFixed(1)),
+              raw: hotBeforeRaw,
+            },
+            after: {
+              ...summarize(hotAfterRaw),
+              throughputMsgPerSec: Number((2000 / (hotAfterWriteMs / 1000)).toFixed(1)),
+              totalWriteMs: Number(hotAfterWriteMs.toFixed(1)),
+              raw: hotAfterRaw,
+            },
+            syncLagMs: summarize(hotSyncLagRaw),
+            rawSyncLag: hotSyncLagRaw,
+            peakQueueDepth: peakQueueHot,
+            drainTotalMs: Number(hotDrainTotalMs.toFixed(1)),
+            indexerEffectiveThroughputEventsPerSec: Number(
+              (2000 / (hotDrainTotalMs / 1000)).toFixed(1),
+            ),
+          },
+          workerPrometheusMetricsPresent: metricsPresent,
+        }),
+      );
+      return;
+    }
+
+    if (mode === "phase-breakdown-50k") {
+      const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${indexerKey}` },
+      });
+      if (delIdxRes.ok) {
+        const taskInfo = await delIdxRes.json();
+        if (taskInfo?.taskUid !== undefined) {
+          await meiliClient.waitForTask(taskInfo.taskUid, 60_000);
+        }
+      }
+
+      const ctx = await ensureBenchUsersAndWorkspace(ownerPool, apiBase, round, 50000);
+      await seedCorpusCount(ownerPool, ctx, 50000);
+      const reindexStart = performance.now();
+      const reindexStats = await reindexSearchFromPostgres({
+        searchIndexerPool,
+        meiliClient,
+      });
+      const reindexMs = Number((performance.now() - reindexStart).toFixed(2));
+
+      const measureInterleaved = async (jwt) => {
+        const initBucket = () => ({
+          totalHttp: [],
+          authAndHttpOverhead: [],
+          rateLimit: [],
+          scopeRead: [],
+          meili: [],
+          pgPostCheck: [],
+          format: [],
+          totalService: [],
+          rawHitsSum: 0,
+        });
+        const before = initBucket();
+        const after = initBucket();
+
+        const runOne = async (q, batchMode, bucket) => {
+          const t0 = performance.now();
+          const res = await apiJson(
+            apiBase,
+            jwt,
+            "GET",
+            `/api/v1/workspaces/${ctx.wsId}/search?q=${encodeURIComponent(q)}&limit=20`,
+            undefined,
+            {
+              "x-bench-sql-mode": "optimized",
+              "x-bench-batch-mode": batchMode,
+              "x-bench-timing": "true",
+            },
+          );
+          const totalHttpMs = performance.now() - t0;
+          if (res.status !== 200) {
+            throw new Error(`Breakdown HTTP ${res.status} (${batchMode}) for q="${q}"`);
+          }
+          const timingRaw = res.headers.get("x-search-phase-ms");
+          const timing = timingRaw ? JSON.parse(timingRaw) : null;
+          bucket.totalHttp.push(totalHttpMs);
+          if (timing) {
+            bucket.authAndHttpOverhead.push(Math.max(0, totalHttpMs - timing.totalServiceMs));
+            bucket.rateLimit.push(timing.rateLimitMs);
+            bucket.scopeRead.push(timing.scopeReadMs);
+            bucket.meili.push(timing.meiliMs);
+            bucket.pgPostCheck.push(timing.pgPostCheckMs);
+            bucket.format.push(timing.formatMs);
+            bucket.totalService.push(timing.totalServiceMs);
+            bucket.rawHitsSum += timing.rawHitsCount ?? 0;
+          }
+        };
+
+        // Warmup 6 cặp truy vấn
+        for (let w = 0; w < 6; w++) {
+          const q = BENCH_QUERIES_60[w];
+          await runOne(q, "legacy_3x", initBucket());
+          await runOne(q, "adaptive", initBucket());
+        }
+
+        // Đo xen kẽ 60 truy vấn để triệt tiêu trôi môi trường giữa Trước (legacy_3x) và Sau (adaptive)
+        for (let i = 0; i < BENCH_QUERIES_60.length; i++) {
+          const q = BENCH_QUERIES_60[i];
+          if (i % 2 === 0) {
+            await runOne(q, "legacy_3x", before);
+            await runOne(q, "adaptive", after);
+          } else {
+            await runOne(q, "adaptive", after);
+            await runOne(q, "legacy_3x", before);
+          }
+        }
+
+        return {
+          beforeRaw: before,
+          afterRaw: after,
+          beforeSummary: {
+            totalHttp: summarize(before.totalHttp),
+            authAndHttpOverhead: summarize(before.authAndHttpOverhead),
+            rateLimit: summarize(before.rateLimit),
+            scopeRead: summarize(before.scopeRead),
+            meili: summarize(before.meili),
+            pgPostCheck: summarize(before.pgPostCheck),
+            format: summarize(before.format),
+            totalService: summarize(before.totalService),
+            avgRawHitsPerQuery: Number((before.rawHitsSum / BENCH_QUERIES_60.length).toFixed(1)),
+          },
+          afterSummary: {
+            totalHttp: summarize(after.totalHttp),
+            authAndHttpOverhead: summarize(after.authAndHttpOverhead),
+            rateLimit: summarize(after.rateLimit),
+            scopeRead: summarize(after.scopeRead),
+            meili: summarize(after.meili),
+            pgPostCheck: summarize(after.pgPostCheck),
+            format: summarize(after.format),
+            totalService: summarize(after.totalService),
+            avgRawHitsPerQuery: Number((after.rawHitsSum / BENCH_QUERIES_60.length).toFixed(1)),
+          },
+        };
+      };
+
+      const scopes100 = await measureInterleaved(ctx.u100.jwt);
+      const scopes300 = await measureInterleaved(ctx.u300.jwt);
+      const scopes500 = await measureInterleaved(ctx.u500.jwt);
+
+      console.log(
+        JSON.stringify({
+          round,
+          indexedCount: reindexStats.indexedCount,
+          reindexMs,
+          scopes100,
+          scopes300,
+          scopes500,
+        }),
+      );
+      return;
+    }
+
     if (mode === "seed-and-scale") {
       // Dọn sạch index Meilisearch trước mỗi mốc để không mang nợ xoá 49k docs từ mốc 50k sang mốc 1k
       const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {

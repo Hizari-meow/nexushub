@@ -1,0 +1,259 @@
+{
+  "generatedAt": "2026-12-04T05:39:11.604Z",
+  "networkTopology": {
+    "type": "docker-compose bridge (internal: true)",
+    "hostMappedPortsCount": 0
+  },
+  "machineSpecs": {
+    "os": "Darwin 24.6.0 (x64)",
+    "cpuModel": "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+    "logicalCores": 16,
+    "totalRamGiB": 16,
+    "dockerEngineVersion": "29.8.0"
+  },
+  "serverSqlStatementCountPerSendMessage": {
+    "clientSideSqlStatements": 6,
+    "triggerDmlStatements": 1,
+    "totalServerSqlDmlAndTxStatements": 7,
+    "breakdown": "3 tx control (BEGIN, SET LOCAL, COMMIT) + 3 API SQL (membership check, idempotency check, single-CTE UPDATE/INSERT) + 1 trigger DML (INSERT INTO search_outbox_events trong trg_search_messages_fn -> enqueue_search_outbox_item)"
+  },
+  "roundsCount": 3,
+  "combined": {
+    "normalLoad": {
+      "before": {
+        "count": 360,
+        "p50": 9.93,
+        "p95": 15.06,
+        "p99": 21.93,
+        "min": 7.67,
+        "max": 47.9
+      },
+      "after": {
+        "count": 360,
+        "p50": 12.86,
+        "p95": 19.6,
+        "p99": 24.18,
+        "min": 8.31,
+        "max": 35.52
+      },
+      "syncLagMs": {
+        "count": 60,
+        "p50": 34.96,
+        "p95": 69.06,
+        "p99": 195.3,
+        "min": 23.46,
+        "max": 287.63
+      },
+      "peakQueueDepthMax": 21
+    },
+    "hotChannel20x100": {
+      "before": {
+        "count": 6000,
+        "p50": 79.7,
+        "p95": 222.38,
+        "p99": 342.07,
+        "min": 8.05,
+        "max": 628.2
+      },
+      "after": {
+        "count": 6000,
+        "p50": 79.12,
+        "p95": 254.49,
+        "p99": 399.35,
+        "min": 9.27,
+        "max": 861.41
+      },
+      "syncLagMs": {
+        "count": 60,
+        "p50": 5261.44,
+        "p95": 6502.36,
+        "p99": 6646.93,
+        "min": 3996.35,
+        "max": 6953.67
+      },
+      "peakQueueDepthMax": 507,
+      "indexerThroughputEventsPerSecRounds": [
+        170.2,
+        159.5,
+        147.2
+      ],
+      "indexerThroughputEventsPerSecMax": 170.2
+    }
+  },
+  "perRoundDetails": [
+    {
+      "round": 1,
+      "normalLoad": {
+        "before": {
+          "p50": 10.89,
+          "p95": 16.19,
+          "p99": 21.93,
+          "throughputMsgPerSec": 84.9
+        },
+        "after": {
+          "p50": 12.78,
+          "p95": 18.1,
+          "p99": 21.39,
+          "throughputMsgPerSec": 51.2
+        },
+        "syncLagMs": {
+          "count": 20,
+          "p50": 35.88,
+          "p95": 69.06,
+          "p99": 69.06,
+          "min": 25.39,
+          "max": 287.63
+        },
+        "peakQueueDepth": 20
+      },
+      "hotChannel20x100": {
+        "before": {
+          "p50": 80.06,
+          "p95": 221.29,
+          "p99": 337.89,
+          "throughputMsgPerSec": 198
+        },
+        "after": {
+          "p50": 78.05,
+          "p95": 244.94,
+          "p99": 364.04,
+          "throughputMsgPerSec": 195.4
+        },
+        "syncLagMs": {
+          "count": 20,
+          "p50": 4925.49,
+          "p95": 5621.02,
+          "p99": 5621.02,
+          "min": 3996.35,
+          "max": 5659.68
+        },
+        "peakQueueDepth": 408,
+        "drainTotalMs": 11748.6,
+        "indexerEffectiveThroughputEventsPerSec": 170.2
+      },
+      "workerPrometheusMetricsPresent": {
+        "pendingGauge": true,
+        "oldestAgeGauge": true,
+        "dlqGauge": true,
+        "indexedTotalCounter": true,
+        "lagWarningsCounter": true
+      }
+    },
+    {
+      "round": 2,
+      "normalLoad": {
+        "before": {
+          "p50": 9.28,
+          "p95": 12.76,
+          "p99": 15.72,
+          "throughputMsgPerSec": 102.2
+        },
+        "after": {
+          "p50": 11.33,
+          "p95": 15.94,
+          "p99": 18.01,
+          "throughputMsgPerSec": 61.4
+        },
+        "syncLagMs": {
+          "count": 20,
+          "p50": 29.95,
+          "p95": 44.57,
+          "p99": 44.57,
+          "min": 23.46,
+          "max": 195.3
+        },
+        "peakQueueDepth": 21
+      },
+      "hotChannel20x100": {
+        "before": {
+          "p50": 72.7,
+          "p95": 191.02,
+          "p99": 283.83,
+          "throughputMsgPerSec": 221
+        },
+        "after": {
+          "p50": 76.87,
+          "p95": 243.22,
+          "p99": 380.47,
+          "throughputMsgPerSec": 193.7
+        },
+        "syncLagMs": {
+          "count": 20,
+          "p50": 5028.86,
+          "p95": 5575.89,
+          "p99": 5575.89,
+          "min": 4212.85,
+          "max": 5638.77
+        },
+        "peakQueueDepth": 507,
+        "drainTotalMs": 12537.7,
+        "indexerEffectiveThroughputEventsPerSec": 159.5
+      },
+      "workerPrometheusMetricsPresent": {
+        "pendingGauge": true,
+        "oldestAgeGauge": true,
+        "dlqGauge": true,
+        "indexedTotalCounter": true,
+        "lagWarningsCounter": true
+      }
+    },
+    {
+      "round": 3,
+      "normalLoad": {
+        "before": {
+          "p50": 9.47,
+          "p95": 15.06,
+          "p99": 19.43,
+          "throughputMsgPerSec": 94.3
+        },
+        "after": {
+          "p50": 15.03,
+          "p95": 21.56,
+          "p99": 24.18,
+          "throughputMsgPerSec": 48
+        },
+        "syncLagMs": {
+          "count": 20,
+          "p50": 38.5,
+          "p95": 57.77,
+          "p99": 57.77,
+          "min": 30.94,
+          "max": 187.44
+        },
+        "peakQueueDepth": 20
+      },
+      "hotChannel20x100": {
+        "before": {
+          "p50": 88.13,
+          "p95": 259.96,
+          "p99": 362.56,
+          "throughputMsgPerSec": 179.2
+        },
+        "after": {
+          "p50": 82.17,
+          "p95": 271.5,
+          "p99": 451.9,
+          "throughputMsgPerSec": 175.6
+        },
+        "syncLagMs": {
+          "count": 20,
+          "p50": 5885.39,
+          "p95": 6646.93,
+          "p99": 6646.93,
+          "min": 5042.38,
+          "max": 6953.67
+        },
+        "peakQueueDepth": 488,
+        "drainTotalMs": 13588.6,
+        "indexerEffectiveThroughputEventsPerSec": 147.2
+      },
+      "workerPrometheusMetricsPresent": {
+        "pendingGauge": true,
+        "oldestAgeGauge": true,
+        "dlqGauge": true,
+        "indexedTotalCounter": true,
+        "lagWarningsCounter": true
+      }
+    }
+  ]
+}

@@ -109,6 +109,7 @@ async function bootstrap(): Promise<void> {
         meiliClient,
         redisSub,
         logger,
+        metrics,
       });
       logger.info({ meiliHost: meiliAuth.host }, "Search indexer loop started");
     } catch (err) {

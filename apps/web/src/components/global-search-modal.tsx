@@ -65,6 +65,8 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
 
   const inputRef = useRef<globalThis.HTMLInputElement | null>(null);
   const reqSeqRef = useRef(0);
+  const abortControllerRef = useRef<globalThis.AbortController | null>(null);
+  const loadMoreControllerRef = useRef<globalThis.AbortController | null>(null);
 
   const openModal = useCallback(() => {
     setIsOpen(true);
@@ -72,6 +74,12 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
   }, []);
 
   const closeModal = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    setLoading(false);
+    setLoadingMore(false);
     setIsOpen(false);
   }, []);
 
@@ -79,12 +87,28 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
     function handleGlobalKeyDown(e: globalThis.KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setIsOpen((prev) => !prev);
+        setIsOpen((prev) => {
+          if (prev) {
+            abortControllerRef.current?.abort();
+            abortControllerRef.current = null;
+            loadMoreControllerRef.current?.abort();
+            loadMoreControllerRef.current = null;
+            setLoading(false);
+            setLoadingMore(false);
+          }
+          return !prev;
+        });
         setErrorMessage(null);
         return;
       }
       if (e.key === "Escape" && isOpen) {
         e.preventDefault();
+        abortControllerRef.current?.abort();
+        abortControllerRef.current = null;
+        loadMoreControllerRef.current?.abort();
+        loadMoreControllerRef.current = null;
+        setLoading(false);
+        setLoadingMore(false);
         setIsOpen(false);
       }
     }
@@ -103,24 +127,45 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
   }, [isOpen]);
 
   useEffect(() => {
-    if (!isOpen) return undefined;
+    if (!isOpen) {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      loadMoreControllerRef.current?.abort();
+      loadMoreControllerRef.current = null;
+      setLoadingMore(false);
+      return undefined;
+    }
     const trimmed = query.trim();
     if (!trimmed) {
       reqSeqRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      loadMoreControllerRef.current?.abort();
+      loadMoreControllerRef.current = null;
       setItems([]);
       setNextCursor(null);
       setHasMore(false);
       setActiveIndex(0);
       setLoading(false);
+      setLoadingMore(false);
       setErrorMessage(null);
       return undefined;
     }
 
     const seq = ++reqSeqRef.current;
+    // Huỷ ngay request HTTP tìm kiếm & phân trang cũ đang bay nếu người dùng tiếp tục gõ / đổi bộ lọc
+    abortControllerRef.current?.abort();
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    setLoadingMore(false);
+    const controller = new globalThis.AbortController();
+    abortControllerRef.current = controller;
+
     setLoading(true);
     setErrorMessage(null);
 
     const timer = setTimeout(() => {
+      if (controller.signal.aborted) return;
       void (async () => {
         try {
           const params = new globalThis.URLSearchParams({
@@ -133,33 +178,46 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
           }
           const res = await apiRequest<SearchResponseDto>(
             `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/search?${params.toString()}`,
+            { signal: controller.signal },
           );
-          if (reqSeqRef.current !== seq) return;
+          if (controller.signal.aborted || reqSeqRef.current !== seq) return;
           setItems(res.items);
           setNextCursor(res.nextCursor);
           setHasMore(res.hasMore);
           setActiveIndex(0);
         } catch (err) {
-          if (reqSeqRef.current !== seq) return;
+          if (
+            controller.signal.aborted ||
+            (err instanceof Error && err.name === "AbortError") ||
+            reqSeqRef.current !== seq
+          ) {
+            return;
+          }
           setItems([]);
           setNextCursor(null);
           setHasMore(false);
           setErrorMessage(err instanceof Error ? err.message : "Không thể thực hiện tìm kiếm");
         } finally {
-          if (reqSeqRef.current === seq) {
+          if (!controller.signal.aborted && reqSeqRef.current === seq) {
             setLoading(false);
           }
         }
       })();
-    }, 150);
+    }, 200);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [includeArchived, isOpen, query, selectedType, workspaceId]);
 
   const handleLoadMore = useCallback(async () => {
     const trimmed = query.trim();
     if (!trimmed || !hasMore || !nextCursor || loadingMore) return;
     const seq = reqSeqRef.current;
+    loadMoreControllerRef.current?.abort();
+    const controller = new globalThis.AbortController();
+    loadMoreControllerRef.current = controller;
     setLoadingMore(true);
     setErrorMessage(null);
     try {
@@ -174,8 +232,9 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
       }
       const res = await apiRequest<SearchResponseDto>(
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/search?${params.toString()}`,
+        { signal: controller.signal },
       );
-      if (reqSeqRef.current !== seq) return;
+      if (controller.signal.aborted || reqSeqRef.current !== seq) return;
       setItems((prev) => {
         const seen = new Set(prev.map((p) => p.id));
         const merged = [...prev];
@@ -190,11 +249,17 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
       setNextCursor(res.nextCursor);
       setHasMore(res.hasMore);
     } catch (err) {
-      if (reqSeqRef.current === seq) {
-        setErrorMessage(err instanceof Error ? err.message : "Không thể tải thêm kết quả");
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === "AbortError") ||
+        reqSeqRef.current !== seq
+      ) {
+        return;
       }
+      setErrorMessage(err instanceof Error ? err.message : "Không thể tải thêm kết quả");
     } finally {
-      if (reqSeqRef.current === seq) {
+      if (loadMoreControllerRef.current === controller) {
+        loadMoreControllerRef.current = null;
         setLoadingMore(false);
       }
     }

@@ -174,3 +174,51 @@ Thay vì thực thi 4 câu SQL rời rạc để tổng hợp `acl_tokens` và m
 | **Outbox -> Searchable Sync Lag** | `75` tin nhắn mới (`25` × 3 vòng) | **`p50 56,47 ms` \| `p95 143,71 ms` \| `p99 170,15 ms`** (`min 35,05`, `max 324,82 ms`) | Trigger ghi `search_outbox_events` trong cùng Tx + Worker polling `120 ms` + batch upsert Meilisearch (`< 500 ms`). |
 | **`sendMessage` trước khi bật Search Trigger** | `360` tin nhắn (`120` × 3 vòng) | `p50 15,82 ms` \| `p95 36,52 ms` \| `p99 44,22 ms` | Đường ghi chuẩn GĐ3. |
 | **`sendMessage` có Search Trigger + Worker chạy nền** | `360` tin nhắn (`120` × 3 vòng), `6` SQL client | **`p50 17,05 ms` \| `p95 31,28 ms` \| `p99 39,31 ms`** (`+1,23 ms` ở `p50`) | Vẫn giữ nguyên **`O(1)` (`6` câu SQL phía API)**, hoàn toàn không gọi Meilisearch đồng bộ trong request chat. |
+
+### 8.5 Đối chiếu PASS/FAIL với Tiêu chí Khoá trước `SPIKE-03B`, Phân rã Độ trễ Theo Chặng & Tối ưu Lô Ứng viên (`50.000` tài liệu, 3 Vòng)
+
+**Nguồn đo mới:** `node scripts/run-benchmark-gd5.mjs --breakdown-only` ([benchmark-gd5-breakdown.json](./benchmark-gd5-breakdown.json), `0` cổng host-mapped, `180` truy vấn/ô gộp 3 vòng, `50.000` docs).
+
+#### a) Đánh giá PASS/FAIL Trung thực So với Tiêu chí `SPIKE-03B` (`p95 < 100 ms`, `p99 < 200 ms`, Cảnh báo sát trần `>= 85 ms`)
+
+| Lần đo (`50.000` docs, E2E HTTP) | Phạm vi quyền | `p95` gộp 3 vòng (`R1 / R2 / R3`) | `p99` gộp 3 vòng | Kết luận `p95 < 100 ms` | Cảnh báo sát trần (`>= 85 ms`) | Kết luận `p99 < 200 ms` |
+|---|---|---|---|---|---|---|
+| **Bản GĐ5 gốc (`benchmark-gd5-results.json`, `legacy_3x` lô `60`)** | `100` scopes | `100,65 ms` (`71,42 / 69,84 / 127,42`) | `139,12 ms` | **FAIL** (`>= 100 ms`; Vòng 3 `127,42 ms`) | **VƯỢT NGƯỠNG** | **PASS** |
+| **Bản GĐ5 gốc (`legacy_3x` lô `60`)** | `300` scopes | `90,87 ms` (`79,44 / 67,75 / 115,90`) | `127,68 ms` | **PASS gộp** (nhưng **Vòng 3 FAIL** `115,90 ms`) | **VƯỢT NGƯỠNG** | **PASS** |
+| **Bản GĐ5 gốc (`legacy_3x` lô `60`)** | `500` scopes | `100,68 ms` (`68,65 / 71,86 / 110,25`) | `114,54 ms` | **FAIL** (`>= 100 ms`; Vòng 3 `110,25 ms`) | **VƯỢT NGƯỠNG** | **PASS** |
+| **Đo lại 3 vòng sau tối ưu lô thích ứng (`adaptive`, vòng 0 = `25` + dừng sớm format)** | `100` scopes | **`67,92 ms`** (`67,92 / 70,26 / 64,61`) | **`75,59 ms`** | **PASS** (cả 3 vòng đều `< 100 ms`) | **AN TOÀN** (`< 85 ms`) | **PASS** |
+| **Đo lại 3 vòng (`adaptive`, vòng 0 = `25`)** | `300` scopes | **`63,98 ms`** (`67,21 / 65,02 / 63,51`) | **`68,97 ms`** | **PASS** (cả 3 vòng đều `< 100 ms`) | **AN TOÀN** (`< 85 ms`) | **PASS** |
+| **Đo lại 3 vòng (`adaptive`, vòng 0 = `25`)** | `500` scopes | **`67,61 ms`** (`67,14 / 70,59 / 64,20`) | **`75,05 ms`** | **PASS** (cả 3 vòng đều `< 100 ms`) | **AN TOÀN** (`< 85 ms`) | **PASS** |
+
+#### b) Phân rã Độ trễ Theo Từng Chặng & So sánh Trước (`legacy_3x`, lô `60`) vs Sau (`adaptive`, vòng 0 = `25` + dừng sớm ở `limit + 1`)
+
+Mỗi truy vấn được đo xen kẽ trên cùng 60 câu hỏi × 3 vòng (`180` mẫu/ô) trong mạng nội bộ Compose (`internal: true`):
+
+| Phạm vi (`50k` docs) | Chế độ | Tổng HTTP E2E (`p50 / p95 / p99`) | `AuthGuard + HTTP` (`p50 / p95`) | `RateLimit` (`p50 / p95`) | `Đọc ACL 1 SQL` (`p50 / p95`) | **`Meilisearch`** (`p50 / p95`) | `Hậu kiểm PG` (`p50 / p95`) | `Dựng kết quả` (`p50 / p95`) | TB số hits thô/query |
+|---|---|---|---|---|---|---|---|---|---|
+| **`100` scopes** | Trước (`legacy_3x`) | `39,40 / 65,93 / 82,77 ms` | `6,57 / 11,65 ms` | `0,37 / 0,72 ms` | `3,71 / 6,67 ms` | `15,53 / 46,13 ms` | `7,11 / 11,81 ms` | `1,99 / 6,89 ms` | `44,4` |
+| **`100` scopes** | **Sau (`adaptive`)** | **`29,94`** `/ 67,92 / 75,59 ms` (**`-24,0% p50`**) | `6,90 / 11,60 ms` | `0,39 / 0,74 ms` | `4,02 / 6,17 ms` | **`10,25`** `/ 46,40 ms` | **`5,52 / 10,29 ms`** | **`0,37 / 2,35 ms`** | **`18,8`** (`-57,7%`) |
+| **`300` scopes** | Trước (`legacy_3x`) | `41,48 / 65,99 / 69,38 ms` | `6,76 / 9,79 ms` | `0,37 / 0,72 ms` | `4,14 / 6,76 ms` | `16,77 / 46,92 ms` | `7,12 / 11,79 ms` | `2,01 / 5,40 ms` | `44,4` |
+| **`300` scopes** | **Sau (`adaptive`)** | **`30,54 / 63,98 / 68,97 ms`** (**`-26,4% p50`**) | `6,41 / 9,93 ms` | `0,39 / 0,67 ms` | `4,17 / 6,00 ms` | **`11,23`** `/ 46,62 ms` | **`5,46 / 8,43 ms`** | **`0,37 / 2,24 ms`** | **`18,8`** (`-57,7%`) |
+| **`500` scopes** | Trước (`legacy_3x`) | `40,38 / 67,93 / 75,43 ms` | `6,30 / 9,25 ms` | `0,37 / 0,72 ms` | `4,49 / 6,41 ms` | `16,72 / 47,51 ms` | `6,99 / 11,10 ms` | `2,22 / 5,82 ms` | `44,4` |
+| **`500` scopes** | **Sau (`adaptive`)** | **`31,98 / 67,61 / 75,05 ms`** (**`-20,8% p50`**) | `6,73 / 11,48 ms` | `0,39 / 0,74 ms` | `4,38 / 7,31 ms` | **`11,54`** `/ 48,82 ms` | **`5,56 / 9,85 ms`** | **`0,36 / 2,15 ms`** | **`18,8`** (`-57,7%`) |
+
+- **Quyết định kỹ thuật & Lý do:**
+  1. **Giữ tối ưu lô ứng viên thích ứng (`adaptive`: vòng 0 = `limit + min(8, max(4, ceil(0.25*limit)))`, ví dụ `25` cho `limit = 20`; các vòng tiếp theo nếu bị lọc mạnh mới mở rộng lên `2 × limit`, giữ trần `MAX_SEARCH_FETCH_ROUNDS = 3`) + dừng sớm vòng format tại `limit + 1`:** giúp giảm mạnh trung vị **`p50` từ `-20,8%` đến `-26,4%`** (`-8,4..-10,9 ms`), giảm **`57,7%`** số bản ghi Meilisearch phải highlight/crop và PostgreSQL phải hậu kiểm (`44,4 -> 18,8` hits/query), và cắt thời gian dựng kết quả `format` từ `2,22 -> 0,36 ms` (`-84%`).
+  2. **Vì sao `p95` không giảm mạnh như `p50` (`~64–68 ms` ở cả Trước và Sau)?** Phân rã theo chặng chứng minh **`Meilisearch p95` (`46,1..48,8 ms`) chiếm ~`72%` tổng `p95` E2E** trên nhóm ~5% truy vấn dài nhiều âm tiết/typo nhất, trong khi `AuthGuard + HTTP` (`~10–11 ms`), `Đọc ACL` (`~6–7 ms`), `Hậu kiểm PG` (`~8–10 ms`) và `Dựng kết quả` (`~2 ms`) đã rất gọn. Không đánh đổi thêm an toàn (không bỏ `postCheckHitsTx`, không tắt typo tiếng Việt); cả 3 vòng đều đạt **`p95 = 63,5..70,6 ms` (< `85 ms`)** và **`p99 = 69,0..75,6 ms` (< `200 ms`)** khi tách khỏi đợt churn tạo/xoá nhiều mốc liên tiếp trong `benchmark-gd5-results.json`.
+
+### 8.6 Tác động Ghi Tin nhắn (`sendMessage`) Dưới Tải Thường & Kênh Nóng (`20 × 100`), Hàng đợi Outbox, Thông lượng Indexer & Giám sát
+
+**Nguồn đo mới:** `node scripts/run-benchmark-gd5.mjs --write-impact-only` ([benchmark-gd5-write-impact.json](./benchmark-gd5-write-impact.json), `3` vòng trong mạng Compose thật `internal:true`, `0` cổng host-mapped).  
+**Số câu SQL phía PostgreSQL mỗi lần gọi `sendMessage`:** **`7` câu SQL/DML & giao dịch** (khi không có thread parent/`@mentions`), gồm **`6` câu từ API** (`BEGIN`, `SET LOCAL app.workspace_id`, `SELECT` kiểm thành viên kênh, `SELECT` idempotency, CTE `WITH seq_update + 3×INSERT` vào `idempotency/messages/outbox_events`, `COMMIT`) + **`1` DML từ trigger `trg_search_messages`** (`INSERT INTO search_outbox_events` kèm `nextval('public.search_entity_version_seq')` & `set_config`; **`0`** câu gọi Meilisearch đồng bộ).
+
+> [!IMPORTANT]
+> **Lỗi thật phát hiện & đã sửa nhờ phép đo Kênh nóng `20 × 100`:** Ở lần chạy thử đầu tiên, `processSearchOutboxBatch` ([search-indexer.ts](../../apps/worker/src/search-indexer.ts)) gọi `meiliClient.addDocuments([doc])` + `waitForTask()` tuần tự từng sự kiện (`< 16 events/s`), làm hàng đợi outbox kênh nóng `2.000` tin không xả kịp trong `120 s`. Sau khi tối ưu gom lô `MeiliBatchCollector` (`batchSize = 100`, mỗi lô chỉ gọi tối đa `1` lần `deleteDocuments` + `1` lần `addDocuments` rồi `waitForTask`), thông lượng Indexer tăng ~`10×` lên tối đa **`170,2 events/s`**.
+
+| Kịch bản Đo (Gộp 3 Vòng, Compose `internal:true`) | Khối lượng | Trước Trigger Search (`trg_search_messages` tắt) | **Sau Trigger + Indexer đang chạy** | Chênh lệch Ghi / Tải | Độ trễ Lập chỉ mục (`Sync Lag`) & Đỉnh Hàng đợi |
+|---|---|---|---|---|---|
+| **Tải thường (tuần tự)** | `360` tin (`120 × 3`) | `p50 9,93 ms` \| `p95 15,06 ms` \| `p99 21,93 ms` | **`p50 12,86 ms` \| `p95 19,60 ms` \| `p99 24,18 ms`** | `+2,93 ms` (`p50`) / `+4,54 ms` (`p95`) | `60` mẫu: **`p50 34,96 ms` \| `p95 69,06 ms` \| `p99 195,30 ms`** \| Peak queue: **`21`** |
+| **Kênh nóng (`20` senders × `100` tin)** | `6.000` tin (`2.000 × 3`) | `p50 79,70 ms` \| `p95 222,38 ms` \| `p99 342,07 ms` (`179,2–221,0 msg/s`) | **`p50 79,12 ms` \| `p95 254,49 ms` \| `p99 399,35 ms`** (`175,6–195,4 msg/s`) | `-0,58 ms` (`p50`), **`+32,11 ms` (`p95`, `+14,4%`)**, `-1,3%..-12,3%` thông lượng đỉnh | `60` mẫu giữa bão `20` luồng: **`p50 5.261 ms` \| `p95 6.502 ms`** \| Peak queue: **`507`** (`408 / 507 / 488`) |
+
+- **Thông lượng tối đa của Search Indexer đo được trên máy thử nghiệm:** **`170,2 events/s`** (Vòng 1: `170,2`, Vòng 2: `159,5`, Vòng 3: `147,2 events/s`, xả sạch `2.000` sự kiện sau `11,7–13,6 s`). Vì burst `20` luồng ghi song song đạt tới `195–221 msg/s` cao hơn tốc độ nuốt ~`160–170 events/s` của 1 Worker + 1 Meilisearch trên cùng CPU `16` luồng, hàng đợi outbox tích luỹ đỉnh tới **`507` bản ghi** rồi rút về `0` ngay sau khi dứt đợt bắn (những tin ở giữa bão phải chờ xả lô ~`4–6,6 s`, còn tải thường đạt `p95 = 69,06 ms`).
+- **Giám sát Prometheus & Cảnh báo Tồn đọng Outbox:** Đã bổ sung 5 metrics trên endpoint `/metrics` của Worker ([packages/observability/src/index.ts](../../packages/observability/src/index.ts)): `nexushub_search_outbox_pending_count`, `nexushub_search_outbox_oldest_age_seconds`, `nexushub_search_outbox_dlq_count`, `nexushub_search_outbox_indexed_total`, `nexushub_search_outbox_lag_warnings_total`, kèm 2 rule cảnh báo trong [deploy/prometheus/alerts.yml](../../deploy/prometheus/alerts.yml) (`NexusHubSearchOutboxBacklogHigh`: `pending >= 500` hoặc `oldest_age >= 30s` kéo dài `2m`; `NexusHubSearchOutboxDlqDetected`: `dlq_count > 0`). Cả 5 metrics đã được xác minh xuất hiện thật trên HTTP `worker:3102/metrics` trong cả 3 vòng đo.

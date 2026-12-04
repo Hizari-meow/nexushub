@@ -497,6 +497,7 @@ describe("Tenant Isolation & Least-Privilege Role Security", () => {
     expect(byTable.get("refresh_sessions")).toEqual([
       "expires_at",
       "id",
+      "replaced_by_session_id",
       "revoked_at",
       "token_family_id",
       "token_hash",

@@ -576,7 +576,7 @@ export async function applyVersionedSearchEvent(params: {
     if (ownsClient) {
       await client.query("ROLLBACK");
     } else {
-      await client.query("ROLLBACK TO SAVEPOINT sp_search_evt").catch(() => undefined);
+      await client.query("ROLLBACK TO SAVEPOINT sp_search_evt");
     }
     throw err;
   } finally {
@@ -603,12 +603,16 @@ export async function processSearchOutboxBatch(params: {
   ignoreDebounce?: boolean;
   indexUid?: string;
   waitForMeiliTasks?: boolean;
+  useBatchMeili?: boolean;
+  onClaimed?: (claimedCount: number) => void;
 }): Promise<number> {
   const batchSize = params.batchSize ?? 100;
   const indexUid = params.indexUid ?? MEILI_SEARCH_INDEX_UID;
   const waitTasks = params.waitForMeiliTasks ?? true;
+  const useBatch = params.useBatchMeili ?? true;
 
   const claimClient = await params.searchIndexerPool.connect();
+  let rollbackAttempted = false;
   try {
     await claimClient.query("BEGIN");
     const whereAvail = params.ignoreDebounce ? "" : "AND available_at <= now()";
@@ -622,6 +626,7 @@ export async function processSearchOutboxBatch(params: {
       [batchSize],
     );
     const rows = res.rows;
+    params.onClaimed?.(rows.length);
     if (rows.length === 0) {
       await claimClient.query("COMMIT");
       return 0;
@@ -629,10 +634,9 @@ export async function processSearchOutboxBatch(params: {
 
     // Gom toàn bộ thao tác Meilisearch của lô vào tối đa 1 batch delete + 1 batch upsert
     // thay vì gọi HTTP + waitForTask từng bản ghi (tăng thông lượng indexer >10× ở kênh nóng).
-    const collector: MeiliBatchCollector = {
-      upserts: new Map(),
-      deletes: new Set(),
-    };
+    const collector: MeiliBatchCollector | undefined = useBatch
+      ? { upserts: new Map(), deletes: new Set() }
+      : undefined;
     const doneIds: string[] = [];
     for (const row of rows) {
       try {
@@ -647,7 +651,7 @@ export async function processSearchOutboxBatch(params: {
           op: row.op,
           entityVersion: Number(row.entity_version),
           indexUid,
-          waitForMeiliTask: false,
+          waitForMeiliTask: useBatch ? false : waitTasks,
         });
         doneIds.push(row.id);
       } catch {
@@ -670,23 +674,36 @@ export async function processSearchOutboxBatch(params: {
       }
     }
 
-    const meiliTasks: number[] = [];
-    if (collector.deletes.size > 0) {
-      const delUid = await params.meiliClient.deleteDocumentsBatch(
-        Array.from(collector.deletes),
-        indexUid,
-      );
-      if (delUid !== null) meiliTasks.push(delUid);
-    }
-    if (collector.upserts.size > 0) {
-      const addUid = await params.meiliClient.addDocuments(
-        Array.from(collector.upserts.values()),
-        indexUid,
-      );
-      if (addUid !== null) meiliTasks.push(addUid);
-    }
-    if (waitTasks && meiliTasks.length > 0) {
-      await Promise.all(meiliTasks.map((uid) => params.meiliClient.waitForTask(uid)));
+    if (collector && (collector.deletes.size > 0 || collector.upserts.size > 0)) {
+      try {
+        const meiliTasks: number[] = [];
+        if (collector.deletes.size > 0) {
+          const delUid = await params.meiliClient.deleteDocumentsBatch(
+            Array.from(collector.deletes),
+            indexUid,
+          );
+          if (delUid !== null) meiliTasks.push(delUid);
+        }
+        if (collector.upserts.size > 0) {
+          const addUid = await params.meiliClient.addDocuments(
+            Array.from(collector.upserts.values()),
+            indexUid,
+          );
+          if (addUid !== null) meiliTasks.push(addUid);
+        }
+        if (waitTasks && meiliTasks.length > 0) {
+          await Promise.all(meiliTasks.map((uid) => params.meiliClient.waitForTask(uid)));
+        }
+      } catch {
+        // Nếu batch Meilisearch thất bại (hoặc chứa 1 tài liệu lỗi/poison-pill), rollback sạch lô này
+        // rồi chạy lại đúng 1 lần theo chế độ từng dòng để cô lập riêng sự kiện lỗi vào retry_count / DLQ!
+        await claimClient.query("ROLLBACK");
+        rollbackAttempted = true;
+        return await processSearchOutboxBatch({
+          ...params,
+          useBatchMeili: false,
+        });
+      }
     }
 
     if (doneIds.length > 0) {
@@ -701,7 +718,9 @@ export async function processSearchOutboxBatch(params: {
     await claimClient.query("COMMIT");
     return doneIds.length;
   } catch (err) {
-    await claimClient.query("ROLLBACK");
+    if (!rollbackAttempted) {
+      await claimClient.query("ROLLBACK").catch(() => undefined);
+    }
     throw err;
   } finally {
     claimClient.release();
@@ -773,11 +792,13 @@ export async function startSearchIndexerLoop(deps: {
   let dirty = false;
   let activeDrainPromise: Promise<void> | null = null;
   let lastBacklogWarnAt = 0;
+  let lastBacklogInspectAt = 0;
 
   const updateBacklogMetrics = async (): Promise<void> => {
     if (!deps.metrics) return;
     try {
       const snap = await inspectSearchOutboxBacklog(deps.searchIndexerPool);
+      lastBacklogInspectAt = Date.now();
       deps.metrics.searchOutboxPendingGauge.set(snap.pendingCount);
       deps.metrics.searchOutboxDlqGauge.set(snap.dlqCount);
       deps.metrics.searchOutboxOldestAgeSec.set(snap.oldestPendingAgeSec);
@@ -810,31 +831,42 @@ export async function startSearchIndexerLoop(deps: {
     }
     draining = true;
     const run = (async () => {
+      let totalProcessed = 0;
+      let batchFailed = false;
       try {
-        let totalProcessed = 0;
         do {
           dirty = false;
+          let claimedCount = 0;
           const count = await processSearchOutboxBatch({
             searchIndexerPool: deps.searchIndexerPool,
             meiliClient: deps.meiliClient,
             batchSize,
             indexUid,
             waitForMeiliTasks: true,
+            onClaimed: (n) => {
+              claimedCount = n;
+            },
           });
           totalProcessed += count;
           if (count > 0) {
             deps.metrics?.searchOutboxIndexedTotal.inc(count);
           }
-          if (count === batchSize) {
+          if (claimedCount === batchSize) {
             dirty = true;
           }
         } while (dirty && !stopped && !paused);
-        if (totalProcessed > 0 || deps.metrics) {
-          await updateBacklogMetrics();
-        }
       } catch (err) {
+        batchFailed = true;
         deps.logger.error({ err }, "Search indexer drain error");
       } finally {
+        // Cập nhật backlog metrics KỂ CẢ KHI Meilisearch lỗi/ngắt kết nối để cảnh báo tồn đọng hoạt động thật;
+        // khi hoàn toàn rảnh rỗi chỉ làm mới tối đa mỗi 5s tránh quét bảng mỗi 120ms.
+        if (
+          deps.metrics &&
+          (totalProcessed > 0 || batchFailed || Date.now() - lastBacklogInspectAt >= 5_000)
+        ) {
+          await updateBacklogMetrics();
+        }
         draining = false;
         activeDrainPromise = null;
       }

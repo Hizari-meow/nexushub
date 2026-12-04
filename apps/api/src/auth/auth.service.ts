@@ -39,7 +39,11 @@ export interface SessionCookiesOutput {
 const DEFAULT_REFRESH_REUSE_GRACE_MS = 3_000;
 
 function resolveRefreshReuseGraceMs(): number {
-  const raw = Number(process.env.AUTH_REFRESH_GRACE_MS ?? DEFAULT_REFRESH_REUSE_GRACE_MS);
+  const envRaw = process.env.AUTH_REFRESH_GRACE_MS?.trim();
+  if (!envRaw) {
+    return DEFAULT_REFRESH_REUSE_GRACE_MS;
+  }
+  const raw = Number(envRaw);
   if (!Number.isFinite(raw) || raw < 0) {
     return DEFAULT_REFRESH_REUSE_GRACE_MS;
   }
@@ -345,12 +349,19 @@ export class AuthService {
       );
       const familyId = curRes.rows[0]?.token_family_id ?? crypto.randomUUID();
 
-      await client.query(
+      const updRes = await client.query<{ id: string }>(
         `UPDATE refresh_sessions
          SET revoked_at = now(), replaced_by_session_id = $1
-         WHERE id = $2 AND revoked_at IS NULL`,
+         WHERE id = $2 AND revoked_at IS NULL
+         RETURNING id`,
         [newSessionId, input.currentSessionId],
       );
+      if (curRes.rows.length > 0 && updRes.rows.length === 0) {
+        throw new UnauthorizedException({
+          code: ErrorCode.UNAUTHORIZED,
+          message: "Phiên làm việc đã bị đăng xuất hoặc thu hồi",
+        });
+      }
       await client.query(
         `INSERT INTO refresh_sessions (id, workspace_id, user_id, token_family_id, token_hash, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -453,6 +464,7 @@ export class AuthService {
           graceWindowMs > 0 &&
           session.replaced_by_session_id !== null &&
           session.revoked_age_ms !== null &&
+          session.revoked_age_ms >= -50 &&
           session.revoked_age_ms <= graceWindowMs;
 
         if (withinGraceWindow) {
@@ -475,6 +487,7 @@ export class AuthService {
             replacement &&
             replacement.revoked_at === null &&
             replacement.expires_at > new Date() &&
+            replacement.user_id === session.user_id &&
             replacement.workspace_id === session.workspace_id
           ) {
             let graceWorkspace: WorkspaceSummary | null = null;
@@ -565,12 +578,16 @@ export class AuthService {
       const newRefreshHash = this.passwordService.sha256Hex(newRefreshToken);
       const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000);
 
-      await client.query(
+      const rotateRes = await client.query<{ id: string }>(
         `UPDATE refresh_sessions
          SET revoked_at = now(), replaced_by_session_id = $1
-         WHERE id = $2 AND revoked_at IS NULL`,
+         WHERE id = $2 AND revoked_at IS NULL
+         RETURNING id`,
         [newSessionId, session.id],
       );
+      if (rotateRes.rows.length === 0) {
+        return { status: "INVALID" as const };
+      }
       await client.query(
         `INSERT INTO refresh_sessions (id, workspace_id, user_id, token_family_id, token_hash, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -670,18 +687,33 @@ export class AuthService {
     if (!rawRefreshToken) return;
     const tokenHash = this.passwordService.sha256Hex(rawRefreshToken);
 
-    const revokedSessionId = await this.dbService.withAuthTx(async ({ client }) => {
-      const res = await client.query<{ id: string }>(
-        `UPDATE refresh_sessions SET revoked_at = now()
-         WHERE token_hash = $1 AND revoked_at IS NULL
-         RETURNING id`,
+    const revokedSessionIds = await this.dbService.withAuthTx(async ({ client }) => {
+      // Khoá tuần tự cùng khoá với `refreshSession` và thu hồi cả `token_family_id`
+      // để tránh cuộc đua giữa tab vừa xoay vòng token (`RT1->RT2`) và tab bấm Đăng xuất (`RT1`).
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [tokenHash]);
+      const found = await client.query<{ token_family_id: string }>(
+        `SELECT token_family_id FROM refresh_sessions WHERE token_hash = $1 LIMIT 1`,
         [tokenHash],
       );
-      return res.rows[0]?.id ?? null;
+      const familyId = found.rows[0]?.token_family_id;
+      if (!familyId) {
+        return [];
+      }
+      const res = await client.query<{ id: string }>(
+        `UPDATE refresh_sessions SET revoked_at = now()
+         WHERE token_family_id = $1 AND revoked_at IS NULL
+         RETURNING id`,
+        [familyId],
+      );
+      return res.rows.map((r) => r.id);
     });
 
-    if (revokedSessionId) {
-      await this.redis.set(`revoked:session:${revokedSessionId}`, "1", "EX", 15 * 60);
+    if (revokedSessionIds.length > 0) {
+      await Promise.all(
+        revokedSessionIds.map((sid) =>
+          this.redis.set(`revoked:session:${sid}`, "1", "EX", 15 * 60),
+        ),
+      );
     }
   }
 

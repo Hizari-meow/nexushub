@@ -91,15 +91,19 @@ async function runWithCrossTabRefreshLock<T>(fn: () => Promise<T>): Promise<T> {
  * - Phối hợp đa tab cùng origin bằng Web Locks API (`navigator.locks`) + BroadcastChannel RAM (0 Web Storage),
  *   kết hợp cửa sổ ân hạn ngắn phía server giúp hai tab hết hạn cùng lúc không kích hoạt nhầm reuse revocation.
  */
-export async function refreshAccessToken(): Promise<string | null> {
+export async function refreshAccessToken(rejectedToken?: string | null): Promise<string | null> {
   if (refreshInFlight) {
     return refreshInFlight;
   }
 
   refreshInFlight = runWithCrossTabRefreshLock(async () => {
     try {
-      // Nếu một tab khác vừa hoàn tất refresh trước đó < 1.5s trong khi tab này chờ khoá, tái sử dụng ngay
-      if (sharedRefreshBroadcast && Date.now() - sharedRefreshBroadcast.at <= 1_500) {
+      // Nếu một tab khác vừa hoàn tất refresh trước đó < 1.5s trong khi tab này chờ khoá (và khác token vừa bị 401), tái sử dụng ngay
+      if (
+        sharedRefreshBroadcast &&
+        Date.now() - sharedRefreshBroadcast.at <= 1_500 &&
+        sharedRefreshBroadcast.token !== rejectedToken
+      ) {
         inMemoryAccessToken = sharedRefreshBroadcast.token;
         return sharedRefreshBroadcast.token;
       }
@@ -127,7 +131,6 @@ export async function refreshAccessToken(): Promise<string | null> {
       }
       const now = Date.now();
       inMemoryAccessToken = data.accessToken;
-      sharedRefreshBroadcast = { token: data.accessToken, at: now };
       getAuthBroadcastChannel()?.postMessage({
         type: "refreshed",
         token: data.accessToken,
@@ -197,7 +200,7 @@ export async function apiRequest<T>(
     const refreshed =
       inMemoryAccessToken && inMemoryAccessToken !== activeToken
         ? inMemoryAccessToken
-        : await refreshAccessToken();
+        : await refreshAccessToken(activeToken);
     if (refreshed) {
       activeToken = refreshed;
       res = await fetch(path, {
@@ -210,7 +213,12 @@ export async function apiRequest<T>(
     }
   }
 
-  const data = (await res.json().catch(() => ({}))) as { message?: string; code?: string };
+  const data = (await res.json().catch((err) => {
+    if (options.signal?.aborted) {
+      throw err;
+    }
+    return {};
+  })) as { message?: string; code?: string };
   if (!res.ok) {
     throw new Error(data.message ?? `HTTP ${res.status}`);
   }

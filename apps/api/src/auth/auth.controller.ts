@@ -2,12 +2,14 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   Inject,
   Post,
   Req,
   Res,
+  UnauthorizedException,
   UseGuards,
 } from "@nestjs/common";
 import type { Response } from "express";
@@ -135,7 +137,9 @@ export class AuthController {
         ...(result.cookies ? { csrfToken: result.cookies.csrfToken } : {}),
       };
     } catch (err) {
-      clearAuthCookies(res);
+      if (err instanceof UnauthorizedException || err instanceof ForbiddenException) {
+        clearAuthCookies(res);
+      }
       throw err;
     }
   }

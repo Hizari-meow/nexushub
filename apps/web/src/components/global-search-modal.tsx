@@ -66,6 +66,7 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
   const inputRef = useRef<globalThis.HTMLInputElement | null>(null);
   const reqSeqRef = useRef(0);
   const abortControllerRef = useRef<globalThis.AbortController | null>(null);
+  const loadMoreControllerRef = useRef<globalThis.AbortController | null>(null);
 
   const openModal = useCallback(() => {
     setIsOpen(true);
@@ -75,6 +76,10 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
   const closeModal = useCallback(() => {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    setLoading(false);
+    setLoadingMore(false);
     setIsOpen(false);
   }, []);
 
@@ -86,6 +91,10 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
           if (prev) {
             abortControllerRef.current?.abort();
             abortControllerRef.current = null;
+            loadMoreControllerRef.current?.abort();
+            loadMoreControllerRef.current = null;
+            setLoading(false);
+            setLoadingMore(false);
           }
           return !prev;
         });
@@ -96,6 +105,10 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
         e.preventDefault();
         abortControllerRef.current?.abort();
         abortControllerRef.current = null;
+        loadMoreControllerRef.current?.abort();
+        loadMoreControllerRef.current = null;
+        setLoading(false);
+        setLoadingMore(false);
         setIsOpen(false);
       }
     }
@@ -117,6 +130,9 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
     if (!isOpen) {
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      loadMoreControllerRef.current?.abort();
+      loadMoreControllerRef.current = null;
+      setLoadingMore(false);
       return undefined;
     }
     const trimmed = query.trim();
@@ -124,18 +140,24 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
       reqSeqRef.current += 1;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      loadMoreControllerRef.current?.abort();
+      loadMoreControllerRef.current = null;
       setItems([]);
       setNextCursor(null);
       setHasMore(false);
       setActiveIndex(0);
       setLoading(false);
+      setLoadingMore(false);
       setErrorMessage(null);
       return undefined;
     }
 
     const seq = ++reqSeqRef.current;
-    // Huỷ ngay request HTTP tìm kiếm cũ đang bay nếu người dùng tiếp tục gõ / đổi bộ lọc
+    // Huỷ ngay request HTTP tìm kiếm & phân trang cũ đang bay nếu người dùng tiếp tục gõ / đổi bộ lọc
     abortControllerRef.current?.abort();
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    setLoadingMore(false);
     const controller = new globalThis.AbortController();
     abortControllerRef.current = controller;
 
@@ -193,9 +215,9 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
     const trimmed = query.trim();
     if (!trimmed || !hasMore || !nextCursor || loadingMore) return;
     const seq = reqSeqRef.current;
-    abortControllerRef.current?.abort();
+    loadMoreControllerRef.current?.abort();
     const controller = new globalThis.AbortController();
-    abortControllerRef.current = controller;
+    loadMoreControllerRef.current = controller;
     setLoadingMore(true);
     setErrorMessage(null);
     try {
@@ -236,7 +258,8 @@ export function GlobalSearchModal({ workspaceId, onSelectChannel }: GlobalSearch
       }
       setErrorMessage(err instanceof Error ? err.message : "Không thể tải thêm kết quả");
     } finally {
-      if (!controller.signal.aborted && reqSeqRef.current === seq) {
+      if (loadMoreControllerRef.current === controller) {
+        loadMoreControllerRef.current = null;
         setLoadingMore(false);
       }
     }

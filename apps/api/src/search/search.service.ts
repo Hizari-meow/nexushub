@@ -1013,10 +1013,7 @@ export class SearchService {
             batchMode === "legacy_3x"
               ? Math.min(60, Math.max(limit * 3, 20))
               : round === 0
-                ? Math.min(
-                    MAX_SEARCH_LIMIT,
-                    limit + Math.min(8, Math.max(4, Math.ceil(limit * 0.25))),
-                  )
+                ? Math.min(60, limit + Math.min(8, Math.max(4, Math.ceil(limit * 0.25))))
                 : Math.min(60, Math.max(limit * 2, 24));
 
           const tMeiliStart = performance.now();

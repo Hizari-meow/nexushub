@@ -27,6 +27,7 @@ import {
 import {
   applyVersionedSearchEvent,
   checkSearchIndexConsistency,
+  inspectSearchOutboxBacklog,
   processSearchOutboxBatch,
   reindexSearchFromPostgres,
   startSearchIndexerLoop,
@@ -1070,6 +1071,67 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     await expect(
       pgEnv.searchIndexerPool.query(`SELECT password_hash FROM users LIMIT 1`),
     ).rejects.toMatchObject({ code: "42501" });
+
+    // 3d. Fallback cô lập poison-pill trong `processSearchOutboxBatch`: khi lô 2 sự kiện có 1 bản ghi lỗi từ Meilisearch,
+    // sự kiện lành vẫn DONE và sự kiện lỗi tăng `retry_count` cho tới `DLQ` (retry_count = 10) thay vì lặp rollback vô hạn!
+    indexerLoop.setPaused(true);
+    const healthyDoc = (
+      await apiJson<{ id: string }>(ownerAJwt, "POST", `/api/v1/workspaces/${wsAId}/docs`, {
+        title: `Tài liệu lành cạnh poison ${yjsKeyword}`,
+        aclMode: "WORKSPACE",
+        defaultRole: "VIEWER",
+      })
+    ).data;
+    const poisonDoc = (
+      await apiJson<{ id: string }>(ownerAJwt, "POST", `/api/v1/workspaces/${wsAId}/docs`, {
+        title: `Poison Meili doc ${yjsKeyword}`,
+        aclMode: "WORKSPACE",
+        defaultRole: "VIEWER",
+      })
+    ).data;
+    const poisonKey = toSearchDocKey("DOC", poisonDoc.id);
+    // Đặt retry_count=9 sẵn cho sự kiện cuối của poisonDoc để lần rớt tiếp theo chuyển thẳng sang DLQ
+    const poisonOutboxRow = await pgEnv.ownerPool.query<{ id: string }>(
+      `UPDATE search_outbox_events SET retry_count = 9
+       WHERE workspace_id = $1 AND entity_id = $2 AND status = 'PENDING'
+       RETURNING id::text AS id`,
+      [wsAId, poisonDoc.id],
+    );
+    expect(poisonOutboxRow.rows.length).toBeGreaterThanOrEqual(1);
+
+    const poisonProxyClient = new Proxy(indexerClient, {
+      get(target, prop, receiver) {
+        if (prop === "addDocuments") {
+          return async (docs: Array<{ id: string }>, indexUid?: string) => {
+            if (docs.some((d) => d.id === poisonKey)) {
+              throw new Error("Simulated Meili poison rejection");
+            }
+            return target.addDocuments(docs as never, indexUid);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const fallbackDone = await processSearchOutboxBatch({
+      searchIndexerPool: pgEnv.searchIndexerPool,
+      meiliClient: poisonProxyClient,
+      ignoreDebounce: true,
+      waitForMeiliTasks: true,
+    });
+    expect(fallbackDone).toBeGreaterThanOrEqual(1);
+    expect(
+      await indexerClient.getDocumentOrNull(toSearchDocKey("DOC", healthyDoc.id)),
+    ).not.toBeNull();
+    const backlogSnap = await inspectSearchOutboxBacklog(pgEnv.searchIndexerPool);
+    expect(backlogSnap.dlqCount).toBeGreaterThanOrEqual(1);
+    // Dọn bản ghi DLQ giả lập và index lại bình thường
+    await pgEnv.ownerPool.query(
+      `DELETE FROM search_outbox_events WHERE workspace_id = $1 AND entity_id = $2 AND status = 'DLQ'`,
+      [wsAId, poisonDoc.id],
+    );
+    indexerLoop.setPaused(false);
+    await drainAllSearchEvents();
 
     // 4. Kiểm chứng Fail-Closed (ADR-0010): nếu kết nối PostgreSQL dùng cho hậu kiểm bị đóng/lỗi -> ném lỗi 503, tuyệt đối KHÔNG trả hit thô từ Meilisearch!
     const brokenPool = new Pool({

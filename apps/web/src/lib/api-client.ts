@@ -96,6 +96,7 @@ export async function apiRequest<T>(
     body?: unknown;
     token?: string | null;
     includeCsrf?: boolean;
+    signal?: globalThis.AbortSignal;
   } = {},
 ): Promise<T> {
   const buildHeaders = (bearerToken: string | null) => {
@@ -122,6 +123,7 @@ export async function apiRequest<T>(
     headers: buildHeaders(activeToken),
     credentials: "include",
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: options.signal,
   });
 
   if (
@@ -143,6 +145,7 @@ export async function apiRequest<T>(
         headers: buildHeaders(activeToken),
         credentials: "include",
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: options.signal,
       });
     }
   }

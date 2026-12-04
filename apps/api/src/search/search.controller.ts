@@ -5,6 +5,7 @@ import { AuthGuard, type AuthenticatedRequest } from "../auth/auth.guards.js";
 import {
   SearchService,
   type SearchBatchMode,
+  type SearchMeiliMode,
   type SearchPhaseTiming,
   type SearchSqlExecutionMode,
 } from "./search.service.js";
@@ -29,6 +30,7 @@ export class SearchController {
       limitRaw !== undefined && limitRaw !== "" ? Number(limitRaw) : DEFAULT_SEARCH_LIMIT;
     let benchSqlMode: SearchSqlExecutionMode | undefined;
     let benchBatchMode: SearchBatchMode | undefined;
+    let benchMeiliMode: SearchMeiliMode | undefined;
     let emitTimingHeader = false;
     if (process.env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER === "true") {
       const hdr = req.headers["x-bench-sql-mode"];
@@ -38,6 +40,10 @@ export class SearchController {
       const batchHdr = req.headers["x-bench-batch-mode"];
       if (batchHdr === "legacy_3x" || batchHdr === "adaptive") {
         benchBatchMode = batchHdr;
+      }
+      const meiliHdr = req.headers["x-bench-meili-mode"];
+      if (meiliHdr === "legacy_fetch_crop" || meiliHdr === "optimized_nodelay_slim") {
+        benchMeiliMode = meiliHdr;
       }
       if (req.headers["x-bench-timing"] === "true") {
         emitTimingHeader = true;
@@ -54,6 +60,7 @@ export class SearchController {
         cursor,
         sqlMode: benchSqlMode,
         batchMode: benchBatchMode,
+        meiliMode: benchMeiliMode,
         onTiming: emitTimingHeader
           ? (timing: SearchPhaseTiming) => {
               res.setHeader("x-search-phase-ms", JSON.stringify(timing));

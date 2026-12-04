@@ -1,10 +1,11 @@
 import { Buffer } from "node:buffer";
 import crypto from "node:crypto";
+import http from "node:http";
 import { performance } from "node:perf_hooks";
 import pg from "pg";
 import * as Y from "yjs";
 import { INDEPENDENT_VN_CORPUS_DOCS, INDEPENDENT_VN_QUERY_CASES } from "@nexushub/shared";
-import { MeiliHttpClient } from "@nexushub/shared/meili-client";
+import { createMeiliWorkspaceTenantToken, MeiliHttpClient } from "@nexushub/shared/meili-client";
 import { reindexSearchFromPostgres } from "./dist/index.js";
 
 const { Pool } = pg;
@@ -859,7 +860,694 @@ async function main() {
       return;
     }
 
+    if (mode === "multi-channel-indexer-scaling") {
+      await ownerPool.query(`ALTER TABLE messages DISABLE TRIGGER trg_search_messages`);
+      await ownerPool.query(`ALTER TABLE documents DISABLE TRIGGER trg_search_documents`);
+      await ownerPool.query(`ALTER TABLE wiki_pages DISABLE TRIGGER trg_search_wiki_pages`);
+      await ownerPool.query(`ALTER TABLE channels DISABLE TRIGGER trg_search_channels`);
+      await ownerPool.query(
+        `ALTER TABLE workspace_memberships DISABLE TRIGGER trg_search_memberships`,
+      );
+      await ownerPool.query(`DELETE FROM search_outbox_events`);
+      await ownerPool.query(`DELETE FROM search_index_state`);
+      await ownerPool.query(`DELETE FROM wiki_pages`);
+      await ownerPool.query(`DELETE FROM documents`);
+      await ownerPool.query(`DELETE FROM workspaces`);
+      await ownerPool.query(`ALTER TABLE messages ENABLE TRIGGER trg_search_messages`);
+      await ownerPool.query(`ALTER TABLE documents ENABLE TRIGGER trg_search_documents`);
+      await ownerPool.query(`ALTER TABLE wiki_pages ENABLE TRIGGER trg_search_wiki_pages`);
+      await ownerPool.query(`ALTER TABLE channels ENABLE TRIGGER trg_search_channels`);
+      await ownerPool.query(
+        `ALTER TABLE workspace_memberships ENABLE TRIGGER trg_search_memberships`,
+      );
+
+      const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${indexerKey}` },
+      });
+      if (delIdxRes.ok) {
+        const taskInfo = await delIdxRes.json();
+        if (taskInfo?.taskUid !== undefined) {
+          await meiliClient.waitForTask(taskInfo.taskUid, 60_000);
+        }
+      }
+      await meiliClient.ensureIndexSettings("nexushub_search");
+
+      const workersArgIdx = args.indexOf("--workers");
+      const workersLabel = workersArgIdx >= 0 ? Number(args[workersArgIdx + 1]) : 1;
+      const tag = `mc-w${workersLabel}-r${round}-${Date.now().toString(36)}`;
+      const pass = "multi_ch_indexer_strong_pass_2026";
+
+      const regOwner = await fetch(`${apiBase}/api/v1/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: `mc-owner-${tag}@nexushub.local`,
+          password: pass,
+          displayName: "MC Owner",
+        }),
+      }).then((r) => r.json());
+      const wsRes = await apiJson(apiBase, regOwner.accessToken, "POST", "/api/v1/workspaces", {
+        name: `MultiCh Scale W${workersLabel} R${round}`,
+        slug: `mc-ws-${tag}`,
+      });
+      const wsId = wsRes.data.workspace.id;
+      const ownerJwt = wsRes.data.accessToken;
+
+      const channelIds = [];
+      for (let c = 0; c < 10; c++) {
+        const ch = await apiJson(apiBase, ownerJwt, "POST", `/api/v1/workspaces/${wsId}/channels`, {
+          name: `scale-ch-${c}`,
+          type: "PUBLIC",
+        });
+        if (ch.status !== 201) {
+          throw new Error(`Failed creating channel ${c}: ${ch.status}`);
+        }
+        channelIds.push(ch.data.id);
+      }
+
+      const senders = [{ jwt: ownerJwt }];
+      for (let s = 1; s < 20; s++) {
+        const reg = await fetch(`${apiBase}/api/v1/auth/register`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            email: `mc-sender-${s}-${tag}@nexushub.local`,
+            password: pass,
+            displayName: `MC Sender ${s}`,
+          }),
+        }).then((r) => r.json());
+        const inv = await apiJson(apiBase, ownerJwt, "POST", `/api/v1/workspaces/${wsId}/invites`, {
+          role: "MEMBER",
+        });
+        await apiJson(apiBase, reg.accessToken, "POST", "/api/v1/invites/accept", {
+          token: inv.data.token,
+        });
+        const sel = await apiJson(
+          apiBase,
+          reg.accessToken,
+          "POST",
+          "/api/v1/auth/select-workspace",
+          { workspaceId: wsId },
+        );
+        const chIdToJoin = channelIds[s % channelIds.length];
+        const joinRes = await apiJson(
+          apiBase,
+          sel.data.accessToken,
+          "POST",
+          `/api/v1/workspaces/${wsId}/channels/${chIdToJoin}/join`,
+          {},
+        );
+        if (joinRes.status !== 200 && joinRes.status !== 201) {
+          throw new Error(`Failed joining channel ${chIdToJoin}: ${joinRes.status}`);
+        }
+        senders.push({ jwt: sel.data.accessToken });
+      }
+
+      // Chờ xả sạch các sự kiện tạo kênh/thành viên trước khi đo bão đa kênh 10 kênh x 200 tin = 2.000 tin
+      const waitOutboxDrain = async (timeoutMs = 120_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const r = await ownerPool.query(
+            `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'PENDING'`,
+          );
+          if ((r.rows[0]?.c ?? 0) === 0) return;
+          await new Promise((res) => setTimeout(res, 50));
+        }
+        throw new Error("Timed out waiting for multi-channel search_outbox_events to drain");
+      };
+      await waitOutboxDrain();
+
+      let peakQueueDepth = 0;
+      let sampling = true;
+      const sampler = (async () => {
+        while (sampling) {
+          const r = await ownerPool.query(
+            `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'PENDING'`,
+          );
+          peakQueueDepth = Math.max(peakQueueDepth, r.rows[0]?.c ?? 0);
+          await new Promise((res) => setTimeout(res, 60));
+        }
+      })();
+
+      const writeLatencies = [];
+      const probeTokens = [];
+      const tStart = performance.now();
+      await Promise.all(
+        senders.map(async (s, sIdx) => {
+          const chId = channelIds[sIdx % channelIds.length];
+          for (let m = 0; m < 100; m++) {
+            const isProbe = m === 50;
+            const token = isProbe
+              ? `mcscale_${workersLabel}_${round}_${sIdx}_${crypto.randomBytes(3).toString("hex")}`
+              : null;
+            const sentAt = performance.now();
+            const r = await apiJson(
+              apiBase,
+              s.jwt,
+              "POST",
+              `/api/v1/workspaces/${wsId}/channels/${chId}/messages`,
+              {
+                content: token
+                  ? `Multi channel scale probe ${token}`
+                  : `Multi channel write burst w${workersLabel} r${round} s${sIdx} m${m}`,
+                clientMessageId: crypto.randomUUID(),
+              },
+            );
+            const dt = performance.now() - sentAt;
+            if (r.status !== 201) {
+              throw new Error(`Multi-ch sendMessage failed HTTP ${r.status}`);
+            }
+            writeLatencies.push(dt);
+            if (token) {
+              probeTokens.push({ token, sentAt });
+            }
+          }
+        }),
+      );
+      const writePhaseMs = performance.now() - tStart;
+
+      const syncLagRaw = [];
+      await Promise.all(
+        probeTokens.map(async (p) => {
+          const deadline = Date.now() + 60_000;
+          while (Date.now() < deadline) {
+            const sr = await apiJson(
+              apiBase,
+              ownerJwt,
+              "GET",
+              `/api/v1/workspaces/${wsId}/search?q=${encodeURIComponent(p.token)}&type=MESSAGE&limit=5`,
+            );
+            if ((sr.data.items ?? []).length > 0) {
+              syncLagRaw.push(performance.now() - p.sentAt);
+              return;
+            }
+            await new Promise((res) => setTimeout(res, 50));
+          }
+        }),
+      );
+      await waitOutboxDrain();
+      const totalDrainMs = performance.now() - tStart;
+      sampling = false;
+      await sampler;
+
+      const dlqRes = await ownerPool.query(
+        `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'DLQ'`,
+      );
+      const indexedDoneRes = await ownerPool.query(
+        `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'DONE' AND entity_type = 'MESSAGE'`,
+      );
+
+      console.log(
+        JSON.stringify({
+          round,
+          workers: workersLabel,
+          totalMessages: 2000,
+          writePhaseMs: Number(writePhaseMs.toFixed(1)),
+          writeBurstMsgPerSec: Number((2000 / (writePhaseMs / 1000)).toFixed(1)),
+          writeLatencyMs: summarize(writeLatencies),
+          drainTotalMs: Number(totalDrainMs.toFixed(1)),
+          indexerEffectiveEventsPerSec: Number((2000 / (totalDrainMs / 1000)).toFixed(1)),
+          peakQueueDepth,
+          syncLagMs: summarize(syncLagRaw),
+          rawSyncLag: syncLagRaw,
+          dlqCount: dlqRes.rows[0]?.c ?? 0,
+          indexedMessagesDone: indexedDoneRes.rows[0]?.c ?? 0,
+        }),
+      );
+      return;
+    }
+
+    if (mode === "meili-ablation-50k") {
+      const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${indexerKey}` },
+      });
+      if (delIdxRes.ok) {
+        const taskInfo = await delIdxRes.json();
+        if (taskInfo?.taskUid !== undefined) {
+          await meiliClient.waitForTask(taskInfo.taskUid, 60_000);
+        }
+      }
+
+      const ctx = await ensureBenchUsersAndWorkspace(ownerPool, apiBase, round, 50000);
+      await seedCorpusCount(ownerPool, ctx, 50000);
+      const reindexStart = performance.now();
+      const reindexStats = await reindexSearchFromPostgres({
+        searchIndexerPool,
+        meiliClient,
+      });
+      const reindexMs = Number((performance.now() - reindexStart).toFixed(2));
+
+      const searchKey = process.env.MEILI_SEARCH_KEY;
+      const searchKeyUid = process.env.MEILI_SEARCH_KEY_UID;
+      if (!searchKey || !searchKeyUid) {
+        throw new Error("Missing MEILI_SEARCH_KEY or MEILI_SEARCH_KEY_UID in bench-driver");
+      }
+      const searchClient = new MeiliHttpClient(meiliUrl, searchKey, 30_000);
+      const buildScopeTokens = (userId, extraCount) => {
+        const tokens = [
+          `user:${userId}`,
+          `ws:${ctx.wsId}:public_channels`,
+          `ws:${ctx.wsId}:workspace_spaces`,
+          `ws:${ctx.wsId}:workspace_docs`,
+          `ws:${ctx.wsId}:members_directory`,
+        ];
+        const chTake = Math.min(320, extraCount);
+        const spTake = Math.max(0, extraCount - chTake);
+        for (let i = 0; i < chTake; i++) tokens.push(`ch:${ctx.privChannels[i].id}`);
+        for (let i = 0; i < spTake; i++) tokens.push(`sp:${ctx.restSpaces[i].id}`);
+        return tokens;
+      };
+      const filter500 = `workspace_id = "${ctx.wsId}" AND acl_tokens IN [${buildScopeTokens(ctx.u500.userId, 495).map((t) => `"${t}"`).join(", ")}]`;
+      const filter100 = `workspace_id = "${ctx.wsId}" AND acl_tokens IN [${buildScopeTokens(ctx.u100.userId, 95).map((t) => `"${t}"`).join(", ")}]`;
+
+      const freshTenantToken = () =>
+        createMeiliWorkspaceTenantToken({
+          searchKey,
+          searchKeyUid,
+          workspaceId: ctx.wsId,
+          indexUid: "nexushub_search",
+          ttlSeconds: 120,
+        });
+
+      const runVariant = async (variantName, queriesList, filterExpr, makeReq, options = {}) => {
+        const concurrency = options.concurrency ?? 1;
+        const useDirectKey = options.directKey ?? false;
+        const durations = [];
+        const processingTimes = [];
+        const byteSizes = [];
+
+        // Warmup 6 queries
+        for (let w = 0; w < 6; w++) {
+          const bearer = useDirectKey ? undefined : freshTenantToken();
+          await searchClient.search(
+            makeReq(queriesList[w % queriesList.length].replace(/đ/g, "d").replace(/Đ/g, "D"), filterExpr),
+            { bearerTokenOverride: bearer },
+          );
+        }
+
+        if (concurrency <= 1) {
+          for (const rawQ of queriesList) {
+            const q = rawQ.replace(/đ/g, "d").replace(/Đ/g, "D");
+            const t0 = performance.now();
+            const bearer = useDirectKey ? undefined : freshTenantToken();
+            const res = await searchClient.search(makeReq(q, filterExpr), {
+              bearerTokenOverride: bearer,
+            });
+            durations.push(performance.now() - t0);
+            processingTimes.push(res.processingTimeMs ?? 0);
+            byteSizes.push(Buffer.byteLength(JSON.stringify(res), "utf8"));
+          }
+        } else {
+          let cursor = 0;
+          const workerTask = async () => {
+            while (cursor < queriesList.length) {
+              const idx = cursor++;
+              const q = queriesList[idx].replace(/đ/g, "d").replace(/Đ/g, "D");
+              const t0 = performance.now();
+              const bearer = useDirectKey ? undefined : freshTenantToken();
+              const res = await searchClient.search(makeReq(q, filterExpr), {
+                bearerTokenOverride: bearer,
+              });
+              durations.push(performance.now() - t0);
+              processingTimes.push(res.processingTimeMs ?? 0);
+              byteSizes.push(Buffer.byteLength(JSON.stringify(res), "utf8"));
+            }
+          };
+          await Promise.all(Array.from({ length: concurrency }, () => workerTask()));
+        }
+
+        const avgBytes = Math.round(byteSizes.reduce((s, x) => s + x, 0) / Math.max(1, byteSizes.length));
+        return {
+          variantName,
+          concurrency,
+          queriesCount: queriesList.length,
+          httpMs: summarize(durations),
+          meiliProcessingMs: summarize(processingTimes),
+          avgResponseBytes: avgBytes,
+          rawHttpMs: durations,
+          rawProcessingMs: processingTimes,
+        };
+      };
+
+      const hlOpen = "__NH_HL_O_bench0123456__";
+      const hlClose = "__NH_HL_C_bench0123456__";
+
+      const variants = {};
+      // A0: GD5 Baseline (highlight title+content + crop content@36 + all attrs + tenant token)
+      variants.A0_gd5_baseline_500 = await runVariant(
+        "A0_gd5_baseline_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+          attributesToCrop: ["content"],
+          cropLength: 36,
+        }),
+      );
+      // A1: Tắt crop (giữ highlight + tenant token)
+      variants.A1_no_crop_500 = await runVariant(
+        "A1_no_crop_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+        }),
+      );
+      // A2: Tắt crop + rút gọn attributesToRetrieve (bỏ title_folded, content_folded, acl_tokens...)
+      variants.A2_no_crop_slim_attrs_500 = await runVariant(
+        "A2_no_crop_slim_attrs_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToRetrieve: ["id", "entity_id", "kind", "title", "content"],
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+        }),
+      );
+      // A3: Chỉ highlight title (tắt crop & tắt highlight content, giữ slim attrs)
+      variants.A3_title_hl_only_slim_500 = await runVariant(
+        "A3_title_hl_only_slim_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToRetrieve: ["id", "entity_id", "kind", "title", "content"],
+          attributesToHighlight: ["title"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+        }),
+      );
+      // A4: Tắt cả highlight & crop trong Meilisearch + chỉ lấy ["id", "entity_id", "kind", "content"]
+      variants.A4_no_hl_no_crop_slim_500 = await runVariant(
+        "A4_no_hl_no_crop_slim_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToRetrieve: ["id", "entity_id", "kind", "content"],
+        }),
+      );
+      // A5: Tắt highlight & crop + chỉ lấy ID tối thiểu (kiểm chi phí serialize content)
+      variants.A5_id_only_minimal_500 = await runVariant(
+        "A5_id_only_minimal_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToRetrieve: ["id", "entity_id", "kind"],
+        }),
+      );
+      // A6: So Tenant Token HS256 vs MEILI_SEARCH_KEY tĩnh trực tiếp
+      variants.A6_direct_search_key_500 = await runVariant(
+        "A6_direct_search_key_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+          attributesToCrop: ["content"],
+          cropLength: 36,
+        }),
+        { directKey: true },
+      );
+      // A7: Tách 20 câu selectivity cao (IND-01..20: 1-3 hits) vs 40 câu lặp từ corpus (VN_SUBJECTS/ACTIONS: hàng nghìn hits)
+      variants.A7_selective_20_queries_500 = await runVariant(
+        "A7_selective_20_queries_500",
+        BENCH_QUERIES_60.slice(0, 20),
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+          attributesToCrop: ["content"],
+          cropLength: 36,
+        }),
+      );
+      variants.A8_template_40_queries_500 = await runVariant(
+        "A8_template_40_queries_500",
+        BENCH_QUERIES_60.slice(20, 60),
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+          attributesToCrop: ["content"],
+          cropLength: 36,
+        }),
+      );
+      // A9: 100 scopes baseline (đối chiếu ảnh hưởng độ dài filter)
+      variants.A9_gd5_baseline_100 = await runVariant(
+        "A9_gd5_baseline_100",
+        BENCH_QUERIES_60,
+        filter100,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+          attributesToCrop: ["content"],
+          cropLength: 36,
+        }),
+      );
+      // A10 & A11: Ảnh hưởng tải đồng thời (concurrency = 4 và 8)
+      variants.A10_concurrent_4_500 = await runVariant(
+        "A10_concurrent_4_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+          attributesToCrop: ["content"],
+          cropLength: 36,
+        }),
+        { concurrency: 4 },
+      );
+      variants.A11_concurrent_8_500 = await runVariant(
+        "A11_concurrent_8_500",
+        BENCH_QUERIES_60,
+        filter500,
+        (q, filter) => ({
+          q,
+          filter,
+          limit: 25,
+          attributesToHighlight: ["title", "content"],
+          highlightPreTag: hlOpen,
+          highlightPostTag: hlClose,
+          attributesToCrop: ["content"],
+          cropLength: 36,
+        }),
+        { concurrency: 8 },
+      );
+
+      console.log(
+        JSON.stringify({
+          round,
+          indexedCount: reindexStats.indexedCount,
+          reindexMs,
+          variants,
+        }),
+      );
+      return;
+    }
+
+    if (mode === "meili-tcp-probe") {
+      const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${indexerKey}` },
+      });
+      if (delIdxRes.ok) {
+        const taskInfo = await delIdxRes.json();
+        if (taskInfo?.taskUid !== undefined) {
+          await meiliClient.waitForTask(taskInfo.taskUid, 60_000);
+        }
+      }
+      const ctx = await ensureBenchUsersAndWorkspace(ownerPool, apiBase, 1, 50000);
+      await seedCorpusCount(ownerPool, ctx, 50000);
+      await reindexSearchFromPostgres({ searchIndexerPool, meiliClient });
+
+      const searchKey = process.env.MEILI_SEARCH_KEY;
+      const searchKeyUid = process.env.MEILI_SEARCH_KEY_UID;
+      const tokens = [
+        `user:${ctx.u500.userId}`,
+        `ws:${ctx.wsId}:public_channels`,
+        `ws:${ctx.wsId}:workspace_spaces`,
+        `ws:${ctx.wsId}:workspace_docs`,
+        `ws:${ctx.wsId}:members_directory`,
+        ...ctx.privChannels.slice(0, 320).map((c) => `ch:${c.id}`),
+        ...ctx.restSpaces.slice(0, 175).map((s) => `sp:${s.id}`),
+      ];
+      const filter500 = `workspace_id = "${ctx.wsId}" AND acl_tokens IN [${tokens.map((t) => `"${t}"`).join(", ")}]`;
+      const hlOpen = "__NH_HL_O_bench0123456__";
+      const hlClose = "__NH_HL_C_bench0123456__";
+      const meiliSearchClient = new MeiliHttpClient(meiliUrl, searchKey, 30_000);
+      const keepAliveAgent = new http.Agent({ keepAlive: true, noDelay: true, maxSockets: 32 });
+      const parsedMeiliUrl = new URL(meiliUrl);
+
+      const nodeHttpSearch = (reqBody, token) =>
+        new Promise((resolve, reject) => {
+          const payloadBuf = Buffer.from(JSON.stringify(reqBody), "utf8");
+          const req = http.request(
+            {
+              protocol: parsedMeiliUrl.protocol,
+              hostname: parsedMeiliUrl.hostname,
+              port: parsedMeiliUrl.port || 80,
+              path: "/indexes/nexushub_search/search",
+              method: "POST",
+              agent: keepAliveAgent,
+              headers: {
+                Accept: "application/json",
+                "Content-Type": "application/json",
+                "Content-Length": String(payloadBuf.byteLength),
+                Authorization: `Bearer ${token}`,
+              },
+            },
+            (res) => {
+              const chunks = [];
+              res.on("data", (c) => chunks.push(c));
+              res.on("end", () => {
+                const bodyStr = Buffer.concat(chunks).toString("utf8");
+                resolve(JSON.parse(bodyStr));
+              });
+            },
+          );
+          req.setNoDelay(true);
+          req.on("error", reject);
+          req.end(payloadBuf);
+        });
+
+      const mkToken = () =>
+        createMeiliWorkspaceTenantToken({
+          searchKey,
+          searchKeyUid,
+          workspaceId: ctx.wsId,
+          indexUid: "nexushub_search",
+          ttlSeconds: 120,
+        });
+
+      const runProbe = async (name, fn) => {
+        for (let w = 0; w < 6; w++) {
+          await fn(BENCH_QUERIES_60[w].replace(/đ/g, "d").replace(/Đ/g, "D"));
+        }
+        const lat = [];
+        const proc = [];
+        for (const rawQ of BENCH_QUERIES_60) {
+          const q = rawQ.replace(/đ/g, "d").replace(/Đ/g, "D");
+          const t0 = performance.now();
+          const res = await fn(q);
+          lat.push(performance.now() - t0);
+          proc.push(res.processingTimeMs ?? 0);
+        }
+        return { name, httpMs: summarize(lat), meiliProcessingMs: summarize(proc) };
+      };
+
+      const fetchBase = await runProbe("fetch_baseline", (q) =>
+        meiliSearchClient.search(
+          {
+            q,
+            filter: filter500,
+            limit: 25,
+            attributesToHighlight: ["title", "content"],
+            highlightPreTag: hlOpen,
+            highlightPostTag: hlClose,
+            attributesToCrop: ["content"],
+            cropLength: 36,
+          },
+          { bearerTokenOverride: mkToken() },
+        ),
+      );
+      const httpNoDelayBase = await runProbe("node_http_keepalive_nodelay_base", (q) =>
+        nodeHttpSearch(
+          {
+            q,
+            filter: filter500,
+            limit: 25,
+            attributesToHighlight: ["title", "content"],
+            highlightPreTag: hlOpen,
+            highlightPostTag: hlClose,
+            attributesToCrop: ["content"],
+            cropLength: 36,
+          },
+          mkToken(),
+        ),
+      );
+      const httpNoDelayNoCropSlim = await runProbe("node_http_nodelay_nocrop_slim", (q) =>
+        nodeHttpSearch(
+          {
+            q,
+            filter: filter500,
+            limit: 25,
+            attributesToRetrieve: ["id", "entity_id", "kind", "title", "content"],
+            attributesToHighlight: ["title", "content"],
+            highlightPreTag: hlOpen,
+            highlightPostTag: hlClose,
+          },
+          mkToken(),
+        ),
+      );
+      const httpNoDelayMinimal = await runProbe("node_http_nodelay_no_hl_minimal", (q) =>
+        nodeHttpSearch(
+          {
+            q,
+            filter: filter500,
+            limit: 25,
+            attributesToRetrieve: ["id", "entity_id", "kind"],
+          },
+          mkToken(),
+        ),
+      );
+      keepAliveAgent.destroy();
+
+      console.log(
+        JSON.stringify({
+          fetchBase,
+          httpNoDelayBase,
+          httpNoDelayNoCropSlim,
+          httpNoDelayMinimal,
+        }),
+      );
+      return;
+    }
+
     if (mode === "phase-breakdown-50k") {
+      const compareMeiliOpt = args.includes("--meili-opt-compare");
       const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${indexerKey}` },
@@ -895,7 +1583,7 @@ async function main() {
         const before = initBucket();
         const after = initBucket();
 
-        const runOne = async (q, batchMode, bucket) => {
+        const runOne = async (q, batchMode, meiliMode, bucket) => {
           const t0 = performance.now();
           const res = await apiJson(
             apiBase,
@@ -906,12 +1594,13 @@ async function main() {
             {
               "x-bench-sql-mode": "optimized",
               "x-bench-batch-mode": batchMode,
+              "x-bench-meili-mode": meiliMode,
               "x-bench-timing": "true",
             },
           );
           const totalHttpMs = performance.now() - t0;
           if (res.status !== 200) {
-            throw new Error(`Breakdown HTTP ${res.status} (${batchMode}) for q="${q}"`);
+            throw new Error(`Breakdown HTTP ${res.status} (${batchMode}/${meiliMode}) for q="${q}"`);
           }
           const timingRaw = res.headers.get("x-search-phase-ms");
           const timing = timingRaw ? JSON.parse(timingRaw) : null;
@@ -928,22 +1617,27 @@ async function main() {
           }
         };
 
+        const beforeBatch = compareMeiliOpt ? "adaptive" : "legacy_3x";
+        const beforeMeili = compareMeiliOpt ? "legacy_fetch_crop" : "legacy_fetch_crop";
+        const afterBatch = "adaptive";
+        const afterMeili = "optimized_nodelay_slim";
+
         // Warmup 6 cặp truy vấn
         for (let w = 0; w < 6; w++) {
           const q = BENCH_QUERIES_60[w];
-          await runOne(q, "legacy_3x", initBucket());
-          await runOne(q, "adaptive", initBucket());
+          await runOne(q, beforeBatch, beforeMeili, initBucket());
+          await runOne(q, afterBatch, afterMeili, initBucket());
         }
 
-        // Đo xen kẽ 60 truy vấn để triệt tiêu trôi môi trường giữa Trước (legacy_3x) và Sau (adaptive)
+        // Đo xen kẽ 60 truy vấn để triệt tiêu trôi môi trường giữa Trước và Sau
         for (let i = 0; i < BENCH_QUERIES_60.length; i++) {
           const q = BENCH_QUERIES_60[i];
           if (i % 2 === 0) {
-            await runOne(q, "legacy_3x", before);
-            await runOne(q, "adaptive", after);
+            await runOne(q, beforeBatch, beforeMeili, before);
+            await runOne(q, afterBatch, afterMeili, after);
           } else {
-            await runOne(q, "adaptive", after);
-            await runOne(q, "legacy_3x", before);
+            await runOne(q, afterBatch, afterMeili, after);
+            await runOne(q, beforeBatch, beforeMeili, before);
           }
         }
 

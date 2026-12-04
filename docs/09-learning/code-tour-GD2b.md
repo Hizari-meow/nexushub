@@ -31,16 +31,18 @@ sequenceDiagram
   API->>AUTH: Verify ACTIVE membership + insert new refresh_session
   API-->>U: 200 workspace JWT (sub, sid, scope="workspace", workspaceId, role) + rotated cookies
 
-  Note over U,API: Xoay vòng Refresh & Phát hiện Reuse (CSRF Guard bắt buộc)
+  Note over U,API: Xoay vòng Refresh, Cửa sổ Ân hạn 3s & Phát hiện Reuse (CSRF Guard + Web Locks)
   U->>API: POST /api/v1/auth/refresh (Cookie nexushub_refresh + Header X-CSRF-Token + Origin)
-  API->>AUTH: UPDATE refresh_sessions SET revoked_at=now() WHERE token_hash=$1 AND revoked_at IS NULL
-  alt Token đã bị dùng lại (revoked_at IS NOT NULL)
+  API->>AUTH: pg_advisory_xact_lock(hashtextextended(tokenHash)) + SELECT refresh_sessions
+  alt Token còn hiệu lực (revoked_at IS NULL)
+    API->>AUTH: UPDATE cũ revoked_at=now(), replaced_by_session_id=newId + INSERT phiên mới
+    API-->>U: 200 Access Token mới + Cookie xoay vòng mới
+  else revoked_at IS NOT NULL và <= 3.000ms (replaced_by đang ACTIVE, chưa xoay tiếp)
+    API-->>U: 200 Access Token gắn phiên kế nhiệm (cookies=null — không cấp refresh mới)
+  else Ngoài 3.000ms hoặc phiên kế nhiệm đã bị xoay/thu hồi
     API->>AUTH: REVOKE cả token_family_id + ghi audit_logs (AUTH_TOKEN_REUSE_DETECTED)
     API->>RED: SET revoked:session:{id} TTL 15m
     API-->>U: 401 UNAUTHORIZED (clear cookies)
-  else Token hợp lệ
-    API->>AUTH: INSERT refresh_sessions kế tiếp (cùng token_family_id)
-    API-->>U: 200 Access Token mới + Cookie xoay vòng mới
   end
 
   Note over U,GW: Kết nối WebSocket an toàn (CSWSH + One-time Ticket + Live Revoke)
@@ -72,12 +74,12 @@ sequenceDiagram
    - *Tại sao:* Tránh side-channel dò sự tồn tại tài khoản qua thời gian phản hồi giữa email có thật và email giả.
 
 3. **[`AuthService.login`](../../apps/api/src/auth/auth.service.ts#L123) & [`RateLimitService`](../../apps/api/src/auth/rate-limit.service.ts)**
-   - *Làm gì:* Áp 2 lớp giới hạn qua Redis trước/sau khi kiểm tra mật khẩu: trần tổng theo IP (`25`/15m) và trần theo cặp `(emailHash, ip)` (`5`/15m trả `429`), trong khi DB chỉ đặt `locked_until` 15 phút khi `failed_login_attempts >= 10`.
+   - *Làm gì:* Áp 2 lớp giới hạn qua Redis trước/sau khi kiểm tra mật khẩu: trần tổng theo IP (`25`/15m) và trần theo cặp `(emailHash, ip)` (`5`/15m trả `429`), trong khi DB cộng dồn `failed_login_attempts` và ghi cảnh báo `AUTH_CREDENTIAL_STUFFING_ALERT` vào `audit_logs` khi `failed_login_attempts >= 10` (chưa khoá cứng toàn tài khoản bằng DB `locked_until`; xem [`RSK-028`](../08-project/risk-register.md)).
    - *Tại sao:* Nếu đặt DB lock toàn cục ngay ở lần thứ 5, kẻ tấn công chỉ cần đứng từ 1 IP thử sai 5 lần là khoá DoS được tài khoản của nạn nhân ở mọi thiết bị khác.
 
-4. **[`AuthService.refresh`](../../apps/api/src/auth/auth.service.ts) & [`CsrfGuard`](../../apps/api/src/auth/auth.guards.ts#L150)**
-   - *Làm gì:* Bắt buộc kiểm tra `Origin`/`Referer` nằm trong `ALLOWED_WS_ORIGINS` kèm double-submit cookie `nexushub_csrf === X-CSRF-Token`. Trong DB, thực hiện `UPDATE refresh_sessions SET revoked_at = now() ... WHERE token_hash = $1 AND revoked_at IS NULL RETURNING ...`: nếu row đã bị thu hồi trước đó, thu hồi toàn bộ `token_family_id`, ghi cờ Redis `revoked:session:*` và lưu `AUTH_TOKEN_REUSE_DETECTED` vào `audit_logs`.
-   - *Tại sao:* Atomic `UPDATE ... WHERE revoked_at IS NULL` chống race condition khi 2 request gửi đồng thời cùng 1 refresh token và phát hiện ngay trường hợp token bị đánh cắp sau khi user đã xoay vòng.
+4. **[`AuthService.refreshSession`](../../apps/api/src/auth/auth.service.ts#L401) & [`CsrfGuard`](../../apps/api/src/auth/auth.guards.ts#L150)**
+   - *Làm gì:* Bắt buộc kiểm tra `Origin`/`Referer` thuộc `ALLOWED_WS_ORIGINS` kèm double-submit cookie `nexushub_csrf === X-CSRF-Token`. Giao dịch DB khoá `pg_advisory_xact_lock(hashtextextended(tokenHash, 0))` trước khi đọc `refresh_sessions`; nếu token còn sống thì xoay vòng (`replaced_by_session_id = newSessionId`). Nếu đã bị xoay vòng trong cửa sổ ân hạn ngắn (`AUTH_REFRESH_GRACE_MS = 3.000 ms`, trần cứng `15.000 ms`) và phiên kế nhiệm vẫn còn `ACTIVE`, trả `GRACE` (Access Token 15 phút gắn `replacement.id` nhưng **`cookies: null`**, không cấp Refresh Token mới). Phía client ([`refreshAccessToken`](../../apps/web/src/lib/api-client.ts#L94)) phối hợp `navigator.locks` + `BroadcastChannel` RAM (`1.500 ms`). Ngoài cửa sổ `3 s` hoặc sau khi phiên kế nhiệm bị xoay/thu hồi tiếp -> thu hồi toàn bộ `token_family_id`, ghi `revoked:session:*` vào Redis và lưu `AUTH_TOKEN_REUSE_DETECTED` vào `audit_logs`.
+   - *Tại sao & rủi ro còn lại ([`RSK-040`](../08-project/risk-register.md)):* `pg_advisory_xact_lock` + ân hạn `3 s` loại bỏ lỗi 2 tab reload song song kích hoạt nhầm thu hồi họ token, nhưng đánh đổi lại: nếu kẻ tấn công đánh cắp được cookie refresh cũ đồng thời vượt qua `CsrfGuard` và gửi lại trong `<= 3 s` ngay sau khi tab hợp lệ vừa xoay vòng, attacker có thể lấy các `accessToken` 15 phút gắn cùng phiên kế nhiệm trong tối đa `3 s` (không có refresh persistence vì `cookies: null`) trước khi bị chặt ở vòng xoay kế tiếp hoặc sau `3 s`.
 
 5. **[`AuthGuard`](../../apps/api/src/auth/auth.guards.ts#L31) & [`RolesGuard`](../../apps/api/src/auth/auth.guards.ts#L125)**
    - *Làm gì:* Mọi route nghiệp vụ (trừ route gắn `@AllowPreauth()`) chặn cứng JWT `scope === "preauth"` (`403 TENANT_CONTEXT_MISSING`), kiểm tra tham số `:wsId === claims.workspaceId`, kiểm tra Redis `revoked:session` / `revoked:user`, rồi dùng `dbService.withTenant(wsId, ...)` truy vấn **live** trạng thái & `role` trong `workspace_memberships`.
@@ -101,14 +103,14 @@ sequenceDiagram
 2. **Tại sao bảng `refresh_sessions` có thể tồn tại dòng `workspace_id IS NULL`, còn bảng nghiệp vụ `messages`/`channels` thì không?**
    - *Gợi ý trả lời:* Ở bước `register`/`login`, user mới xác thực danh tính và chưa chọn Workspace (`preauth`), nên phiên refresh ban đầu có `workspace_id = NULL`. Vì `app_rls_user` dùng `USING (workspace_id = NULLIF(current_setting('app.workspace_id', true), '')::uuid)` luôn đánh giá `NULL = ...` là false, luồng `preauth` & `refresh` được cô lập sang role `auth_lookup_user` với quyền hẹp nhất có thể.
 
-3. **Nếu attacker nắm được Refresh Token cũ (đã được user dùng để xoay vòng 1 lần trước đó) và gửi tới `POST /api/v1/auth/refresh`, hệ thống xử lý thế nào?**
-   - *Gợi ý trả lời:* Câu lệnh `UPDATE refresh_sessions SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL` trả 0 dòng; server đối chiếu thấy dòng có `token_hash` đó đã tồn tại và có `revoked_at IS NOT NULL`, lập tức thu hồi **toàn bộ** `refresh_sessions` cùng `token_family_id`, đưa các `sessionId` liên quan vào `revoked:session:*` trên Redis (15m), ghi sự kiện `AUTH_TOKEN_REUSE_DETECTED` vào `audit_logs`, xoá cookie và trả `401`.
+3. **Nếu attacker (hoặc một tab trình duyệt song song) nắm được Refresh Token cũ đã xoay vòng và gửi tới `POST /api/v1/auth/refresh`, hệ thống xử lý thế nào và rủi ro còn lại là gì?**
+   - *Gợi ý trả lời:* Trước hết `pg_advisory_xact_lock(hashtextextended(tokenHash, 0))` xếp hàng các request cùng token. Nếu gửi lại trong `<= 3.000 ms` kể từ lần xoay đầu *và* phiên kế nhiệm `replaced_by_session_id` còn `ACTIVE`, server coi là race đa tab hợp lệ (`GRACE`), chỉ trả Access Token 15 phút gắn `replacement.id` với `cookies: null` (không cấp Refresh cookie mới). Sau `3.000 ms` (hoặc sau khi tab hợp lệ xoay vòng thêm 1 nhịp), hệ thống kết luận replay độc hại -> thu hồi **toàn bộ** `refresh_sessions` cùng `token_family_id`, đặt `revoked:session:*` lên Redis (15m), ghi `AUTH_TOKEN_REUSE_DETECTED` vào `audit_logs`, xoá cookie và trả `401`. **Rủi ro còn lại (`RSK-040`):** nếu attacker có cả cookie cũ lẫn bypass CSRF trong cửa sổ `<= 3 s` ngay sau lúc xoay, họ có thể lấy các `accessToken` 15 phút gắn phiên kế nhiệm trong `<= 3 s` mà không gia hạn refresh được.
 
 4. **Làm sao `POST /api/v1/auth/refresh` vừa dùng `HttpOnly` cookie mà vẫn chống được CSRF?**
    - *Gợi ý trả lời:* Kết hợp 3 lớp: (1) `SameSite=Lax` trên cookie, (2) `CsrfGuard` kiểm tra `Origin` (hoặc `Referer`) thuộc `ALLOWED_WS_ORIGINS`, và (3) mô hình **double-submit**: cookie `nexushub_csrf` (`httpOnly: false` để FE cùng origin đọc được) phải khớp `timingSafeEqual` với header `X-CSRF-Token` do JS đính kèm — site khác origin không đọc được cookie cũng không gửi được custom header qua CORS mặc định.
 
-5. **Tại sao luồng khoá tài khoản tách ngưỡng cặp `(email, ip) >= 5` (429 trên Redis) và ngưỡng DB `failed_login_attempts >= 10`?**
-   - *Gợi ý trả lời:* Chống tấn công DoS ngược: nếu khoá toàn tài khoản sau 5 lần sai ở DB, bất kỳ ai biết email của người khác đều có thể khoá họ từ một IP lạ. Nhờ chặn theo cặp `(emailHash, ip)` ở mốc 5 trên Redis, attacker từ IP1 bị `429` trong khi chủ tài khoản ở IP sạch khác vẫn đăng nhập bình thường (chỉ tới mốc 10 lần sai tổng trên nhiều IP mới khoá mềm DB 15 phút).
+5. **Tại sao cơ chế chống dò mật khẩu lại tách ngưỡng cặp `(email, ip) >= 5` (429 trên Redis) và ngưỡng DB `failed_login_attempts >= 10`?**
+   - *Gợi ý trả lời:* Chống tấn công DoS ngược: nếu khoá toàn tài khoản sau 5 lần sai ở DB, bất kỳ ai biết email của người khác đều có thể khoá họ từ một IP lạ. Nhờ chặn theo cặp `(emailHash, ip)` ở mốc 5 trên Redis, attacker từ IP1 bị `429` trong khi chủ tài khoản ở IP sạch khác vẫn đăng nhập bình thường (chỉ tới mốc 10 lần sai tổng trên nhiều IP mới ghi `AUTH_CREDENTIAL_STUFFING_ALERT` vào `audit_logs`; step-up verification khi IP bất thường được hoạch định ở GĐ6 theo `RSK-028`).
 
 6. **Vì sao trong `apps/gateway/src/gateway-server.ts`, trình lắng nghe `ws.on("message")` phải gắn trước lệnh `await redis.getdel(...)` và vì sao ticket phải dùng `GETDEL`?**
    - *Gợi ý trả lời:* Theo phát hiện ở `SPIKE-02`, sau khi handshake WS hoàn tất, trình duyệt có thể gửi frame đầu tiên ngay lập tức trong khi Gateway đang `await` Redis kiểm tra ticket; nếu gắn `ws.on("message")` sau `await`, frame đó bị rơi mất, nên phải đẩy vào `earlyQueue` rồi xả sau khi phát `ws.ready`. `GETDEL` đảm bảo 2 kết nối đua cùng lúc với 1 ticket thì tối đa chỉ 1 kết nối lấy được payload; kết nối còn lại bị đóng `4001 INVALID_OR_USED_TICKET`.

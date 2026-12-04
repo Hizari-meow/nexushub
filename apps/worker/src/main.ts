@@ -10,7 +10,11 @@ import { cleanupExpiredIdempotencyKeys } from "./idempotency-cleanup.js";
 import { startDocCompactionLoop } from "./doc-compactor.js";
 import { startOutboxRelayLoop } from "./outbox-relay.js";
 import { startWikiStaleLoop } from "./wiki-stale.js";
-import { createSearchIndexerPoolFromEnv, startSearchIndexerLoop } from "./search-indexer.js";
+import {
+  createSearchIndexerPoolFromEnv,
+  resolveSearchIndexerShardConfig,
+  startSearchIndexerLoop,
+} from "./search-indexer.js";
 
 assertProductionSecurityConfig("worker");
 
@@ -100,18 +104,29 @@ async function bootstrap(): Promise<void> {
   const wikiStaleLoop = startWikiStaleLoop({ workerPool, logger });
 
   let searchIndexerLoop: Awaited<ReturnType<typeof startSearchIndexerLoop>> | null = null;
+  let searchMeiliClient: MeiliHttpClient | null = null;
   if (process.env.SEARCH_INDEXER_ENABLED !== "false") {
     try {
+      const shard = resolveSearchIndexerShardConfig();
       const meiliAuth = await resolveWorkerMeiliIndexerAuth();
-      const meiliClient = new MeiliHttpClient(meiliAuth.host, meiliAuth.indexerKey);
+      searchMeiliClient = new MeiliHttpClient(meiliAuth.host, meiliAuth.indexerKey);
       searchIndexerLoop = await startSearchIndexerLoop({
         searchIndexerPool,
-        meiliClient,
+        meiliClient: searchMeiliClient,
         redisSub,
         logger,
         metrics,
+        workerCount: shard.workerCount,
+        workerIndex: shard.workerIndex,
       });
-      logger.info({ meiliHost: meiliAuth.host }, "Search indexer loop started");
+      logger.info(
+        {
+          meiliHost: meiliAuth.host,
+          workerCount: shard.workerCount,
+          workerIndex: shard.workerIndex,
+        },
+        "Search indexer loop started",
+      );
     } catch (err) {
       logger.error({ err }, "Failed to initialize search indexer loop");
       if (process.env.NODE_ENV === "production") {
@@ -146,6 +161,7 @@ async function bootstrap(): Promise<void> {
     if (searchIndexerLoop) {
       await searchIndexerLoop.stop();
     }
+    searchMeiliClient?.close();
     await relayLoop.stop();
     clearInterval(partTimer);
     server.close();

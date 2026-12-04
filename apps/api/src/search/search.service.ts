@@ -9,6 +9,7 @@ import {
   Injectable,
   Optional,
   ServiceUnavailableException,
+  type OnModuleDestroy,
 } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import {
@@ -58,6 +59,7 @@ export interface SearchMeiliConfigOverride {
 
 export type SearchSqlExecutionMode = "optimized" | "legacy_multi_query";
 export type SearchBatchMode = "adaptive" | "legacy_3x";
+export type SearchMeiliMode = "optimized_nodelay_slim" | "legacy_fetch_crop";
 
 export interface SearchPhaseTiming {
   rateLimitMs: number;
@@ -69,6 +71,7 @@ export interface SearchPhaseTiming {
   rounds: number;
   rawHitsCount: number;
   batchMode: SearchBatchMode;
+  meiliMode: SearchMeiliMode;
 }
 
 const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -98,12 +101,13 @@ interface PostCheckedData {
 }
 
 @Injectable()
-export class SearchService {
+export class SearchService implements OnModuleDestroy {
   private readonly hlNonce = crypto.randomBytes(6).toString("hex");
   private readonly openSentinel: string;
   private readonly closeSentinel: string;
   private clientPromise: Promise<{
     client: MeiliHttpClient;
+    legacyFetchClient: MeiliHttpClient;
     searchKey: string;
     searchKeyUid: string | null;
     indexUid: string;
@@ -120,8 +124,22 @@ export class SearchService {
     this.closeSentinel = `__NH_HL_C_${this.hlNonce}__`;
   }
 
+  async onModuleDestroy(): Promise<void> {
+    if (!this.clientPromise) return;
+    const promise = this.clientPromise;
+    this.clientPromise = null;
+    try {
+      const runtime = await promise;
+      runtime.client.close();
+      runtime.legacyFetchClient.close();
+    } catch {
+      // Bỏ qua nếu quá trình khởi tạo runtime chưa hoàn tất trước khi shutdown
+    }
+  }
+
   private getMeiliRuntime(): Promise<{
     client: MeiliHttpClient;
+    legacyFetchClient: MeiliHttpClient;
     searchKey: string;
     searchKeyUid: string | null;
     indexUid: string;
@@ -131,6 +149,11 @@ export class SearchService {
         if (this.meiliOverride) {
           return {
             client: new MeiliHttpClient(this.meiliOverride.host, this.meiliOverride.searchKey),
+            legacyFetchClient: new MeiliHttpClient(
+              this.meiliOverride.host,
+              this.meiliOverride.searchKey,
+              { useFetch: true },
+            ),
             searchKey: this.meiliOverride.searchKey,
             searchKeyUid: this.meiliOverride.searchKeyUid ?? null,
             indexUid: this.meiliOverride.indexUid ?? MEILI_SEARCH_INDEX_UID,
@@ -139,6 +162,9 @@ export class SearchService {
         const resolved = await resolveApiMeiliSearchAuth();
         return {
           client: new MeiliHttpClient(resolved.host, resolved.searchKey),
+          legacyFetchClient: new MeiliHttpClient(resolved.host, resolved.searchKey, {
+            useFetch: true,
+          }),
           searchKey: resolved.searchKey,
           searchKeyUid: resolved.searchKeyUid,
           indexUid: MEILI_SEARCH_INDEX_UID,
@@ -820,7 +846,7 @@ export class SearchService {
     // nếu khớp trên trường *_folded (không dấu) khiến sentinel rỗng, chạy buildFoldedAwareHighlight để đánh dấu từ có dấu tương ứng!
     let titleHl =
       hit._formatted?.title && verified.liveTitle === hit.title
-        ? parseSentinelHighlight(hit._formatted.title, this.openSentinel, this.closeSentinel)
+        ? parseSentinelHighlight(hit._formatted.title, this.openSentinel, this.closeSentinel, 160)
         : { segments: [], safeHtml: "" };
     if (!titleHl.segments.some((s) => s.match)) {
       titleHl = buildFoldedAwareHighlight(authoritativeTitle, cleanQuery, 160);
@@ -829,7 +855,7 @@ export class SearchService {
     let snippetHl =
       hit._formatted?.content &&
       (verified.liveContent === null || verified.liveContent === hit.content)
-        ? parseSentinelHighlight(hit._formatted.content, this.openSentinel, this.closeSentinel)
+        ? parseSentinelHighlight(hit._formatted.content, this.openSentinel, this.closeSentinel, 220)
         : { segments: [], safeHtml: "" };
     if (!snippetHl.segments.some((s) => s.match)) {
       snippetHl = buildFoldedAwareHighlight(
@@ -889,6 +915,7 @@ export class SearchService {
     cursor?: string;
     sqlMode?: SearchSqlExecutionMode;
     batchMode?: SearchBatchMode;
+    meiliMode?: SearchMeiliMode;
     onTiming?: (timing: SearchPhaseTiming) => void;
     skipRateLimit?: boolean;
   }): Promise<SearchResponseDto> {
@@ -947,6 +974,9 @@ export class SearchService {
       const meiliRuntime = await this.getMeiliRuntime();
       const sqlMode = params.sqlMode ?? "optimized";
       const batchMode: SearchBatchMode = params.batchMode ?? "adaptive";
+      const meiliMode: SearchMeiliMode = params.meiliMode ?? "optimized_nodelay_slim";
+      const activeMeiliClient =
+        meiliMode === "legacy_fetch_crop" ? meiliRuntime.legacyFetchClient : meiliRuntime.client;
 
       const executeSearchPipeline = async (
         readScopes: () => Promise<{ role: WorkspaceRole; scopes: string[] } | null>,
@@ -973,6 +1003,7 @@ export class SearchService {
             rounds: 0,
             rawHitsCount: 0,
             batchMode,
+            meiliMode,
           });
           return { items: [], nextCursor: null, hasMore: false };
         }
@@ -1017,17 +1048,26 @@ export class SearchService {
                 : Math.min(60, Math.max(limit * 2, 24));
 
           const tMeiliStart = performance.now();
-          const rawRes = await meiliRuntime.client.search(
+          const rawRes = await activeMeiliClient.search(
             {
               q: qForMeili,
               filter: filterExpr,
               offset: rawOffset,
               limit: batchSize,
-              attributesToHighlight: ["title", "content"],
-              highlightPreTag: this.openSentinel,
-              highlightPostTag: this.closeSentinel,
-              attributesToCrop: ["content"],
-              cropLength: 36,
+              ...(meiliMode === "legacy_fetch_crop"
+                ? {
+                    attributesToHighlight: ["title", "content"],
+                    highlightPreTag: this.openSentinel,
+                    highlightPostTag: this.closeSentinel,
+                    attributesToCrop: ["content"],
+                    cropLength: 36,
+                  }
+                : {
+                    attributesToRetrieve: ["id", "entity_id", "kind", "title", "content"],
+                    attributesToHighlight: ["title", "content"],
+                    highlightPreTag: this.openSentinel,
+                    highlightPostTag: this.closeSentinel,
+                  }),
             },
             {
               indexUid: meiliRuntime.indexUid,
@@ -1110,6 +1150,7 @@ export class SearchService {
           rounds: roundsExecuted,
           rawHitsCount,
           batchMode,
+          meiliMode,
         });
 
         return {

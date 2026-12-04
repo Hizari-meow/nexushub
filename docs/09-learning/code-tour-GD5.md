@@ -13,7 +13,7 @@ GĐ5 chọn mô hình **Hybrid Fail-Closed (`Meilisearch v1.12` + Hậu kiểm L
 ```mermaid
 flowchart LR
   Write["API Transaction<br/>(Tin nhắn / Kênh / Tài liệu /<br/>Wiki Page / Thành viên)"] -->|"Cùng Tx nghiệp vụ<br/>Ghi search_outbox_events +<br/>pg_notify / outbox:wakeup"| Outbox[("search_outbox_events")]
-  Outbox -->|"Worker poll 120 ms / lô 50<br/>FOR UPDATE SKIP LOCKED<br/>(search_indexer_user + SAVEPOINT)"| Loader["applyVersionedSearchEvent<br/>Kiểm tra deleted_at, DRAFT, ARCHIVED<br/>+ watermark search_index_state"]
+  Outbox -->|"Worker poll 120 ms / lô 100<br/>FOR UPDATE SKIP LOCKED<br/>(search_indexer_user + SAVEPOINT)"| Loader["applyVersionedSearchEvent<br/>Kiểm tra deleted_at, DRAFT, ARCHIVED<br/>+ watermark search_index_state"]
   Loader -->|"deleted_at != null hoặc<br/>DRAFT / ARCHIVED"| DeleteMeili["Meili DELETE document<br/>(MEILI_INDEXER_KEY)"]
   Loader -->|"Còn sống & PUBLISHED<br/>(gán *_folded + acl_tokens)"| UpsertMeili["Meili UPSERT document<br/>(MEILI_INDEXER_KEY)"]
 ```
@@ -40,7 +40,7 @@ sequenceDiagram
   API->>PG: Tx2: postCheckHitsTx (kiểm ACTIVE lại + deleted_at IS NULL + LIVE ACL/DRAFT/ARCHIVED)
   alt PostgreSQL lỗi / gián đoạn
     PG--xAPI: Lỗi DB
-    API-->>User: HTTP 503 SEARCH_VERIFICATION_UNAVAILABLE (Fail-Closed, 0 kết quả rò rỉ)
+    API-->>User: HTTP 503 SERVICE_UNAVAILABLE (Fail-Closed, 0 kết quả rò rỉ)
   else PostgreSQL xác minh xong
     PG-->>API: Chỉ trả verified hits + tiêu đề/nội dung sống
     API->>API: formatVerifiedHit (escape XSS + parse sentinel / buildFoldedAwareHighlight)
@@ -72,12 +72,12 @@ sequenceDiagram
 
 5. **Worker Outbox Indexer Quyền Tối thiểu & Chống Ghi đè Sự kiện Cũ ([search-indexer.ts](../../apps/worker/src/search-indexer.ts) — `applyVersionedSearchEvent` & `processSearchOutboxBatch`):**
    - Kết nối bằng role `search_indexer_user` dưới `FORCE RLS` (không có quyền đọc `password_hash`, `failed_login_attempts`, `locked_until` của bảng `users`).
-   - Trước khi ghi đè chỉ mục, kiểm tra bảng `search_index_state` theo `version`: nếu đã có bản mới hơn (`last_indexed_version >= event.version`) thì bỏ qua; nếu `deleted_at IS NOT NULL` hoặc `DRAFT`/`ARCHIVED` thì gửi lệnh xoá tài liệu khỏi Meilisearch và lưu watermark tombstone `is_deleted = TRUE` để sự kiện cũ tới muộn không thể "hồi sinh" dữ liệu đã xoá.
+   - Trước khi ghi đè chỉ mục, kiểm tra bảng `search_index_state` theo `version`: nếu đã có bản mới hơn (`last_version >= event.version`) thì bỏ qua; nếu `deleted_at IS NOT NULL` hoặc `DRAFT`/`ARCHIVED` thì gửi lệnh xoá tài liệu khỏi Meilisearch và lưu watermark tombstone `is_deleted = TRUE` để sự kiện cũ tới muộn không thể "hồi sinh" dữ liệu đã xoá.
    - `processSearchOutboxBatch` dùng `SAVEPOINT sp_search_evt` trên **chính `claimClient` đang giữ khoá `FOR UPDATE`** (sửa deadlock khi chạy song song `DELETE workspaces`).
 
 6. **Tái Lập Chỉ mục & Kiểm tra Nhất quán Dữ liệu ([search-indexer.ts](../../apps/worker/src/search-indexer.ts) — `reindexSearchFromPostgres` & `checkSearchIndexConsistency`):**
    - Dùng truy vấn gộp theo lô hằng số trên toàn workspace (`collectCanonicalWorkspaceSearchDocs`) + ghi từng lô `5.000` tài liệu vào Meilisearch để tránh N+1.
-   - Cho phép vận hành đối khớp `PG` vs `Meilisearch` (`missingInMeili`, `extraInMeili`, `aclMismatch`, `contentMismatch`) qua `pnpm search:check-consistency` và tự chữa lành idempotent qua `pnpm search:reindex`.
+   - Cho phép vận hành đối khớp tập ID (`id`, `workspace_id`, `kind`) giữa `PG` vs `Meilisearch` (`missingInMeiliIds`, `unexpectedInMeiliIds`) qua `pnpm search:check-consistency` và tự chữa lành idempotent qua `pnpm search:reindex` (còn tính đúng đắn ACL và nội dung sống luôn do `postCheckHitsTx` cưỡng chế tại thời điểm truy vấn).
 
 7. **Tìm kiếm Tiếng Việt & Chống XSS Đầu ra Độc lập ([search-utils.ts](../../packages/shared/src/search-utils.ts) & [global-search-modal.tsx](../../apps/web/src/components/global-search-modal.tsx)):**
    - `foldVietnameseSearchText` chuẩn hoá NFD, thay **`đ -> d, Đ -> D`**, hạ chữ thường và gộp khoảng trắng cho cả 2 cột chỉ mục `title_folded` / `content_folded` và chuỗi `qForMeili`.
@@ -93,7 +93,7 @@ sequenceDiagram
    - *Đáp án:* Nếu nội suy chuỗi `q` hoặc tham số query trực tiếp vào `filter` của Meilisearch (ví dụ `acl_tokens = "${userInput}"`), kẻ tấn công có thể chèn dấu ngoặc kép/toán tử `") OR (workspace_id != "..."` để vượt filter lọc theo kênh hoặc rò dữ liệu tenant khác (filter injection). Vì vậy `buildServerEnforcedFilter` chỉ nhận `workspaceId` đã khớp `UUID`, `typeFilter` qua Zod enum, và danh sách `acl_tokens` truy vấn từ PG qua `STRICT_ACL_TOKEN_RE`.
 3. **Vì sao phải tách 3 khóa `MEILI_MASTER_KEY`, `MEILI_INDEXER_KEY`, `MEILI_SEARCH_KEY` và thêm Workspace Tenant Token HS256 — và ranh giới mà chúng KHÔNG bảo vệ là gì?**
    - *Đáp án:* Phân tách 3 khóa áp dụng nguyên tắc tối thiểu đặc quyền theo **thao tác**: `MEILI_SEARCH_KEY` cấp cho `api` bị Meilisearch chặn ghi/xóa index và chặn tạo khóa (`actions: ["search"]`); `MEILI_INDEXER_KEY` của `worker` bị chặn quản trị `/keys`; chỉ `MEILI_MASTER_KEY` trong bước `meili-init` một lần mới tạo được khóa mới. Tenant Token HS256 (`ttlSeconds = 60`) khóa cứng `workspace_id` trong token gửi sang Meilisearch như một lớp ràng buộc bổ sung chống lỗi code gửi nhầm hoặc client giả mạo filter workspace khác.
-   - **Giới hạn quan trọng (KHÔNG bảo vệ được):** (1) **Nếu bản thân container `api` bị chiếm quyền (RCE / lộ env hoặc RAM)**, kẻ tấn công **vẫn đọc được toàn bộ chỉ mục của mọi workspace**, vì chính `api` đang nắm giữ cả `MEILI_SEARCH_KEY` lẫn `MEILI_SEARCH_KEY_UID` (có thể gọi search trực tiếp bằng `MEILI_SEARCH_KEY` không lọc workspace hoặc tự ký Tenant Token cho bất kỳ `workspace_id` nào); (2) **Meilisearch lưu toàn bộ văn bản đã lập chỉ mục ở dạng văn bản thuần (plaintext) trong LMDB trên volume đĩa** (`/meili_data`), nên nếu đĩa/volume host bị đọc trực tiếp thì Tenant Token không bảo vệ được — bắt buộc phải phân quyền thư mục `chmod 700`, mã hóa đĩa/volume và khóa mạng `internal: true` (chi tiết tại [search-threat-model.md](../06-security/search-threat-model.md)).
+   - **Giới hạn quan trọng (KHÔNG bảo vệ được):** (1) **Nếu bản thân container `api` bị chiếm quyền (RCE / lộ env hoặc RAM)**, kẻ tấn công **vẫn đọc được toàn bộ chỉ mục của mọi workspace**, vì chính `api` đang nắm giữ cả `MEILI_SEARCH_KEY` lẫn `MEILI_SEARCH_KEY_UID` (có thể gọi search trực tiếp bằng `MEILI_SEARCH_KEY` không lọc workspace hoặc tự ký Tenant Token cho bất kỳ `workspace_id` nào); (2) **Meilisearch lưu toàn bộ văn bản đã lập chỉ mục ở dạng văn bản thuần (plaintext) trong LMDB trên volume đĩa** (`/meili_data`), nên nếu đĩa/volume host bị đọc trực tiếp thì Tenant Token không bảo vệ được — bắt buộc phải phân quyền thư mục `chmod 700`, mã hóa đĩa/volume và khóa mạng `internal: true` (chi tiết tại [search-threat-model.md](../06-security/search-threat-model.md)). Tương tự về các đánh đổi giới hạn thời gian ở tầng xác thực (cửa sổ ân hạn `3.000 ms` khi xoay Refresh Token — cấp các `accessToken` 15 phút gắn phiên kế nhiệm trong `<= 3 s` với `cookies: null`), xem thêm `RSK-040` tại [risk-register.md](../08-project/risk-register.md) và [code-tour-GD2b.md §2](./code-tour-GD2b.md).
 4. **Cơ chế chống "hồi sinh dữ liệu đã xoá" (`zombie document`) khi Worker xử lý sự kiện Outbox đến lệch thứ tự hoạt động như thế nào?**
    - *Đáp án:* Bảng `search_index_state` lưu `(workspace_id, entity_type, entity_id, last_indexed_version, is_deleted)`. Khi `applyVersionedSearchEvent` chạy, nó so sánh `event.version` với `last_indexed_version`: nếu đã có bản mới hơn (hoặc `is_deleted = TRUE` đã xoá ở tombstone phiên bản `>=`), sự kiện cũ bị bỏ qua không bao giờ ghi ngược vào Meilisearch.
 5. **Tại sao `search_indexer_user` không dùng role `app_rls_user` hay superuser, và được giới hạn quyền ở tầng SQL ra sao?**

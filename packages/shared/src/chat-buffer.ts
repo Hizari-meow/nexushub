@@ -107,12 +107,41 @@ function applyReactionToItem(
 }
 
 /**
+ * Giới hạn mặc định số tin nhắn giữ trong RAM cho mỗi kênh (`RSK-026`):
+ * đủ cho lịch sử vừa mở + live streaming dài mà không phình DOM/Map vô hạn.
+ */
+export const DEFAULT_MAX_BUFFER_MESSAGES = 500;
+
+/**
+ * Trần cứng khi người dùng chủ động bấm "Tải thêm tin cũ" (`handleLoadOlder`):
+ * cho phép mở rộng cửa sổ tạm thời nhưng vẫn chặn tăng bộ nhớ tuyến tính vô hạn.
+ */
+export const MAX_EXPANDED_BUFFER_MESSAGES = 2_000;
+
+export interface ChannelBufferStats {
+  size: number;
+  windowLimit: number;
+  evictedFloorSeq: number;
+  evictedCount: number;
+  pendingMutationKeys: number;
+  deletedSeqCount: number;
+  editVersionCount: number;
+  reactionVersionCount: number;
+}
+
+/**
  * Bộ đệm sắp xếp & khử trùng tin nhắn phía client theo `seq` (ADR-0006 §3.2 & GĐ3b/GĐ3c):
  * - Khử trùng theo `seq` dù server/gateway gửi lặp lại.
  * - Sắp xếp tăng dần theo `seq` kể cả khi các frame đến lệch thứ tự.
  * - Phát hiện lỗ hổng `seq` để kích hoạt bù `afterSeq`.
  * - Đảm bảo thứ tự đơn điệu cho edit (`editVersion`), deleted luôn thắng edit, và reaction (`reactionVersion` theo `(seq, userId, emoji)`).
+ * - Giới hạn cửa sổ bộ nhớ trượt (`DEFAULT_MAX_BUFFER_MESSAGES` / `MAX_EXPANDED_BUFFER_MESSAGES`) và xả Map/Set phụ cho `seq <= evictedFloorSeq` (`RSK-026`).
  */
+export interface PrependHistoryResult {
+  retainedOlder: boolean;
+  cappedAtMax: boolean;
+}
+
 export class ChannelReorderBuffer {
   private readonly bySeq = new Map<number, ChatMessageItem>();
   private readonly pendingMutations = new Map<
@@ -124,6 +153,19 @@ export class ChannelReorderBuffer {
   private readonly reactionKeyVersions = new Map<string, number>();
   private ordered: ChatMessageItem[] = [];
   private maxObservedSeq = 0;
+  private windowLimit: number;
+  private evictedFloorSeq = 0;
+  private evictedCount = 0;
+
+  constructor(maxMessages: number = DEFAULT_MAX_BUFFER_MESSAGES) {
+    if (
+      maxMessages !== Number.POSITIVE_INFINITY &&
+      (!Number.isInteger(maxMessages) || maxMessages < 1)
+    ) {
+      throw new Error(`Invalid maxMessages for ChannelReorderBuffer: ${maxMessages}`);
+    }
+    this.windowLimit = maxMessages;
+  }
 
   private applyWithPending(raw: ChatMessageItem): ChatMessageItem {
     let updated = raw;
@@ -187,6 +229,7 @@ export class ChannelReorderBuffer {
 
   seed(messages: ChatMessageItem[]): void {
     for (const raw of messages) {
+      if (!Number.isInteger(raw.seq) || raw.seq < 0 || raw.seq <= this.evictedFloorSeq) continue;
       const msg = this.applyWithPending(raw);
       const existing = this.bySeq.get(msg.seq);
       this.bySeq.set(msg.seq, existing ? this.mergeIncoming(existing, msg) : msg);
@@ -197,7 +240,60 @@ export class ChannelReorderBuffer {
     this.rebuildOrdered();
   }
 
+  /**
+   * Nạp lịch sử cũ hơn khi người dùng chủ động bấm "Tải thêm tin cũ":
+   * mở rộng cửa sổ tối đa tới `MAX_EXPANDED_BUFFER_MESSAGES` và xả tiếp phần vượt trần nếu chạm ngưỡng.
+   */
+  prependHistory(messages: ChatMessageItem[]): PrependHistoryResult {
+    const valid = messages.filter((raw) => Number.isInteger(raw.seq) && raw.seq >= 0);
+    const alreadyCapped =
+      this.windowLimit !== Number.POSITIVE_INFINITY &&
+      this.ordered.length >= MAX_EXPANDED_BUFFER_MESSAGES;
+    if (valid.length === 0) {
+      return { retainedOlder: false, cappedAtMax: alreadyCapped && this.evictedFloorSeq > 0 };
+    }
+    if (alreadyCapped) {
+      return { retainedOlder: false, cappedAtMax: true };
+    }
+
+    if (this.windowLimit !== Number.POSITIVE_INFINITY) {
+      const target = Math.min(
+        MAX_EXPANDED_BUFFER_MESSAGES,
+        Math.max(this.windowLimit, this.ordered.length + valid.length),
+      );
+      this.windowLimit = Math.max(this.windowLimit, target);
+    }
+
+    let minBatchSeq = Number.POSITIVE_INFINITY;
+    for (const raw of valid) {
+      if (raw.seq < minBatchSeq) minBatchSeq = raw.seq;
+    }
+    if (Number.isFinite(minBatchSeq) && minBatchSeq <= this.evictedFloorSeq) {
+      this.evictedFloorSeq = Math.max(0, minBatchSeq - 1);
+    }
+
+    for (const raw of valid) {
+      const msg = this.applyWithPending(raw);
+      const existing = this.bySeq.get(msg.seq);
+      this.bySeq.set(msg.seq, existing ? this.mergeIncoming(existing, msg) : msg);
+      if (msg.seq > this.maxObservedSeq) {
+        this.maxObservedSeq = msg.seq;
+      }
+    }
+    this.rebuildOrdered();
+
+    const cappedAtMax =
+      this.windowLimit !== Number.POSITIVE_INFINITY &&
+      this.ordered.length >= MAX_EXPANDED_BUFFER_MESSAGES &&
+      this.evictedFloorSeq > 0;
+    const retainedOlder = Number.isFinite(minBatchSeq) && this.getOldestSeq() <= minBatchSeq;
+    return { retainedOlder, cappedAtMax };
+  }
+
   push(raw: ChatMessageItem): ReorderPushResult {
+    if (!Number.isInteger(raw.seq) || raw.seq < 0 || raw.seq <= this.evictedFloorSeq) {
+      return { inserted: false, gapAfterSeq: this.detectGap() };
+    }
     const existing = this.bySeq.get(raw.seq);
     if (existing) {
       const merged = this.mergeIncoming(existing, this.applyWithPending(raw));
@@ -215,6 +311,7 @@ export class ChannelReorderBuffer {
   }
 
   applyEdit(seq: number, content: string, editedAt: string, editVersion?: number): void {
+    if (seq <= this.evictedFloorSeq) return;
     // Tin đã xoá luôn thắng mọi sự kiện sửa đến sau
     if (this.deletedSeqs.has(seq)) return;
 
@@ -236,6 +333,7 @@ export class ChannelReorderBuffer {
   }
 
   applyDelete(seq: number, deletedAt: string): void {
+    if (seq <= this.evictedFloorSeq) return;
     this.deletedSeqs.add(seq);
     const existing = this.bySeq.get(seq);
     if (existing) {
@@ -255,6 +353,7 @@ export class ChannelReorderBuffer {
     added: boolean,
     reactionVersion?: number,
   ): void {
+    if (seq <= this.evictedFloorSeq) return;
     if (this.deletedSeqs.has(seq)) return;
 
     if (typeof reactionVersion === "number") {
@@ -316,6 +415,32 @@ export class ChannelReorderBuffer {
     return this.ordered[this.ordered.length - 1]!.seq;
   }
 
+  getOldestSeq(): number {
+    if (this.ordered.length === 0) return 0;
+    return this.ordered[0]!.seq;
+  }
+
+  getEvictedFloorSeq(): number {
+    return this.evictedFloorSeq;
+  }
+
+  getEvictedCount(): number {
+    return this.evictedCount;
+  }
+
+  getBufferStats(): ChannelBufferStats {
+    return {
+      size: this.ordered.length,
+      windowLimit: this.windowLimit,
+      evictedFloorSeq: this.evictedFloorSeq,
+      evictedCount: this.evictedCount,
+      pendingMutationKeys: this.pendingMutations.size,
+      deletedSeqCount: this.deletedSeqs.size,
+      editVersionCount: this.maxEditVersionBySeq.size,
+      reactionVersionCount: this.reactionKeyVersions.size,
+    };
+  }
+
   getMessages(): ChatMessageItem[] {
     return this.ordered;
   }
@@ -334,5 +459,38 @@ export class ChannelReorderBuffer {
 
   private rebuildOrdered(): void {
     this.ordered = Array.from(this.bySeq.values()).sort((a, b) => a.seq - b.seq);
+    this.evictOverflow();
+  }
+
+  private evictOverflow(): void {
+    if (this.ordered.length <= this.windowLimit) return;
+    const excess = this.ordered.length - this.windowLimit;
+    for (let i = 0; i < excess; i++) {
+      const removed = this.ordered[i]!;
+      this.bySeq.delete(removed.seq);
+      if (removed.seq > this.evictedFloorSeq) {
+        this.evictedFloorSeq = removed.seq;
+      }
+      this.evictedCount += 1;
+    }
+    this.ordered = this.ordered.slice(excess);
+
+    // Xả các Map/Set phụ của mọi seq <= evictedFloorSeq để tránh rò rỉ bộ nhớ theo thời gian
+    for (const seq of this.deletedSeqs) {
+      if (seq <= this.evictedFloorSeq) this.deletedSeqs.delete(seq);
+    }
+    for (const seq of this.maxEditVersionBySeq.keys()) {
+      if (seq <= this.evictedFloorSeq) this.maxEditVersionBySeq.delete(seq);
+    }
+    for (const seq of this.pendingMutations.keys()) {
+      if (seq <= this.evictedFloorSeq) this.pendingMutations.delete(seq);
+    }
+    for (const rKey of this.reactionKeyVersions.keys()) {
+      const sep = rKey.indexOf(":");
+      const seq = Number(sep === -1 ? rKey : rKey.slice(0, sep));
+      if (!Number.isNaN(seq) && seq <= this.evictedFloorSeq) {
+        this.reactionKeyVersions.delete(rKey);
+      }
+    }
   }
 }

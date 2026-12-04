@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { issueIsolatedWorkspaceAccessToken } from "./helpers/api-token";
 
 test("global search E2E: Cmd+K shortcut, Vietnamese unaccented search, XSS-safe <mark> highlights, keyboard navigation, and immediate zero-leak revocation", async ({
   browser,
@@ -118,36 +119,30 @@ test("global search E2E: Cmd+K shortcut, Vietnamese unaccented search, XSS-safe 
     await expect(bobPage.getByTestId("global-search-modal")).toBeVisible();
 
     // 4. Alice thu hồi quyền thành viên của Bob khỏi Workspace -> Bob tìm lại trang/tin công khai trong hộp tìm kiếm KHÔNG còn thấy gì
-    const revokeResult = await alicePage.evaluate(async (wsIdInner) => {
-      const csrfCookie = document.cookie
-        .split("; ")
-        .find((c) => c.startsWith("__Host-nexushub_csrf=") || c.startsWith("nexushub_csrf="));
-      const csrf = csrfCookie ? decodeURIComponent(csrfCookie.split("=").slice(1).join("=")) : "";
-      const refRes = await fetch("/api/v1/auth/refresh", {
-        method: "POST",
-        headers: csrf ? { "X-CSRF-Token": csrf } : {},
-        credentials: "include",
-      });
-      const { accessToken } = (await refRes.json()) as { accessToken: string };
-      const memRes = await fetch(`/api/v1/workspaces/${wsIdInner}/members`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      const { members } = (await memRes.json()) as {
-        members: Array<{ userId?: string; id?: string; displayName: string }>;
-      };
-      const bob = members.find((m) => m.displayName === "Bob Search Member");
-      const bobId = bob?.userId ?? bob?.id;
-      const rev = await fetch(`/api/v1/workspaces/${wsIdInner}/members/${bobId}/revoke`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({}),
-      });
-      return rev.status;
-    }, wsId);
-    expect(revokeResult).toBe(200);
+    const baseOrigin = new URL(alicePage.url()).origin;
+    const aliceApiToken = await issueIsolatedWorkspaceAccessToken({
+      baseOrigin,
+      email: `alice-search-${suffix}@example.com`,
+      password: "alice search strong passphrase",
+      workspaceId: wsId,
+    });
+    const memRes = await fetch(`${baseOrigin}/api/v1/workspaces/${wsId}/members`, {
+      headers: { Authorization: `Bearer ${aliceApiToken}` },
+    });
+    const { members } = (await memRes.json()) as {
+      members: Array<{ userId?: string; id?: string; displayName: string }>;
+    };
+    const bob = members.find((m) => m.displayName === "Bob Search Member");
+    const bobId = bob?.userId ?? bob?.id;
+    const rev = await fetch(`${baseOrigin}/api/v1/workspaces/${wsId}/members/${bobId}/revoke`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${aliceApiToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(rev.status).toBe(200);
 
     await bobPage.getByTestId("global-search-tab-ALL").click();
     await bobPage.getByTestId("global-search-input").fill(uniquePhrase);

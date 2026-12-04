@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { issueIsolatedWorkspaceAccessToken } from "./helpers/api-token";
 
 test("two-browser Wiki E2E: space & tree creation, DRAFT -> PUBLISHED co-edit, stale verify, archive toggle & Guest backlinks ACL isolation", async ({
   browser,
@@ -96,6 +97,7 @@ test("two-browser Wiki E2E: space & tree creation, DRAFT -> PUBLISHED co-edit, s
 
     // 3. Alice tạo Space RESTRICTED chứa trang mật gắn backlink tới Platform Architecture
     await alicePage.goto(`/workspaces/${wsId}/wiki`);
+    await expect(alicePage.getByTestId("wiki-space-tab-Engineering Wiki")).toBeVisible();
     await alicePage.getByTestId("new-wiki-space-name").fill("Executive Secret");
     await alicePage.getByTestId("new-wiki-space-acl").selectOption("RESTRICTED");
     await alicePage.getByTestId("create-wiki-space-btn").click();
@@ -106,67 +108,49 @@ test("two-browser Wiki E2E: space & tree creation, DRAFT -> PUBLISHED co-edit, s
     await alicePage.getByTestId("create-wiki-page-btn").click();
     await expect(alicePage).toHaveURL(new RegExp(`/workspaces/${wsId}/wiki/[0-9a-f-]+$`));
     const secretPageId = alicePage.url().split("/").pop()!;
+    await expect(alicePage.getByTestId("wiki-page-title")).toHaveText("Board Budget Note");
 
-    // Gắn backlink từ Board Budget Note -> Platform Architecture qua API trong trang
-    const linkOk = await alicePage.evaluate(
-      async ({ wsIdInner, sourceId, targetId }) => {
-        const csrfCookie = document.cookie
-          .split("; ")
-          .find((c) => c.startsWith("__Host-nexushub_csrf=") || c.startsWith("nexushub_csrf="));
-        const csrf = csrfCookie ? decodeURIComponent(csrfCookie.split("=").slice(1).join("=")) : "";
-        const refRes = await fetch("/api/v1/auth/refresh", {
-          method: "POST",
-          headers: csrf ? { "X-CSRF-Token": csrf } : {},
-          credentials: "include",
-        });
-        const { accessToken } = (await refRes.json()) as { accessToken: string };
-        const res = await fetch(`/api/v1/workspaces/${wsIdInner}/wiki/pages/${sourceId}/links`, {
-          method: "PUT",
-          headers: {
-            "content-type": "application/json",
-            Authorization: `Bearer ${accessToken}`,
-          },
-          body: JSON.stringify({ targetDocumentIds: [targetId] }),
-        });
-        return res.ok;
+    // Dùng phiên API độc lập (không chạm cookie refresh tab Chromium) để gắn backlink & tạo Guest invite
+    const baseOrigin = new URL(wsUrl).origin;
+    const aliceApiToken = await issueIsolatedWorkspaceAccessToken({
+      baseOrigin,
+      email: `alice-wiki-${suffix}@example.com`,
+      password: "alice wiki strong passphrase",
+      workspaceId: wsId,
+    });
+
+    // Gắn backlink từ Board Budget Note -> Platform Architecture qua API
+    const linkRes = await fetch(
+      `${baseOrigin}/api/v1/workspaces/${wsId}/wiki/pages/${secretPageId}/links`,
+      {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          Authorization: `Bearer ${aliceApiToken}`,
+        },
+        body: JSON.stringify({ targetDocumentIds: [publicPageId] }),
       },
-      { wsIdInner: wsId, sourceId: secretPageId, targetId: publicPageId },
     );
-    expect(linkOk).toBe(true);
+    expect(linkRes.ok).toBe(true);
 
     // Owner Alice thấy Backlinks (1)
     await alicePage.goto(`/workspaces/${wsId}/wiki/${publicPageId}`);
     await expect(alicePage.getByTestId("wiki-backlinks-list")).toContainText("Board Budget Note");
 
     // 4. Mời Guest chỉ được xem trang Platform Architecture -> Guest KHÔNG thấy Board Budget Note trong Backlinks (0)
-    const guestInvite = await alicePage.evaluate(
-      async ({ wsIdInner, docIdInner }) => {
-        const csrfCookie = document.cookie
-          .split("; ")
-          .find((c) => c.startsWith("__Host-nexushub_csrf=") || c.startsWith("nexushub_csrf="));
-        const csrf = csrfCookie ? decodeURIComponent(csrfCookie.split("=").slice(1).join("=")) : "";
-        const refRes = await fetch("/api/v1/auth/refresh", {
-          method: "POST",
-          headers: csrf ? { "X-CSRF-Token": csrf } : {},
-          credentials: "include",
-        });
-        const { accessToken } = (await refRes.json()) as { accessToken: string };
-        const invRes = await fetch(`/api/v1/workspaces/${wsIdInner}/invites`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            Authorization: `Bearer ${accessToken}`,
-          },
-          body: JSON.stringify({
-            role: "GUEST",
-            scopedResourceGrants: { channelIds: [], docIds: [docIdInner], wikiSpaceIds: [] },
-          }),
-        });
-        const invData = (await invRes.json()) as { token?: string };
-        return { ok: invRes.ok, status: invRes.status, token: invData.token ?? "" };
+    const invRes = await fetch(`${baseOrigin}/api/v1/workspaces/${wsId}/invites`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${aliceApiToken}`,
       },
-      { wsIdInner: wsId, docIdInner: publicPageId },
-    );
+      body: JSON.stringify({
+        role: "GUEST",
+        scopedResourceGrants: { channelIds: [], docIds: [publicPageId], wikiSpaceIds: [] },
+      }),
+    });
+    const invData = (await invRes.json()) as { token?: string };
+    const guestInvite = { ok: invRes.ok, status: invRes.status, token: invData.token ?? "" };
     expect(guestInvite.ok).toBe(true);
     const guestToken = guestInvite.token;
 

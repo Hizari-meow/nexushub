@@ -112,13 +112,14 @@ export default function WikiPageDetailView() {
       );
       const others = tree.pages.filter((p) => p.id !== pageId);
       setSiblings(others);
-      if (!linkTargetId && others[0]) {
-        setLinkTargetId(others[0].id);
+      if (others[0]) {
+        const firstOtherId = others[0].id;
+        setLinkTargetId((prev) => prev || firstOtherId);
       }
     } catch {
       // ignore if guest
     }
-  }, [linkTargetId, pageId, workspaceId]);
+  }, [pageId, workspaceId]);
 
   useEffect(() => {
     let active = true;

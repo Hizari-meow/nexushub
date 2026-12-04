@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { execFile } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
@@ -1388,5 +1390,172 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     );
     const parsedCheck = JSON.parse(checkCliOut.stdout.trim()) as { ok: boolean };
     expect(parsedCheck.ok).toBe(true);
+  });
+
+  it("verifies SHA-256 lock and evaluates the separate 36-query frozen Vietnamese dataset (without tuning)", async () => {
+    const EXPECTED_FROZEN_SHA256 =
+      "6e821a63045bbf8b15490363dd6da47748a171bec4530391f869f2716bd9fb5a";
+    const fixturePath = path.resolve(process.cwd(), "tests/fixtures/vn-frozen-queries.json");
+    const rawBytes = await fs.readFile(fixturePath);
+    const actualSha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+    expect(actualSha256).toBe(EXPECTED_FROZEN_SHA256);
+
+    const frozenData = JSON.parse(rawBytes.toString("utf8")) as {
+      corpus: Array<{
+        key: string;
+        kind: "MESSAGE" | "WIKI_PAGE" | "DOC";
+        title: string;
+        content: string;
+      }>;
+      queries: Array<{
+        id: string;
+        group: string;
+        query: string;
+        expectedDocKey: string;
+      }>;
+    };
+    expect(frozenData.queries.length).toBeGreaterThanOrEqual(30);
+
+    const frzOwner = await registerUser("vn-frozen-owner@example.com", "Giám Định Độc Lập");
+    const frzWsRes = await apiJson<{ workspace: { id: string }; accessToken: string }>(
+      frzOwner.preauthJwt,
+      "POST",
+      "/api/v1/workspaces",
+      { name: "Frozen VN Evaluation WS" },
+    );
+    const frzWsId = frzWsRes.data.workspace.id;
+    const frzOwnerJwt = frzWsRes.data.accessToken;
+
+    const frzChList = await apiJson<{ channels: Array<{ id: string; name: string }> }>(
+      frzOwnerJwt,
+      "GET",
+      `/api/v1/workspaces/${frzWsId}/channels`,
+    );
+    const frzGeneralId = frzChList.data.channels[0]!.id;
+    const frzSpace = (
+      await apiJson<{ id: string }>(
+        frzOwnerJwt,
+        "POST",
+        `/api/v1/workspaces/${frzWsId}/wiki/spaces`,
+        {
+          name: "Kho Đóng Băng Tiếng Việt",
+          aclMode: "WORKSPACE",
+          verifyIntervalDays: 30,
+        },
+      )
+    ).data;
+
+    const keyToEntityId = new Map<string, string>();
+    for (const doc of frozenData.corpus) {
+      if (doc.kind === "MESSAGE") {
+        const msgRes = await apiJson<{ messageId: string }>(
+          frzOwnerJwt,
+          "POST",
+          `/api/v1/workspaces/${frzWsId}/channels/${frzGeneralId}/messages`,
+          {
+            content: `[${doc.title}] ${doc.content}`,
+            clientMessageId: crypto.randomUUID(),
+          },
+        );
+        expect(msgRes.status).toBe(201);
+        keyToEntityId.set(doc.key, msgRes.data.messageId);
+      } else if (doc.kind === "WIKI_PAGE") {
+        const p = (
+          await apiJson<{ id: string }>(
+            frzOwnerJwt,
+            "POST",
+            `/api/v1/workspaces/${frzWsId}/wiki/pages`,
+            {
+              spaceId: frzSpace.id,
+              title: doc.title,
+              status: "PUBLISHED",
+            },
+          )
+        ).data;
+        const blob = encodeYjsParagraph(doc.content);
+        await withTenantTx(pgEnv.appPool, frzWsId, async ({ client }) => {
+          await client.query(
+            `INSERT INTO doc_yjs_updates (workspace_id, document_id, update_blob, created_by)
+             VALUES ($1, $2, $3, $4)`,
+            [frzWsId, p.id, blob, frzOwner.userId],
+          );
+        });
+        keyToEntityId.set(doc.key, p.id);
+      } else {
+        const d = (
+          await apiJson<{ id: string }>(frzOwnerJwt, "POST", `/api/v1/workspaces/${frzWsId}/docs`, {
+            title: doc.title,
+            aclMode: "WORKSPACE",
+            defaultRole: "VIEWER",
+          })
+        ).data;
+        const blob = encodeYjsParagraph(doc.content);
+        await withTenantTx(pgEnv.appPool, frzWsId, async ({ client }) => {
+          await client.query(
+            `INSERT INTO doc_yjs_updates (workspace_id, document_id, update_blob, created_by)
+             VALUES ($1, $2, $3, $4)`,
+            [frzWsId, d.id, blob, frzOwner.userId],
+          );
+        });
+        keyToEntityId.set(doc.key, d.id);
+      }
+    }
+
+    await drainAllSearchEvents();
+
+    const byGroup: Record<string, { total: number; passedTop10: number; passedTop1: number }> = {};
+    const failures: Array<{
+      id: string;
+      group: string;
+      query: string;
+      expectedDocKey: string;
+      returnedCount: number;
+      topReturnedTitle: string | null;
+    }> = [];
+
+    for (const q of frozenData.queries) {
+      const expectedEntityId = keyToEntityId.get(q.expectedDocKey)!;
+      const res = await apiJson<SearchResponseDto>(
+        frzOwnerJwt,
+        "GET",
+        `/api/v1/workspaces/${frzWsId}/search?q=${encodeURIComponent(q.query)}&limit=10`,
+      );
+      expect(res.status).toBe(200);
+
+      if (!byGroup[q.group]) {
+        byGroup[q.group] = { total: 0, passedTop10: 0, passedTop1: 0 };
+      }
+      const g = byGroup[q.group]!;
+      g.total += 1;
+
+      const idx = res.data.items.findIndex((item) => item.entityId === expectedEntityId);
+      if (idx !== -1) {
+        g.passedTop10 += 1;
+        if (idx === 0) g.passedTop1 += 1;
+      } else {
+        failures.push({
+          id: q.id,
+          group: q.group,
+          query: q.query,
+          expectedDocKey: q.expectedDocKey,
+          returnedCount: res.data.items.length,
+          topReturnedTitle: res.data.items[0]?.title ?? null,
+        });
+      }
+    }
+
+    const totalPassed = Object.values(byGroup).reduce((acc, g) => acc + g.passedTop10, 0);
+    console.info(
+      JSON.stringify({
+        frozenVnSha256: actualSha256,
+        totalQueries: frozenData.queries.length,
+        totalPassedTop10: totalPassed,
+        byGroup,
+        failures,
+      }),
+    );
+
+    expect(frozenData.queries.length).toBe(36);
+    expect(byGroup.accented_exact?.passedTop10 ?? 0).toBeGreaterThanOrEqual(4);
   });
 });

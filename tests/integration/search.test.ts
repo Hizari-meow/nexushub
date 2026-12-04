@@ -1813,4 +1813,92 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     expect(frozenData.queries.length).toBe(36);
     expect(byGroup.accented_exact?.passedTop10 ?? 0).toBeGreaterThanOrEqual(4);
   });
+
+  it("partitions pending search_outbox_events across 2 sharded workers while preserving per-entity ordering", async () => {
+    const token = `shard2_${Date.now()}`;
+    const chIds: string[] = [];
+    for (let c = 0; c < 2; c++) {
+      const chRes = await apiJson<{ id: string }>(
+        ownerAJwt,
+        "POST",
+        `/api/v1/workspaces/${wsAId}/channels`,
+        { name: `shard-ch-${c}-${Date.now()}`, type: "PUBLIC" },
+      );
+      expect(chRes.status).toBe(201);
+      chIds.push(chRes.data.id);
+    }
+    await drainAllSearchEvents();
+
+    // Tạm dừng loop nền để gom đúng batch kiểm chứng 2 worker song song
+    indexerLoop.setPaused(true);
+    await indexerLoop.waitForIdle();
+
+    const msgIds: string[] = [];
+    try {
+      for (let i = 0; i < 12; i++) {
+        const chId = chIds[i % chIds.length]!;
+        const created = await apiJson<{ messageId: string }>(
+          ownerAJwt,
+          "POST",
+          `/api/v1/workspaces/${wsAId}/channels/${chId}/messages`,
+          {
+            content: `Initial ${token} item ${i}`,
+            clientMessageId: crypto.randomUUID(),
+          },
+        );
+        expect(created.status).toBe(201);
+        msgIds.push(created.data.messageId);
+
+        // Chỉnh sửa cùng đối tượng để tạo >= 2 event cùng entity_id liên tiếp
+        const patched = await apiJson(
+          ownerAJwt,
+          "PATCH",
+          `/api/v1/workspaces/${wsAId}/channels/${chId}/messages/${created.data.messageId}`,
+          { content: `Updated ${token} item ${i}` },
+        );
+        expect(patched.status).toBe(200);
+      }
+
+      let claimedShard0 = 0;
+      let claimedShard1 = 0;
+      const drainShard = async (workerIndex: 0 | 1) => {
+        let loops = 0;
+        while (loops < 20) {
+          loops += 1;
+          const processed = await processSearchOutboxBatch({
+            searchIndexerPool: pgEnv.searchIndexerPool,
+            meiliClient: indexerClient,
+            batchSize: 100,
+            workerCount: 2,
+            workerIndex,
+            ignoreDebounce: true,
+            waitForMeiliTasks: true,
+            onClaimed: (n) => {
+              if (workerIndex === 0) claimedShard0 += n;
+              else claimedShard1 += n;
+            },
+          });
+          if (processed === 0) break;
+        }
+      };
+
+      await Promise.all([drainShard(0), drainShard(1)]);
+
+      // Không có DLQ / PENDING sót và cả 12 bản ghi giữ đúng phiên bản mới nhất sau khi sửa
+      const backlog = await inspectSearchOutboxBacklog(pgEnv.searchIndexerPool);
+      expect(backlog.pendingCount).toBe(0);
+      expect(backlog.dlqCount).toBe(0);
+      expect(claimedShard0 + claimedShard1).toBeGreaterThanOrEqual(24);
+
+      const searchRes = await apiJson<SearchResponseDto>(
+        ownerAJwt,
+        "GET",
+        `/api/v1/workspaces/${wsAId}/search?q=Updated%20${token}&type=MESSAGE&limit=20`,
+      );
+      expect(searchRes.status).toBe(200);
+      expect(searchRes.data.items).toHaveLength(12);
+    } finally {
+      indexerLoop.setPaused(false);
+    }
+  });
 });

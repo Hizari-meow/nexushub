@@ -10,7 +10,11 @@ import { cleanupExpiredIdempotencyKeys } from "./idempotency-cleanup.js";
 import { startDocCompactionLoop } from "./doc-compactor.js";
 import { startOutboxRelayLoop } from "./outbox-relay.js";
 import { startWikiStaleLoop } from "./wiki-stale.js";
-import { createSearchIndexerPoolFromEnv, startSearchIndexerLoop } from "./search-indexer.js";
+import {
+  createSearchIndexerPoolFromEnv,
+  resolveSearchIndexerShardConfig,
+  startSearchIndexerLoop,
+} from "./search-indexer.js";
 
 assertProductionSecurityConfig("worker");
 
@@ -102,6 +106,7 @@ async function bootstrap(): Promise<void> {
   let searchIndexerLoop: Awaited<ReturnType<typeof startSearchIndexerLoop>> | null = null;
   if (process.env.SEARCH_INDEXER_ENABLED !== "false") {
     try {
+      const shard = resolveSearchIndexerShardConfig();
       const meiliAuth = await resolveWorkerMeiliIndexerAuth();
       const meiliClient = new MeiliHttpClient(meiliAuth.host, meiliAuth.indexerKey);
       searchIndexerLoop = await startSearchIndexerLoop({
@@ -110,8 +115,17 @@ async function bootstrap(): Promise<void> {
         redisSub,
         logger,
         metrics,
+        workerCount: shard.workerCount,
+        workerIndex: shard.workerIndex,
       });
-      logger.info({ meiliHost: meiliAuth.host }, "Search indexer loop started");
+      logger.info(
+        {
+          meiliHost: meiliAuth.host,
+          workerCount: shard.workerCount,
+          workerIndex: shard.workerIndex,
+        },
+        "Search indexer loop started",
+      );
     } catch (err) {
       logger.error({ err }, "Failed to initialize search indexer loop");
       if (process.env.NODE_ENV === "production") {

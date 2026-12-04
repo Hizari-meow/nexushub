@@ -596,10 +596,31 @@ interface SearchOutboxRow {
   retry_count: number;
 }
 
+export function resolveSearchIndexerShardConfig(
+  env: Record<string, string | undefined> = process.env,
+): {
+  workerCount: number;
+  workerIndex: number;
+} {
+  const rawCount = Number(env.SEARCH_INDEX_WORKER_COUNT ?? 1);
+  const rawIndex = Number(env.SEARCH_INDEX_WORKER_INDEX ?? 0);
+  if (!Number.isInteger(rawCount) || rawCount < 1) {
+    throw new Error(`Invalid SEARCH_INDEX_WORKER_COUNT: ${env.SEARCH_INDEX_WORKER_COUNT}`);
+  }
+  if (!Number.isInteger(rawIndex) || rawIndex < 0 || rawIndex >= rawCount) {
+    throw new Error(
+      `Invalid SEARCH_INDEX_WORKER_INDEX=${env.SEARCH_INDEX_WORKER_INDEX} for workerCount=${rawCount}`,
+    );
+  }
+  return { workerCount: rawCount, workerIndex: rawIndex };
+}
+
 export async function processSearchOutboxBatch(params: {
   searchIndexerPool: Pool;
   meiliClient: MeiliHttpClient;
   batchSize?: number;
+  workerCount?: number;
+  workerIndex?: number;
   ignoreDebounce?: boolean;
   indexUid?: string;
   waitForMeiliTasks?: boolean;
@@ -607,6 +628,14 @@ export async function processSearchOutboxBatch(params: {
   onClaimed?: (claimedCount: number) => void;
 }): Promise<number> {
   const batchSize = params.batchSize ?? 100;
+  const workerCount = params.workerCount ?? 1;
+  const workerIndex = params.workerIndex ?? 0;
+  if (!Number.isInteger(workerCount) || workerCount < 1) {
+    throw new Error(`Invalid workerCount: ${workerCount}`);
+  }
+  if (!Number.isInteger(workerIndex) || workerIndex < 0 || workerIndex >= workerCount) {
+    throw new Error(`Invalid workerIndex=${workerIndex} for workerCount=${workerCount}`);
+  }
   const indexUid = params.indexUid ?? MEILI_SEARCH_INDEX_UID;
   const waitTasks = params.waitForMeiliTasks ?? true;
   const useBatch = params.useBatchMeili ?? true;
@@ -620,10 +649,14 @@ export async function processSearchOutboxBatch(params: {
       `SELECT id::text AS id, workspace_id, entity_type, entity_id, op, entity_version::text AS entity_version, retry_count
        FROM search_outbox_events
        WHERE status = 'PENDING' ${whereAvail}
+         AND (
+           $2::int <= 1
+           OR ((hashtext(entity_type || ':' || entity_id::text) & 2147483647) % $2::int) = $3::int
+         )
        ORDER BY id ASC
        LIMIT $1
        FOR UPDATE SKIP LOCKED`,
-      [batchSize],
+      [batchSize, workerCount, workerIndex],
     );
     const rows = res.rows;
     params.onClaimed?.(rows.length);
@@ -769,6 +802,8 @@ export async function startSearchIndexerLoop(deps: {
   metrics?: ServiceMetrics;
   pollIntervalMs?: number;
   batchSize?: number;
+  workerCount?: number;
+  workerIndex?: number;
   lagWarnPendingThreshold?: number;
   lagWarnAgeSecThreshold?: number;
   indexUid?: string;
@@ -778,8 +813,28 @@ export async function startSearchIndexerLoop(deps: {
   setPaused: (paused: boolean) => void;
   stop: () => Promise<void>;
 }> {
-  const pollMs = deps.pollIntervalMs ?? 120;
+  const envPoll = Number(process.env.SEARCH_INDEX_POLL_MS ?? 120);
+  const pollMs = deps.pollIntervalMs ?? (Number.isFinite(envPoll) && envPoll > 0 ? envPoll : 120);
   const batchSize = deps.batchSize ?? 100;
+  const shard =
+    deps.workerCount !== undefined || deps.workerIndex !== undefined
+      ? {
+          workerCount: deps.workerCount ?? 1,
+          workerIndex: deps.workerIndex ?? 0,
+        }
+      : resolveSearchIndexerShardConfig();
+  if (!Number.isInteger(shard.workerCount) || shard.workerCount < 1) {
+    throw new Error(`Invalid workerCount: ${shard.workerCount}`);
+  }
+  if (
+    !Number.isInteger(shard.workerIndex) ||
+    shard.workerIndex < 0 ||
+    shard.workerIndex >= shard.workerCount
+  ) {
+    throw new Error(
+      `Invalid workerIndex=${shard.workerIndex} for workerCount=${shard.workerCount}`,
+    );
+  }
   const lagWarnPending = deps.lagWarnPendingThreshold ?? 500;
   const lagWarnAgeSec = deps.lagWarnAgeSecThreshold ?? 30;
   const indexUid = deps.indexUid ?? MEILI_SEARCH_INDEX_UID;
@@ -841,6 +896,8 @@ export async function startSearchIndexerLoop(deps: {
             searchIndexerPool: deps.searchIndexerPool,
             meiliClient: deps.meiliClient,
             batchSize,
+            workerCount: shard.workerCount,
+            workerIndex: shard.workerIndex,
             indexUid,
             waitForMeiliTasks: true,
             onClaimed: (n) => {
@@ -914,6 +971,9 @@ export async function startSearchIndexerLoop(deps: {
       clearInterval(timer);
       if (deps.redisSub) {
         deps.redisSub.off("message", onMessage);
+      }
+      if (activeDrainPromise) {
+        await activeDrainPromise.catch(() => undefined);
       }
     },
   };

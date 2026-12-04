@@ -859,6 +859,224 @@ async function main() {
       return;
     }
 
+    if (mode === "multi-channel-indexer-scaling") {
+      await ownerPool.query(`ALTER TABLE messages DISABLE TRIGGER trg_search_messages`);
+      await ownerPool.query(`ALTER TABLE documents DISABLE TRIGGER trg_search_documents`);
+      await ownerPool.query(`ALTER TABLE wiki_pages DISABLE TRIGGER trg_search_wiki_pages`);
+      await ownerPool.query(`ALTER TABLE channels DISABLE TRIGGER trg_search_channels`);
+      await ownerPool.query(
+        `ALTER TABLE workspace_memberships DISABLE TRIGGER trg_search_memberships`,
+      );
+      await ownerPool.query(`DELETE FROM search_outbox_events`);
+      await ownerPool.query(`DELETE FROM search_index_state`);
+      await ownerPool.query(`DELETE FROM wiki_pages`);
+      await ownerPool.query(`DELETE FROM documents`);
+      await ownerPool.query(`DELETE FROM workspaces`);
+      await ownerPool.query(`ALTER TABLE messages ENABLE TRIGGER trg_search_messages`);
+      await ownerPool.query(`ALTER TABLE documents ENABLE TRIGGER trg_search_documents`);
+      await ownerPool.query(`ALTER TABLE wiki_pages ENABLE TRIGGER trg_search_wiki_pages`);
+      await ownerPool.query(`ALTER TABLE channels ENABLE TRIGGER trg_search_channels`);
+      await ownerPool.query(
+        `ALTER TABLE workspace_memberships ENABLE TRIGGER trg_search_memberships`,
+      );
+
+      const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${indexerKey}` },
+      });
+      if (delIdxRes.ok) {
+        const taskInfo = await delIdxRes.json();
+        if (taskInfo?.taskUid !== undefined) {
+          await meiliClient.waitForTask(taskInfo.taskUid, 60_000);
+        }
+      }
+      await meiliClient.ensureIndexSettings("nexushub_search");
+
+      const workersArgIdx = args.indexOf("--workers");
+      const workersLabel = workersArgIdx >= 0 ? Number(args[workersArgIdx + 1]) : 1;
+      const tag = `mc-w${workersLabel}-r${round}-${Date.now().toString(36)}`;
+      const pass = "multi_ch_indexer_strong_pass_2026";
+
+      const regOwner = await fetch(`${apiBase}/api/v1/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: `mc-owner-${tag}@nexushub.local`,
+          password: pass,
+          displayName: "MC Owner",
+        }),
+      }).then((r) => r.json());
+      const wsRes = await apiJson(apiBase, regOwner.accessToken, "POST", "/api/v1/workspaces", {
+        name: `MultiCh Scale W${workersLabel} R${round}`,
+        slug: `mc-ws-${tag}`,
+      });
+      const wsId = wsRes.data.workspace.id;
+      const ownerJwt = wsRes.data.accessToken;
+
+      const channelIds = [];
+      for (let c = 0; c < 10; c++) {
+        const ch = await apiJson(apiBase, ownerJwt, "POST", `/api/v1/workspaces/${wsId}/channels`, {
+          name: `scale-ch-${c}`,
+          type: "PUBLIC",
+        });
+        if (ch.status !== 201) {
+          throw new Error(`Failed creating channel ${c}: ${ch.status}`);
+        }
+        channelIds.push(ch.data.id);
+      }
+
+      const senders = [{ jwt: ownerJwt }];
+      for (let s = 1; s < 20; s++) {
+        const reg = await fetch(`${apiBase}/api/v1/auth/register`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            email: `mc-sender-${s}-${tag}@nexushub.local`,
+            password: pass,
+            displayName: `MC Sender ${s}`,
+          }),
+        }).then((r) => r.json());
+        const inv = await apiJson(apiBase, ownerJwt, "POST", `/api/v1/workspaces/${wsId}/invites`, {
+          role: "MEMBER",
+        });
+        await apiJson(apiBase, reg.accessToken, "POST", "/api/v1/invites/accept", {
+          token: inv.data.token,
+        });
+        const sel = await apiJson(
+          apiBase,
+          reg.accessToken,
+          "POST",
+          "/api/v1/auth/select-workspace",
+          { workspaceId: wsId },
+        );
+        const chIdToJoin = channelIds[s % channelIds.length];
+        const joinRes = await apiJson(
+          apiBase,
+          sel.data.accessToken,
+          "POST",
+          `/api/v1/workspaces/${wsId}/channels/${chIdToJoin}/join`,
+          {},
+        );
+        if (joinRes.status !== 200 && joinRes.status !== 201) {
+          throw new Error(`Failed joining channel ${chIdToJoin}: ${joinRes.status}`);
+        }
+        senders.push({ jwt: sel.data.accessToken });
+      }
+
+      // Chờ xả sạch các sự kiện tạo kênh/thành viên trước khi đo bão đa kênh 10 kênh x 200 tin = 2.000 tin
+      const waitOutboxDrain = async (timeoutMs = 120_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const r = await ownerPool.query(
+            `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'PENDING'`,
+          );
+          if ((r.rows[0]?.c ?? 0) === 0) return;
+          await new Promise((res) => setTimeout(res, 50));
+        }
+        throw new Error("Timed out waiting for multi-channel search_outbox_events to drain");
+      };
+      await waitOutboxDrain();
+
+      let peakQueueDepth = 0;
+      let sampling = true;
+      const sampler = (async () => {
+        while (sampling) {
+          const r = await ownerPool.query(
+            `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'PENDING'`,
+          );
+          peakQueueDepth = Math.max(peakQueueDepth, r.rows[0]?.c ?? 0);
+          await new Promise((res) => setTimeout(res, 60));
+        }
+      })();
+
+      const writeLatencies = [];
+      const probeTokens = [];
+      const tStart = performance.now();
+      await Promise.all(
+        senders.map(async (s, sIdx) => {
+          const chId = channelIds[sIdx % channelIds.length];
+          for (let m = 0; m < 100; m++) {
+            const isProbe = m === 50;
+            const token = isProbe
+              ? `mcscale_${workersLabel}_${round}_${sIdx}_${crypto.randomBytes(3).toString("hex")}`
+              : null;
+            const sentAt = performance.now();
+            const r = await apiJson(
+              apiBase,
+              s.jwt,
+              "POST",
+              `/api/v1/workspaces/${wsId}/channels/${chId}/messages`,
+              {
+                content: token
+                  ? `Multi channel scale probe ${token}`
+                  : `Multi channel write burst w${workersLabel} r${round} s${sIdx} m${m}`,
+                clientMessageId: crypto.randomUUID(),
+              },
+            );
+            const dt = performance.now() - sentAt;
+            if (r.status !== 201) {
+              throw new Error(`Multi-ch sendMessage failed HTTP ${r.status}`);
+            }
+            writeLatencies.push(dt);
+            if (token) {
+              probeTokens.push({ token, sentAt });
+            }
+          }
+        }),
+      );
+      const writePhaseMs = performance.now() - tStart;
+
+      const syncLagRaw = [];
+      await Promise.all(
+        probeTokens.map(async (p) => {
+          const deadline = Date.now() + 60_000;
+          while (Date.now() < deadline) {
+            const sr = await apiJson(
+              apiBase,
+              ownerJwt,
+              "GET",
+              `/api/v1/workspaces/${wsId}/search?q=${encodeURIComponent(p.token)}&type=MESSAGE&limit=5`,
+            );
+            if ((sr.data.items ?? []).length > 0) {
+              syncLagRaw.push(performance.now() - p.sentAt);
+              return;
+            }
+            await new Promise((res) => setTimeout(res, 50));
+          }
+        }),
+      );
+      await waitOutboxDrain();
+      const totalDrainMs = performance.now() - tStart;
+      sampling = false;
+      await sampler;
+
+      const dlqRes = await ownerPool.query(
+        `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'DLQ'`,
+      );
+      const indexedDoneRes = await ownerPool.query(
+        `SELECT COUNT(*)::int AS c FROM search_outbox_events WHERE status = 'DONE' AND entity_type = 'MESSAGE'`,
+      );
+
+      console.log(
+        JSON.stringify({
+          round,
+          workers: workersLabel,
+          totalMessages: 2000,
+          writePhaseMs: Number(writePhaseMs.toFixed(1)),
+          writeBurstMsgPerSec: Number((2000 / (writePhaseMs / 1000)).toFixed(1)),
+          writeLatencyMs: summarize(writeLatencies),
+          drainTotalMs: Number(totalDrainMs.toFixed(1)),
+          indexerEffectiveEventsPerSec: Number((2000 / (totalDrainMs / 1000)).toFixed(1)),
+          peakQueueDepth,
+          syncLagMs: summarize(syncLagRaw),
+          rawSyncLag: syncLagRaw,
+          dlqCount: dlqRes.rows[0]?.c ?? 0,
+          indexedMessagesDone: indexedDoneRes.rows[0]?.c ?? 0,
+        }),
+      );
+      return;
+    }
+
     if (mode === "phase-breakdown-50k") {
       const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
         method: "DELETE",

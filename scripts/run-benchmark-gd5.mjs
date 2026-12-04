@@ -78,7 +78,14 @@ const meiliMasterKey = "gd5_bench_meili_master_strong_secret_key_2026";
 const jwtSecret = "gd5_bench_jwt_signing_strong_secret_key_minimum_32b";
 const internalSecret = "gd5_bench_internal_api_strong_secret_key_minimum_32b";
 
-function buildComposeYaml(keys = { searchKey: "pending", searchKeyUid: "00000000-0000-4000-8800-000000000001", indexerKey: "pending" }) {
+function buildComposeYaml(
+  keys = {
+    searchKey: "pending",
+    searchKeyUid: "00000000-0000-4000-8800-000000000001",
+    indexerKey: "pending",
+  },
+  workerShardOpts = { workerCount: 1, workerIndex: 0 },
+) {
   return `services:
   postgres:
     image: postgres:16-alpine
@@ -214,11 +221,44 @@ function buildComposeYaml(keys = { searchKey: "pending", searchKeyUid: "00000000
       MEILI_URL: http://meilisearch:7700
       MEILI_INDEXER_KEY: ${keys.indexerKey}
       SEARCH_INDEX_POLL_MS: "50"
+      SEARCH_INDEX_WORKER_COUNT: "${workerShardOpts.workerCount}"
+      SEARCH_INDEX_WORKER_INDEX: "${workerShardOpts.workerIndex}"
     networks:
       - gd5_internal
     mem_limit: 512m
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3102/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+
+  worker2:
+    image: nexushub/worker:prod
+    profiles: ["scale2"]
+    environment:
+      NODE_ENV: production
+      WORKER_PORT: "3103"
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: nexushub
+      PG_WORKER_USER: worker_system_user
+      PG_WORKER_PASS: ${pgWorkerPass}
+      PG_SEARCH_INDEXER_USER: search_indexer_user
+      PG_SEARCH_INDEXER_PASS: ${pgSearchIdxPass}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${redisPass}
+      MEILI_URL: http://meilisearch:7700
+      MEILI_INDEXER_KEY: ${keys.indexerKey}
+      SEARCH_INDEX_POLL_MS: "50"
+      SEARCH_INDEX_WORKER_COUNT: "2"
+      SEARCH_INDEX_WORKER_INDEX: "1"
+    networks:
+      - gd5_internal
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3103/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 2s
       timeout: 3s
       retries: 20
@@ -366,6 +406,131 @@ async function main() {
     const writeNoTrigAll = [];
     const writeWithTrigAll = [];
     const perRoundDetails = [];
+
+    const indexerScalingOnly = process.argv.includes("--indexer-scaling");
+    if (indexerScalingOnly) {
+      console.log(
+        "[GD5-BENCH] 3/4 Measuring 1 worker vs 2 sharded workers (per-entity ordering) over 3 rounds (10 channels x 200 messages)...",
+      );
+      const runModeRounds = async (workersCount) => {
+        const roundsOut = [];
+        const lagAll = [];
+        for (let r = 1; r <= rounds; r++) {
+          const out = runDocker([
+            "compose",
+            "-p",
+            projectName,
+            "-f",
+            composeFile,
+            "run",
+            "--rm",
+            "bench-driver",
+            "node",
+            "/app/bench-gd5-container-worker.mjs",
+            "multi-channel-indexer-scaling",
+            "--round",
+            String(r),
+            "--workers",
+            String(workersCount),
+          ]).trim();
+          const parsed = JSON.parse(out.split("\n").pop());
+          lagAll.push(...parsed.rawSyncLag);
+          roundsOut.push({
+            round: parsed.round,
+            workers: parsed.workers,
+            writePhaseMs: parsed.writePhaseMs,
+            writeBurstMsgPerSec: parsed.writeBurstMsgPerSec,
+            writeLatencyMs: parsed.writeLatencyMs,
+            drainTotalMs: parsed.drainTotalMs,
+            indexerEffectiveEventsPerSec: parsed.indexerEffectiveEventsPerSec,
+            peakQueueDepth: parsed.peakQueueDepth,
+            syncLagMs: parsed.syncLagMs,
+            dlqCount: parsed.dlqCount,
+            indexedMessagesDone: parsed.indexedMessagesDone,
+          });
+          console.log(
+            `     [Workers=${workersCount} | Round ${r}] writeBurst=${parsed.writeBurstMsgPerSec} msg/s | drain=${parsed.indexerEffectiveEventsPerSec} ev/s | peakQueue=${parsed.peakQueueDepth} | lag p95=${parsed.syncLagMs.p95}ms | dlq=${parsed.dlqCount}`,
+          );
+        }
+        return {
+          workersCount,
+          rounds: roundsOut,
+          avgWriteBurstMsgPerSec: Number(
+            (roundsOut.reduce((s, x) => s + x.writeBurstMsgPerSec, 0) / roundsOut.length).toFixed(1),
+          ),
+          maxWriteBurstMsgPerSec: Math.max(...roundsOut.map((x) => x.writeBurstMsgPerSec)),
+          avgIndexerEventsPerSec: Number(
+            (
+              roundsOut.reduce((s, x) => s + x.indexerEffectiveEventsPerSec, 0) / roundsOut.length
+            ).toFixed(1),
+          ),
+          maxIndexerEventsPerSec: Math.max(
+            ...roundsOut.map((x) => x.indexerEffectiveEventsPerSec),
+          ),
+          peakQueueDepthMax: Math.max(...roundsOut.map((x) => x.peakQueueDepth)),
+          combinedSyncLagMs: summarize(lagAll),
+        };
+      };
+
+      const singleWorkerStats = await runModeRounds(1);
+
+      fs.writeFileSync(
+        composeFile,
+        buildComposeYaml(scopedKeys, { workerCount: 2, workerIndex: 0 }),
+        "utf8",
+      );
+      runDocker([
+        "compose",
+        "-p",
+        projectName,
+        "-f",
+        composeFile,
+        "--profile",
+        "scale2",
+        "up",
+        "-d",
+        "worker",
+        "worker2",
+      ]);
+      waitHealthy("worker");
+      waitHealthy("worker2");
+
+      const twoWorkerStats = await runModeRounds(2);
+      const cStats = captureContainerStats(projectName);
+      const dockerVer = runDocker(["version", "--format", "{{.Server.Version}}"]).trim();
+      const cpus = os.cpus();
+      const scaleReport = {
+        generatedAt: new Date().toISOString(),
+        networkTopology: {
+          type: "docker-compose bridge (internal: true)",
+          hostMappedPortsCount: 0,
+        },
+        machineSpecs: {
+          os: `${os.type()} ${os.release()} (${os.arch()})`,
+          cpuModel: cpus[0]?.model ?? "unknown",
+          logicalCores: cpus.length,
+          totalRamGiB: Number((os.totalmem() / 1024 ** 3).toFixed(2)),
+          dockerEngineVersion: dockerVer,
+        },
+        workload: "10 PUBLIC channels x 20 concurrent senders x 100 msgs = 2.000 messages/round",
+        shardingInvariant:
+          "((hashtext(entity_type || ':' || entity_id::text) & 2147483647) % workerCount) = workerIndex",
+        containerStatsAfterTwoWorkers: cStats,
+        oneWorker: singleWorkerStats,
+        twoShardedWorkers: twoWorkerStats,
+      };
+      const outPath = path.resolve("docs/05-quality/benchmark-gd5-indexer-scaling.json");
+      fs.writeFileSync(outPath, JSON.stringify(scaleReport, null, 2));
+      console.log(`[GD5-BENCH] Saved indexer scaling report to ${outPath}`);
+      console.log(
+        JSON.stringify(
+          { oneWorker: singleWorkerStats, twoShardedWorkers: twoWorkerStats },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
 
     const writeImpactOnly = process.argv.includes("--write-impact-only");
     if (writeImpactOnly) {

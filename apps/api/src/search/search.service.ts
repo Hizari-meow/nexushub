@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { performance } from "node:perf_hooks";
 import {
   BadRequestException,
   ForbiddenException,
@@ -56,6 +57,19 @@ export interface SearchMeiliConfigOverride {
 }
 
 export type SearchSqlExecutionMode = "optimized" | "legacy_multi_query";
+export type SearchBatchMode = "adaptive" | "legacy_3x";
+
+export interface SearchPhaseTiming {
+  rateLimitMs: number;
+  scopeReadMs: number;
+  meiliMs: number;
+  pgPostCheckMs: number;
+  formatMs: number;
+  totalServiceMs: number;
+  rounds: number;
+  rawHitsCount: number;
+  batchMode: SearchBatchMode;
+}
 
 const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STRICT_ACL_TOKEN_RE =
@@ -874,8 +888,11 @@ export class SearchService {
     limit?: number;
     cursor?: string;
     sqlMode?: SearchSqlExecutionMode;
+    batchMode?: SearchBatchMode;
+    onTiming?: (timing: SearchPhaseTiming) => void;
     skipRateLimit?: boolean;
   }): Promise<SearchResponseDto> {
+    const tServiceStart = performance.now();
     if (!STRICT_UUID_RE.test(params.workspaceId) || !STRICT_UUID_RE.test(params.userId)) {
       throw new BadRequestException({
         code: ErrorCode.VALIDATION_ERROR,
@@ -920,20 +937,25 @@ export class SearchService {
       startRawOffset = decoded;
     }
 
+    const tRlStart = performance.now();
     if (!params.skipRateLimit) {
       await this.checkRateLimitOrThrow(params.workspaceId, params.userId);
     }
+    const rateLimitMs = performance.now() - tRlStart;
 
     try {
       const meiliRuntime = await this.getMeiliRuntime();
       const sqlMode = params.sqlMode ?? "optimized";
+      const batchMode: SearchBatchMode = params.batchMode ?? "adaptive";
 
       const executeSearchPipeline = async (
         readScopes: () => Promise<{ role: WorkspaceRole; scopes: string[] } | null>,
         runPostCheck: (hits: MeiliSearchHit[]) => Promise<Map<string, PostCheckedData>>,
         runArchivedLookup: (wsRole: WorkspaceRole, needed: number) => Promise<SearchResultItem[]>,
       ): Promise<SearchResponseDto> => {
+        const tScopeStart = performance.now();
         const scopeInfo = await readScopes();
+        const scopeReadMs = performance.now() - tScopeStart;
         if (!scopeInfo) {
           throw new ForbiddenException({
             code: ErrorCode.FORBIDDEN,
@@ -941,6 +963,17 @@ export class SearchService {
           });
         }
         if (scopeInfo.scopes.length === 0) {
+          params.onTiming?.({
+            rateLimitMs: Number(rateLimitMs.toFixed(2)),
+            scopeReadMs: Number(scopeReadMs.toFixed(2)),
+            meiliMs: 0,
+            pgPostCheckMs: 0,
+            formatMs: 0,
+            totalServiceMs: Number((performance.now() - tServiceStart).toFixed(2)),
+            rounds: 0,
+            rawHitsCount: 0,
+            batchMode,
+          });
           return { items: [], nextCursor: null, hasMore: false };
         }
 
@@ -961,14 +994,32 @@ export class SearchService {
             })
           : undefined;
 
-        const batchSize = Math.min(60, Math.max(limit * 3, 20));
         let rawOffset = startRawOffset;
         const collected: Array<{ item: SearchResultItem; nextRawOffsetAfterItem: number }> = [];
         let meiliExhausted = false;
+        let meiliMs = 0;
+        let pgPostCheckMs = 0;
+        let formatMs = 0;
+        let roundsExecuted = 0;
+        let rawHitsCount = 0;
 
         const qForMeili = cleanQuery.replace(/đ/g, "d").replace(/Đ/g, "D");
 
         for (let round = 0; round < MAX_SEARCH_FETCH_ROUNDS; round++) {
+          roundsExecuted += 1;
+          // Lô thích ứng: vòng 0 chỉ lấy vừa đủ (limit + buffer nhỏ, ví dụ 25 cho limit=20 thay vì 60)
+          // để giảm chi phí highlight/crop ở Meilisearch và hậu kiểm PG; các vòng sau (nếu bị lọc mạnh) tăng lô lên 2×limit.
+          const batchSize =
+            batchMode === "legacy_3x"
+              ? Math.min(60, Math.max(limit * 3, 20))
+              : round === 0
+                ? Math.min(
+                    MAX_SEARCH_LIMIT,
+                    limit + Math.min(8, Math.max(4, Math.ceil(limit * 0.25))),
+                  )
+                : Math.min(60, Math.max(limit * 2, 24));
+
+          const tMeiliStart = performance.now();
           const rawRes = await meiliRuntime.client.search(
             {
               q: qForMeili,
@@ -986,15 +1037,20 @@ export class SearchService {
               bearerTokenOverride,
             },
           );
+          meiliMs += performance.now() - tMeiliStart;
 
           const hits = rawRes.hits;
+          rawHitsCount += hits.length;
           if (hits.length === 0) {
             meiliExhausted = true;
             break;
           }
 
+          const tPgStart = performance.now();
           const verifiedMap = await runPostCheck(hits);
+          pgPostCheckMs += performance.now() - tPgStart;
 
+          const tFmtStart = performance.now();
           for (let i = 0; i < hits.length; i++) {
             const hit = hits[i]!;
             const verified = verifiedMap.get(String(hit.id));
@@ -1003,7 +1059,11 @@ export class SearchService {
               item: this.formatVerifiedHit(hit, verified, cleanQuery),
               nextRawOffsetAfterItem: rawOffset + i + 1,
             });
+            if (batchMode !== "legacy_3x" && collected.length > limit) {
+              break;
+            }
           }
+          formatMs += performance.now() - tFmtStart;
 
           rawOffset += hits.length;
           if (hits.length < batchSize) {
@@ -1042,6 +1102,18 @@ export class SearchService {
             }
           }
         }
+
+        params.onTiming?.({
+          rateLimitMs: Number(rateLimitMs.toFixed(2)),
+          scopeReadMs: Number(scopeReadMs.toFixed(2)),
+          meiliMs: Number(meiliMs.toFixed(2)),
+          pgPostCheckMs: Number(pgPostCheckMs.toFixed(2)),
+          formatMs: Number(formatMs.toFixed(2)),
+          totalServiceMs: Number((performance.now() - tServiceStart).toFixed(2)),
+          rounds: roundsExecuted,
+          rawHitsCount,
+          batchMode,
+        });
 
         return {
           items: pageItems,

@@ -2,7 +2,12 @@ import { Controller, Get, Inject, Param, Query, Req, Res, UseGuards } from "@nes
 import type { Response } from "express";
 import { DEFAULT_SEARCH_LIMIT, type SearchResponseDto } from "@nexushub/shared";
 import { AuthGuard, type AuthenticatedRequest } from "../auth/auth.guards.js";
-import { SearchService, type SearchSqlExecutionMode } from "./search.service.js";
+import {
+  SearchService,
+  type SearchBatchMode,
+  type SearchPhaseTiming,
+  type SearchSqlExecutionMode,
+} from "./search.service.js";
 
 @Controller("api/v1/workspaces/:wsId/search")
 @UseGuards(AuthGuard)
@@ -23,10 +28,19 @@ export class SearchController {
     const parsedLimit =
       limitRaw !== undefined && limitRaw !== "" ? Number(limitRaw) : DEFAULT_SEARCH_LIMIT;
     let benchSqlMode: SearchSqlExecutionMode | undefined;
+    let benchBatchMode: SearchBatchMode | undefined;
+    let emitTimingHeader = false;
     if (process.env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER === "true") {
       const hdr = req.headers["x-bench-sql-mode"];
       if (hdr === "legacy_multi_query" || hdr === "optimized") {
         benchSqlMode = hdr;
+      }
+      const batchHdr = req.headers["x-bench-batch-mode"];
+      if (batchHdr === "legacy_3x" || batchHdr === "adaptive") {
+        benchBatchMode = batchHdr;
+      }
+      if (req.headers["x-bench-timing"] === "true") {
+        emitTimingHeader = true;
       }
     }
     try {
@@ -39,6 +53,12 @@ export class SearchController {
         limit: parsedLimit,
         cursor,
         sqlMode: benchSqlMode,
+        batchMode: benchBatchMode,
+        onTiming: emitTimingHeader
+          ? (timing: SearchPhaseTiming) => {
+              res.setHeader("x-search-phase-ms", JSON.stringify(timing));
+            }
+          : undefined,
       });
     } catch (err) {
       const maybeRateLimit = err as {

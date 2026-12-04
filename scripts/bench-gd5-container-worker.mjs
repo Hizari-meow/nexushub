@@ -142,6 +142,7 @@ async function apiJson(apiBase, jwt, method, path, body, extraHeaders = {}) {
   const text = await res.text();
   return {
     status: res.status,
+    headers: res.headers,
     data: text ? JSON.parse(text) : {},
   };
 }
@@ -542,6 +543,139 @@ async function main() {
   const meiliClient = new MeiliHttpClient(meiliUrl, indexerKey, 60_000);
 
   try {
+    if (mode === "phase-breakdown-50k") {
+      const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${indexerKey}` },
+      });
+      if (delIdxRes.ok) {
+        const taskInfo = await delIdxRes.json();
+        if (taskInfo?.taskUid !== undefined) {
+          await meiliClient.waitForTask(taskInfo.taskUid, 60_000);
+        }
+      }
+
+      const ctx = await ensureBenchUsersAndWorkspace(ownerPool, apiBase, round, 50000);
+      await seedCorpusCount(ownerPool, ctx, 50000);
+      const reindexStart = performance.now();
+      const reindexStats = await reindexSearchFromPostgres({
+        searchIndexerPool,
+        meiliClient,
+      });
+      const reindexMs = Number((performance.now() - reindexStart).toFixed(2));
+
+      const measureInterleaved = async (jwt) => {
+        const initBucket = () => ({
+          totalHttp: [],
+          authAndHttpOverhead: [],
+          rateLimit: [],
+          scopeRead: [],
+          meili: [],
+          pgPostCheck: [],
+          format: [],
+          totalService: [],
+          rawHitsSum: 0,
+        });
+        const before = initBucket();
+        const after = initBucket();
+
+        const runOne = async (q, batchMode, bucket) => {
+          const t0 = performance.now();
+          const res = await apiJson(
+            apiBase,
+            jwt,
+            "GET",
+            `/api/v1/workspaces/${ctx.wsId}/search?q=${encodeURIComponent(q)}&limit=20`,
+            undefined,
+            {
+              "x-bench-sql-mode": "optimized",
+              "x-bench-batch-mode": batchMode,
+              "x-bench-timing": "true",
+            },
+          );
+          const totalHttpMs = performance.now() - t0;
+          if (res.status !== 200) {
+            throw new Error(`Breakdown HTTP ${res.status} (${batchMode}) for q="${q}"`);
+          }
+          const timingRaw = res.headers.get("x-search-phase-ms");
+          const timing = timingRaw ? JSON.parse(timingRaw) : null;
+          bucket.totalHttp.push(totalHttpMs);
+          if (timing) {
+            bucket.authAndHttpOverhead.push(Math.max(0, totalHttpMs - timing.totalServiceMs));
+            bucket.rateLimit.push(timing.rateLimitMs);
+            bucket.scopeRead.push(timing.scopeReadMs);
+            bucket.meili.push(timing.meiliMs);
+            bucket.pgPostCheck.push(timing.pgPostCheckMs);
+            bucket.format.push(timing.formatMs);
+            bucket.totalService.push(timing.totalServiceMs);
+            bucket.rawHitsSum += timing.rawHitsCount ?? 0;
+          }
+        };
+
+        // Warmup 6 cặp truy vấn
+        for (let w = 0; w < 6; w++) {
+          const q = BENCH_QUERIES_60[w];
+          await runOne(q, "legacy_3x", initBucket());
+          await runOne(q, "adaptive", initBucket());
+        }
+
+        // Đo xen kẽ 60 truy vấn để triệt tiêu trôi môi trường giữa Trước (legacy_3x) và Sau (adaptive)
+        for (let i = 0; i < BENCH_QUERIES_60.length; i++) {
+          const q = BENCH_QUERIES_60[i];
+          if (i % 2 === 0) {
+            await runOne(q, "legacy_3x", before);
+            await runOne(q, "adaptive", after);
+          } else {
+            await runOne(q, "adaptive", after);
+            await runOne(q, "legacy_3x", before);
+          }
+        }
+
+        return {
+          beforeRaw: before,
+          afterRaw: after,
+          beforeSummary: {
+            totalHttp: summarize(before.totalHttp),
+            authAndHttpOverhead: summarize(before.authAndHttpOverhead),
+            rateLimit: summarize(before.rateLimit),
+            scopeRead: summarize(before.scopeRead),
+            meili: summarize(before.meili),
+            pgPostCheck: summarize(before.pgPostCheck),
+            format: summarize(before.format),
+            totalService: summarize(before.totalService),
+            avgRawHitsPerQuery: Number((before.rawHitsSum / BENCH_QUERIES_60.length).toFixed(1)),
+          },
+          afterSummary: {
+            totalHttp: summarize(after.totalHttp),
+            authAndHttpOverhead: summarize(after.authAndHttpOverhead),
+            rateLimit: summarize(after.rateLimit),
+            scopeRead: summarize(after.scopeRead),
+            meili: summarize(after.meili),
+            pgPostCheck: summarize(after.pgPostCheck),
+            format: summarize(after.format),
+            totalService: summarize(after.totalService),
+            avgRawHitsPerQuery: Number((after.rawHitsSum / BENCH_QUERIES_60.length).toFixed(1)),
+          },
+        };
+      };
+
+      const scopes100 = await measureInterleaved(ctx.u100.jwt);
+      const scopes300 = await measureInterleaved(ctx.u300.jwt);
+      const scopes500 = await measureInterleaved(ctx.u500.jwt);
+
+      console.log(
+        JSON.stringify({
+          round,
+          indexedCount: reindexStats.indexedCount,
+          reindexMs,
+          scopes100,
+          scopes300,
+          scopes500,
+        }),
+      );
+      return;
+    }
+
     if (mode === "seed-and-scale") {
       // Dọn sạch index Meilisearch trước mỗi mốc để không mang nợ xoá 49k docs từ mốc 50k sang mốc 1k
       const delIdxRes = await fetch(`${meiliUrl}/indexes/nexushub_search`, {

@@ -259,3 +259,87 @@ test("two users realtime edit, delete, thread, reactions, and unread sidebar bad
     await bobCtx.close();
   }
 });
+
+test("two tabs sharing the same session concurrently refresh without logging user out and keep zero tokens in Web Storage", async ({
+  browser,
+}) => {
+  const uniqueSuffix = `${Date.now().toString(36)}-twotabs`;
+  const email = `twotabs-${uniqueSuffix}@example.com`;
+  const passphrase = "two tabs concurrent refresh";
+  const workspaceName = `Two Tabs WS ${uniqueSuffix}`;
+  const ctx = await browser.newContext();
+  const tab1 = await ctx.newPage();
+
+  try {
+    await tab1.goto("/register");
+    await tab1.locator("#displayName").fill("Two Tabs Owner");
+    await tab1.locator("#email").fill(email);
+    await tab1.locator("#password").fill(passphrase);
+    await tab1.getByRole("button", { name: "Đăng ký" }).click();
+    await expect(tab1).toHaveURL(/\/workspaces$/);
+
+    await tab1.locator('input[name="workspaceName"]').fill(workspaceName);
+    await tab1.getByRole("button", { name: "Tạo mới" }).click();
+    await expect(tab1).toHaveURL(/\/workspaces\/[0-9a-f-]+$/);
+    await expect(tab1.getByText("WS: connected")).toBeVisible({ timeout: 15_000 });
+    const wsUrl = tab1.url();
+
+    // Mở Tab 2 dùng CHUNG phiên cookie HttpOnly trong cùng BrowserContext
+    const tab2 = await ctx.newPage();
+    await tab2.goto(wsUrl);
+    await expect(tab2.getByRole("heading", { name: workspaceName })).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(tab2.getByText("WS: connected")).toBeVisible({ timeout: 15_000 });
+
+    let refreshRequestCount = 0;
+    let refreshFailureCount = 0;
+    ctx.on("response", (res) => {
+      if (res.url().includes("/api/v1/auth/refresh")) {
+        refreshRequestCount += 1;
+        if (!res.ok()) {
+          refreshFailureCount += 1;
+        }
+      }
+    });
+
+    // Cả hai tab cùng khởi tạo lại phiên đồng thời (inMemoryAccessToken = null -> buộc gọi /auth/refresh gần đồng thời)
+    await Promise.all([tab1.reload(), tab2.reload()]);
+
+    await expect(tab1).toHaveURL(wsUrl);
+    await expect(tab2).toHaveURL(wsUrl);
+    await expect(tab1.getByRole("heading", { name: "#general" })).toBeVisible({ timeout: 15_000 });
+    await expect(tab2.getByRole("heading", { name: "#general" })).toBeVisible({ timeout: 15_000 });
+    await expect(tab1.getByText("WS: connected")).toBeVisible({ timeout: 15_000 });
+    await expect(tab2.getByText("WS: connected")).toBeVisible({ timeout: 15_000 });
+
+    // Không được văng (0 response lỗi từ /auth/refresh) và Web Locks + BroadcastChannel chỉ gửi tối đa 1-2 req đều thành công
+    expect(refreshFailureCount).toBe(0);
+    expect(refreshRequestCount).toBeGreaterThanOrEqual(1);
+
+    // Xác minh phiên cả hai tab vẫn hoạt động bình thường sau refresh đồng thời
+    await tab1.locator('input[name="chatMessage"]').fill(`Tin từ Tab 1 ${uniqueSuffix}`);
+    await tab1.getByRole("button", { name: "Gửi" }).click();
+    await expect(tab2.getByTestId("chat-message-list")).toContainText(
+      `Tin từ Tab 1 ${uniqueSuffix}`,
+      { timeout: 10_000 },
+    );
+
+    await tab2.locator('input[name="chatMessage"]').fill(`Tin từ Tab 2 ${uniqueSuffix}`);
+    await tab2.getByRole("button", { name: "Gửi" }).click();
+    await expect(tab1.getByTestId("chat-message-list")).toContainText(
+      `Tin từ Tab 2 ${uniqueSuffix}`,
+      { timeout: 10_000 },
+    );
+
+    // Vẫn giữ 0 key trong localStorage/sessionStorage trên cả hai tab (RSK-025)
+    const [s1, s2] = await Promise.all([
+      tab1.evaluate(() => [window.localStorage.length, window.sessionStorage.length]),
+      tab2.evaluate(() => [window.localStorage.length, window.sessionStorage.length]),
+    ]);
+    expect(s1).toEqual([0, 0]);
+    expect(s2).toEqual([0, 0]);
+  } finally {
+    await ctx.close();
+  }
+});

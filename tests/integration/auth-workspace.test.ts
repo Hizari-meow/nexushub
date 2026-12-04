@@ -242,9 +242,9 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
     expect(stuffingLogs.rows.length).toBeGreaterThanOrEqual(1);
   });
 
-  it("rotates refresh cookies with CSRF protection and revokes entire family on reuse", async () => {
-    // Tạo user Bob
-    await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
+  it("rotates refresh cookies with CSRF protection, survives concurrent two-caller grace refresh, and revokes entire family on reuse after grace window or subsequent rotation", async () => {
+    // Tạo user Bob và Workspace để kiểm thử luồng workspace refresh đầy đủ
+    const bobReg = await fetch(`${apiBaseUrl}/api/v1/auth/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -253,6 +253,7 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
         displayName: "Bob",
       }),
     });
+    expect(bobReg.status).toBe(201);
 
     const loginRes = await fetch(`${apiBaseUrl}/api/v1/auth/login`, {
       method: "POST",
@@ -263,7 +264,19 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
       }),
     });
     expect(loginRes.status).toBe(200);
-    const cookies1 = parseCookies(getSetCookieHeaders(loginRes));
+    const loginBody = (await loginRes.json()) as { accessToken: string };
+    const wsRes = await fetch(`${apiBaseUrl}/api/v1/workspaces`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${loginBody.accessToken}`,
+      },
+      body: JSON.stringify({ name: "Grace Window Org" }),
+    });
+    expect(wsRes.status).toBe(201);
+    const wsBody = (await wsRes.json()) as { workspace: { id: string } };
+    const wsId = wsBody.workspace.id;
+    const cookies1 = parseCookies(getSetCookieHeaders(wsRes));
     expect(cookies1.nexushub_refresh).toBeTruthy();
     expect(cookies1.nexushub_csrf).toBeTruthy();
 
@@ -278,32 +291,59 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
     });
     expect(csrfFail.status).toBe(403);
 
-    // Refresh hợp lệ xoay vòng cookie -> tạo token2
-    const refresh1 = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
-      method: "POST",
-      headers: {
-        Origin: allowedOrigin,
-        Cookie: `nexushub_refresh=${cookies1.nexushub_refresh}; nexushub_csrf=${cookies1.nexushub_csrf}`,
-        "X-CSRF-Token": cookies1.nexushub_csrf!,
-      },
-    });
-    expect(refresh1.status).toBe(200);
-    const cookies2 = parseCookies(getSetCookieHeaders(refresh1));
+    // CHIỀU 1: Hai luồng (hai tab) cùng giữ cookies1 gọi POST /auth/refresh đồng thời ->
+    // Cả hai ĐỀU thành công 200 (1 luồng xoay vòng cookies2, luồng còn lại hưởng cửa sổ ân hạn 3s không bị văng hay xoá cookie)!
+    const [tabARes, tabBRes] = await Promise.all([
+      fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+        method: "POST",
+        headers: {
+          Origin: allowedOrigin,
+          Cookie: `nexushub_refresh=${cookies1.nexushub_refresh}; nexushub_csrf=${cookies1.nexushub_csrf}`,
+          "X-CSRF-Token": cookies1.nexushub_csrf!,
+        },
+      }),
+      fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+        method: "POST",
+        headers: {
+          Origin: allowedOrigin,
+          Cookie: `nexushub_refresh=${cookies1.nexushub_refresh}; nexushub_csrf=${cookies1.nexushub_csrf}`,
+          "X-CSRF-Token": cookies1.nexushub_csrf!,
+        },
+      }),
+    ]);
+    expect(tabARes.status).toBe(200);
+    expect(tabBRes.status).toBe(200);
+
+    const cookiesFromA = parseCookies(getSetCookieHeaders(tabARes));
+    const cookiesFromB = parseCookies(getSetCookieHeaders(tabBRes));
+    // Đúng 1 phản hồi cấp cookie mới (`cookies2`), phản hồi kia giữ nguyên cookie jar (không set-cookie rỗng ghi đè)
+    const rotatedList = [cookiesFromA, cookiesFromB].filter((c) => Boolean(c.nexushub_refresh));
+    expect(rotatedList).toHaveLength(1);
+    const cookies2 = rotatedList[0]!;
     expect(cookies2.nexushub_refresh).not.toBe(cookies1.nexushub_refresh);
 
-    // Phát hiện dùng lại refresh token cũ (cookies1): trả 401 & thu hồi cả họ token
-    const replayRes = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
-      method: "POST",
-      headers: {
-        Origin: allowedOrigin,
-        Cookie: `nexushub_refresh=${cookies1.nexushub_refresh}; nexushub_csrf=${cookies1.nexushub_csrf}`,
-        "X-CSRF-Token": cookies1.nexushub_csrf!,
-      },
-    });
-    expect(replayRes.status).toBe(401);
+    const bodyA = (await tabARes.json()) as { accessToken: string };
+    const bodyB = (await tabBRes.json()) as { accessToken: string };
+    const [wsCheckA, wsCheckB] = await Promise.all([
+      fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}`, {
+        headers: { Authorization: `Bearer ${bodyA.accessToken}` },
+      }),
+      fetch(`${apiBaseUrl}/api/v1/workspaces/${wsId}`, {
+        headers: { Authorization: `Bearer ${bodyB.accessToken}` },
+      }),
+    ]);
+    expect(wsCheckA.status).toBe(200);
+    expect(wsCheckB.status).toBe(200);
 
-    // Token mới nhất (cookies2) cùng họ cũng đã bị thu hồi theo!
-    const afterRevokeFamily = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+    // Không được phát sinh audit reuse detection sai cho 2 tab hợp lệ đồng thời
+    const zeroReuseLogs = await pgEnv.ownerPool.query<{ id: string }>(
+      `SELECT id FROM audit_logs WHERE action = 'AUTH_TOKEN_REUSE_DETECTED'`,
+    );
+    expect(zeroReuseLogs.rows).toHaveLength(0);
+
+    // CHIỀU 2a: Sau khi cookie mới `cookies2` đã xoay vòng tiếp lên `cookies3`, replay lại `cookies1` (dù còn trong 3s)
+    // phải bị phát hiện reuse ngay lập tức -> 401 & thu hồi toàn bộ họ gồm `cookies3`!
+    const refresh2 = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
       method: "POST",
       headers: {
         Origin: allowedOrigin,
@@ -311,13 +351,81 @@ describe("GD2b Identity, RBAC, Guest Isolation & WS Ticket Integration", () => {
         "X-CSRF-Token": cookies2.nexushub_csrf!,
       },
     });
-    expect(afterRevokeFamily.status).toBe(401);
+    expect(refresh2.status).toBe(200);
+    const cookies3 = parseCookies(getSetCookieHeaders(refresh2));
 
-    // Kiểm tra có bản ghi AUDIT AUTH_TOKEN_REUSE_DETECTED trong PostgreSQL
+    const staleReplayAfterAdvance = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: allowedOrigin,
+        Cookie: `nexushub_refresh=${cookies1.nexushub_refresh}; nexushub_csrf=${cookies1.nexushub_csrf}`,
+        "X-CSRF-Token": cookies1.nexushub_csrf!,
+      },
+    });
+    expect(staleReplayAfterAdvance.status).toBe(401);
+
+    const cookies3Revoked = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: allowedOrigin,
+        Cookie: `nexushub_refresh=${cookies3.nexushub_refresh}; nexushub_csrf=${cookies3.nexushub_csrf}`,
+        "X-CSRF-Token": cookies3.nexushub_csrf!,
+      },
+    });
+    expect(cookies3Revoked.status).toBe(401);
+
+    // CHIỀU 2b: Replay token cũ SAU KHI HẾT CỬA SỔ ÂN HẠN (> 3,0 s thời gian thực) dù phiên kế nhiệm chưa xoay tiếp ->
+    // Vẫn trả 401, ghi AUDIT AUTH_TOKEN_REUSE_DETECTED và thu hồi cả họ phiên!
+    const login2Res = await fetch(`${apiBaseUrl}/api/v1/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "bob-rot@example.com",
+        password: "bob secure passphrase",
+      }),
+    });
+    expect(login2Res.status).toBe(200);
+    const fam2Cookie1 = parseCookies(getSetCookieHeaders(login2Res));
+
+    const fam2Rotate = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: allowedOrigin,
+        Cookie: `nexushub_refresh=${fam2Cookie1.nexushub_refresh}; nexushub_csrf=${fam2Cookie1.nexushub_csrf}`,
+        "X-CSRF-Token": fam2Cookie1.nexushub_csrf!,
+      },
+    });
+    expect(fam2Rotate.status).toBe(200);
+    const fam2Cookie2 = parseCookies(getSetCookieHeaders(fam2Rotate));
+
+    // Đợi vượt quá cửa sổ ân hạn mặc định 3.000 ms
+    await new Promise((r) => setTimeout(r, 3_250));
+
+    const lateReplayRes = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: allowedOrigin,
+        Cookie: `nexushub_refresh=${fam2Cookie1.nexushub_refresh}; nexushub_csrf=${fam2Cookie1.nexushub_csrf}`,
+        "X-CSRF-Token": fam2Cookie1.nexushub_csrf!,
+      },
+    });
+    expect(lateReplayRes.status).toBe(401);
+
+    const fam2Cookie2Revoked = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: allowedOrigin,
+        Cookie: `nexushub_refresh=${fam2Cookie2.nexushub_refresh}; nexushub_csrf=${fam2Cookie2.nexushub_csrf}`,
+        "X-CSRF-Token": fam2Cookie2.nexushub_csrf!,
+      },
+    });
+    expect(fam2Cookie2Revoked.status).toBe(401);
+
+    // Kiểm tra có bản ghi AUDIT AUTH_TOKEN_REUSE_DETECTED trong PostgreSQL cho cả 2 lần reuse
     const auditRes = await pgEnv.ownerPool.query<{ action: string }>(
       `SELECT action FROM audit_logs WHERE action = 'AUTH_TOKEN_REUSE_DETECTED'`,
     );
-    expect(auditRes.rows.length).toBeGreaterThanOrEqual(1);
+    expect(auditRes.rows.length).toBeGreaterThanOrEqual(2);
   });
 
   it("enforces preauth gate, RBAC, atomic hashed invites, Guest scope, WS one-time ticket, Origin check & live revoke <= 2s", async () => {

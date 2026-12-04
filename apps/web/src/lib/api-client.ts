@@ -20,6 +20,35 @@ export interface WorkspaceSummary {
  */
 let inMemoryAccessToken: string | null = null;
 let refreshInFlight: Promise<string | null> | null = null;
+let sharedRefreshBroadcast: { token: string; at: number } | null = null;
+let authChannel: globalThis.BroadcastChannel | null = null;
+
+function getAuthBroadcastChannel(): globalThis.BroadcastChannel | null {
+  if (typeof globalThis === "undefined" || typeof globalThis.BroadcastChannel !== "function") {
+    return null;
+  }
+  if (!authChannel) {
+    authChannel = new globalThis.BroadcastChannel("nexushub_auth_sync");
+    authChannel.onmessage = (event) => {
+      const payload = event.data as { type?: string; token?: string; at?: number } | null;
+      if (!payload) return;
+      if (payload.type === "refreshed" && typeof payload.token === "string") {
+        inMemoryAccessToken = payload.token;
+        sharedRefreshBroadcast = { token: payload.token, at: payload.at ?? Date.now() };
+      } else if (payload.type === "cleared") {
+        inMemoryAccessToken = null;
+        sharedRefreshBroadcast = null;
+      } else if (payload.type === "invalidate_cache") {
+        sharedRefreshBroadcast = null;
+      }
+    };
+  }
+  return authChannel;
+}
+
+if (typeof window !== "undefined") {
+  getAuthBroadcastChannel();
+}
 
 export function getAccessToken(): string | null {
   return inMemoryAccessToken;
@@ -27,10 +56,14 @@ export function getAccessToken(): string | null {
 
 export function setAccessToken(token: string): void {
   inMemoryAccessToken = token;
+  sharedRefreshBroadcast = null;
+  getAuthBroadcastChannel()?.postMessage({ type: "invalidate_cache" });
 }
 
 export function clearAccessToken(): void {
   inMemoryAccessToken = null;
+  sharedRefreshBroadcast = null;
+  getAuthBroadcastChannel()?.postMessage({ type: "cleared" });
 }
 
 export function getCsrfCookie(): string | null {
@@ -43,16 +76,34 @@ export function getCsrfCookie(): string | null {
   return eqIdx === -1 ? null : decodeURIComponent(entry.slice(eqIdx + 1));
 }
 
+async function runWithCrossTabRefreshLock<T>(fn: () => Promise<T>): Promise<T> {
+  const nav = typeof globalThis !== "undefined" ? globalThis.navigator : undefined;
+  const locks = nav && "locks" in nav ? nav.locks : undefined;
+  if (locks && typeof locks.request === "function") {
+    return locks.request("nexushub_auth_refresh", fn);
+  }
+  return fn();
+}
+
 /**
- * Làm mới Access Token bằng Refresh cookie HttpOnly (khử trùng đồng thời cho React StrictMode / đa widget).
+ * Làm mới Access Token bằng Refresh cookie HttpOnly:
+ * - Khử trùng trong cùng tab (`refreshInFlight`)
+ * - Phối hợp đa tab cùng origin bằng Web Locks API (`navigator.locks`) + BroadcastChannel RAM (0 Web Storage),
+ *   kết hợp cửa sổ ân hạn ngắn phía server giúp hai tab hết hạn cùng lúc không kích hoạt nhầm reuse revocation.
  */
 export async function refreshAccessToken(): Promise<string | null> {
   if (refreshInFlight) {
     return refreshInFlight;
   }
 
-  refreshInFlight = (async () => {
+  refreshInFlight = runWithCrossTabRefreshLock(async () => {
     try {
+      // Nếu một tab khác vừa hoàn tất refresh trước đó < 1.5s trong khi tab này chờ khoá, tái sử dụng ngay
+      if (sharedRefreshBroadcast && Date.now() - sharedRefreshBroadcast.at <= 1_500) {
+        inMemoryAccessToken = sharedRefreshBroadcast.token;
+        return sharedRefreshBroadcast.token;
+      }
+
       const headers: Record<string, string> = {};
       const csrf = getCsrfCookie();
       if (csrf) {
@@ -65,21 +116,30 @@ export async function refreshAccessToken(): Promise<string | null> {
       });
       if (!res.ok) {
         inMemoryAccessToken = null;
+        sharedRefreshBroadcast = null;
         return null;
       }
       const data = (await res.json()) as { accessToken?: string };
       if (!data.accessToken) {
         inMemoryAccessToken = null;
+        sharedRefreshBroadcast = null;
         return null;
       }
+      const now = Date.now();
       inMemoryAccessToken = data.accessToken;
+      sharedRefreshBroadcast = { token: data.accessToken, at: now };
+      getAuthBroadcastChannel()?.postMessage({
+        type: "refreshed",
+        token: data.accessToken,
+        at: now,
+      });
       return data.accessToken;
     } catch {
       return null;
-    } finally {
-      refreshInFlight = null;
     }
-  })();
+  }).finally(() => {
+    refreshInFlight = null;
+  });
 
   return refreshInFlight;
 }

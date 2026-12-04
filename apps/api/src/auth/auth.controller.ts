@@ -124,13 +124,15 @@ export class AuthController {
         readRefreshCookie(req.cookies),
         extractClientIp(req),
       );
-      setAuthCookies(res, result.cookies);
+      if (result.cookies) {
+        setAuthCookies(res, result.cookies);
+      }
       return {
         mode: result.mode,
         accessToken: result.accessToken,
         expiresInSeconds: result.expiresInSeconds,
         workspace: result.workspace,
-        csrfToken: result.cookies.csrfToken,
+        ...(result.cookies ? { csrfToken: result.cookies.csrfToken } : {}),
       };
     } catch (err) {
       clearAuthCookies(res);

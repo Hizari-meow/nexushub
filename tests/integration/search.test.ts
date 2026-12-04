@@ -469,6 +469,18 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
         status: "PUBLISHED",
       })
     ).data;
+    const restrictedArchivedWiki = (
+      await apiJson<{ id: string }>(ownerAJwt, "POST", `/api/v1/workspaces/${wsAId}/wiki/pages`, {
+        spaceId: secretSpace.id,
+        title: `Trang Wiki Giới Hạn Lưu Trữ ${uniqueToken}`,
+        status: "PUBLISHED",
+      })
+    ).data;
+    await apiJson(
+      ownerAJwt,
+      "POST",
+      `/api/v1/workspaces/${wsAId}/wiki/pages/${restrictedArchivedWiki.id}/archive`,
+    );
 
     // Mời Guest chỉ được cấp đúng 1 kênh `guestPubCh` (KHÔNG cấp #general, openSpace hay wsDoc)
     const guestA = await inviteAndJoinWorkspace({
@@ -527,7 +539,7 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     expect(memberSnippets).not.toContain("Tin nhắn trực tiếp riêng tư");
     expect(memberSnippets).not.toContain("Workspace B");
 
-    // Khi bật cờ `includeArchived=true`, thành viên có quyền trên `openSpace` tìm thấy `archivedWiki` nhưng vẫn KHÔNG thấy `draftWiki` hay `restrictedWiki`
+    // Khi bật cờ `includeArchived=true`, thành viên có quyền trên `openSpace` tìm thấy `archivedWiki` nhưng vẫn KHÔNG thấy `draftWiki`, `restrictedWiki` hay `restrictedArchivedWiki`
     const memberWithArchived = await apiJson<SearchResponseDto>(
       memberA.jwt,
       "GET",
@@ -538,6 +550,53 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     expect(withArchivedIds).toContain(archivedWiki.id);
     expect(withArchivedIds).not.toContain(draftWiki.id);
     expect(withArchivedIds).not.toContain(restrictedWiki.id);
+    expect(withArchivedIds).not.toContain(restrictedArchivedWiki.id);
+
+    // Khi `includeArchived=false` tường minh hoặc lọc `type=MESSAGE&includeArchived=true`, KHÔNG trả về trang ARCHIVED
+    const explicitFalseArch = await apiJson<SearchResponseDto>(
+      memberA.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=${uniqueToken}&includeArchived=false&limit=50`,
+    );
+    expect(explicitFalseArch.data.items.map((i) => i.entityId)).not.toContain(archivedWiki.id);
+    const msgOnlyWithArch = await apiJson<SearchResponseDto>(
+      memberA.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=${uniqueToken}&type=MESSAGE&includeArchived=true&limit=50`,
+    );
+    expect(msgOnlyWithArch.data.items.map((i) => i.entityId)).not.toContain(archivedWiki.id);
+
+    // Owner (nằm trong secretSpace) bật `includeArchived=true` sẽ tìm thấy cả `restrictedArchivedWiki`
+    const ownerWithArchived = await apiJson<SearchResponseDto>(
+      ownerAJwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=${uniqueToken}&includeArchived=true&limit=50`,
+    );
+    expect(ownerWithArchived.data.items.map((i) => i.entityId)).toContain(
+      restrictedArchivedWiki.id,
+    );
+
+    // Người tham gia DM (`colleagueA`) tìm được DM của chính mình, trong khi `memberA` không thấy DM này
+    const colleagueDmRes = await apiJson<SearchResponseDto>(
+      colleagueA.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=${uniqueToken}&type=MESSAGE&limit=50`,
+    );
+    expect(colleagueDmRes.data.items.some((i) => i.channelId === dmChannel.id)).toBe(true);
+
+    // Kiểm tra quyền tìm kiếm kênh (`type=CHANNEL`): Member thấy public nhưng KHÔNG thấy private `secretPrivCh`; Owner thấy `secretPrivCh`
+    const memberChannelsRes = await apiJson<SearchResponseDto>(
+      memberA.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=board-secret-room&type=CHANNEL`,
+    );
+    expect(memberChannelsRes.data.items.some((i) => i.entityId === secretPrivCh.id)).toBe(false);
+    const ownerChannelsRes = await apiJson<SearchResponseDto>(
+      ownerAJwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=board-secret-room&type=CHANNEL`,
+    );
+    expect(ownerChannelsRes.data.items.some((i) => i.entityId === secretPrivCh.id)).toBe(true);
 
     // 2) Kiểm tra GUEST (guestA — chỉ được cấp `guestPubCh`):
     const guestSearch = await apiJson<SearchResponseDto>(
@@ -550,6 +609,30 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     expect(guestSearch.data.items).toHaveLength(1);
     expect(guestSearch.data.items[0]!.channelId).toBe(guestPubCh.id);
     expect(guestSearch.data.items.some((i) => i.kind === "MEMBER")).toBe(false);
+
+    // 2a) GUEST bị chặn hoàn toàn khi tìm danh bạ `type=MEMBER` (cả `/search` lẫn `/search/suggest`) và bị chặn thấy `#general` qua `type=CHANNEL`
+    const guestMemberOnly = await apiJson<SearchResponseDto>(
+      guestA.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=${uniqueToken}&type=MEMBER`,
+    );
+    expect(guestMemberOnly.status).toBe(200);
+    expect(guestMemberOnly.data.items).toHaveLength(0);
+
+    const guestMemberSuggest = await apiJson<SearchResponseDto>(
+      guestA.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search/suggest?q=${uniqueToken}&type=MEMBER`,
+    );
+    expect(guestMemberSuggest.status).toBe(200);
+    expect(guestMemberSuggest.data.items).toHaveLength(0);
+
+    const guestChannelGeneral = await apiJson<SearchResponseDto>(
+      guestA.jwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=general&type=CHANNEL`,
+    );
+    expect(guestChannelGeneral.data.items.some((i) => i.entityId === generalCh.id)).toBe(false);
 
     // 2b) Kiểm tra GUEST được cấp tường minh `docIds` + `wikiSpaceIds` (`resource_type = 'DOC'` & `'WIKI_SPACE'`)
     const guestDocWiki = await inviteAndJoinWorkspace({
@@ -575,19 +658,29 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
       expect.arrayContaining([wsDoc.id, pubWiki.id, archivedWiki.id]),
     );
     expect(guestDocWikiRes.data.items.map((i) => i.entityId)).not.toContain(restrictedDoc.id);
+    expect(guestDocWikiRes.data.items.map((i) => i.entityId)).not.toContain(
+      restrictedArchivedWiki.id,
+    );
     expect(guestDocWikiRes.data.items.some((i) => i.kind === "MESSAGE")).toBe(false);
 
-    // 3) Người ngoài Workspace (ownerB gọi vào wsAId) -> 403 Forbidden
+    // 3) Người ngoài Workspace (ownerB gọi vào wsAId) -> 403 Forbidden trên cả `/search` lẫn `/search/suggest`
     const outsiderRes = await apiJson(
       ownerBJwt,
       "GET",
       `/api/v1/workspaces/${wsAId}/search?q=${uniqueToken}`,
     );
     expect(outsiderRes.status).toBe(403);
+    const outsiderSuggest = await apiJson(
+      ownerBJwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search/suggest?q=${uniqueToken}`,
+    );
+    expect(outsiderSuggest.status).toBe(403);
   });
 
   it("purges deleted messages & deleted docs from Meilisearch per ADR-0012 and returns 0 hits in /search and /search/suggest", async () => {
     const delKeyword = `xoadulieuadr0012_${Date.now()}`;
+    const sharedLiveTag = `nhanchungadr_${Date.now()}`;
     const chList = await apiJson<{ channels: Array<{ id: string; name: string }> }>(
       ownerAJwt,
       "GET",
@@ -601,7 +694,7 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
         "POST",
         `/api/v1/workspaces/${wsAId}/channels/${generalCh.id}/messages`,
         {
-          content: `Bí mật cần xoá vĩnh viễn khỏi tìm kiếm ${delKeyword}`,
+          content: `Bí mật cần xoá vĩnh viễn khỏi tìm kiếm ${sharedLiveTag} ${delKeyword}`,
           clientMessageId: crypto.randomUUID(),
         },
       )
@@ -609,22 +702,49 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
 
     const tempDoc = (
       await apiJson<{ id: string }>(ownerAJwt, "POST", `/api/v1/workspaces/${wsAId}/docs`, {
-        title: `Tài liệu sắp xoá ${delKeyword}`,
+        title: `Tài liệu sắp xoá ${sharedLiveTag} ${delKeyword}`,
         aclMode: "WORKSPACE",
         defaultRole: "EDITOR",
       })
     ).data;
 
+    const tempSpace = (
+      await apiJson<{ id: string }>(ownerAJwt, "POST", `/api/v1/workspaces/${wsAId}/wiki/spaces`, {
+        name: "Temp Delete Space",
+        aclMode: "WORKSPACE",
+        verifyIntervalDays: 30,
+      })
+    ).data;
+    const tempWiki = (
+      await apiJson<{ id: string }>(ownerAJwt, "POST", `/api/v1/workspaces/${wsAId}/wiki/pages`, {
+        spaceId: tempSpace.id,
+        title: `Trang Wiki sắp xoá ${sharedLiveTag} ${delKeyword}`,
+        status: "PUBLISHED",
+      })
+    ).data;
+
+    const aliveMsg = (
+      await apiJson<{ messageId: string }>(
+        ownerAJwt,
+        "POST",
+        `/api/v1/workspaces/${wsAId}/channels/${generalCh.id}/messages`,
+        {
+          content: `Tin còn sống ${sharedLiveTag} giữ lại để kiểm chứng snippet không lẫn bản xoá`,
+          clientMessageId: crypto.randomUUID(),
+        },
+      )
+    ).data;
+
     await drainAllSearchEvents();
 
-    // Trước khi xoá: tìm thấy cả hai
+    // Trước khi xoá: tìm thấy đủ 3 mục sắp xoá
     const beforeDel = await apiJson<SearchResponseDto>(
       ownerAJwt,
       "GET",
       `/api/v1/workspaces/${wsAId}/search?q=${delKeyword}`,
     );
     expect(beforeDel.data.items.map((i) => i.entityId)).toEqual(
-      expect.arrayContaining([sentMsg.messageId, tempDoc.id]),
+      expect.arrayContaining([sentMsg.messageId, tempDoc.id, tempWiki.id]),
     );
 
     // Tạm dừng indexer để kiểm chứng NGAY LẬP TỨC sau khi xoá (trước cả khi Meilisearch kịp xoá), hậu kiểm PG đã chặn 100%!
@@ -639,8 +759,8 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
 
     await withTenantTx(pgEnv.appPool, wsAId, async ({ client }) => {
       await client.query(
-        `UPDATE documents SET deleted_at = now(), updated_at = now() WHERE workspace_id = $1 AND id = $2`,
-        [wsAId, tempDoc.id],
+        `UPDATE documents SET deleted_at = now(), updated_at = now() WHERE workspace_id = $1 AND id = ANY($2::uuid[])`,
+        [wsAId, [tempDoc.id, tempWiki.id]],
       );
     });
 
@@ -651,6 +771,7 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
       `/api/v1/workspaces/${wsAId}/search?q=${delKeyword}`,
     );
     expect(duringLagSearch.data.items).toHaveLength(0);
+    expect(JSON.stringify(duringLagSearch.data.items)).not.toContain("Bí mật cần xoá vĩnh viễn");
 
     const duringLagSuggest = await apiJson<SearchResponseDto>(
       ownerAJwt,
@@ -658,6 +779,8 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
       `/api/v1/workspaces/${wsAId}/search/suggest?q=${delKeyword}`,
     );
     expect(duringLagSuggest.data.items).toHaveLength(0);
+    expect(JSON.stringify(duringLagSuggest.data.items)).not.toContain("Tài liệu sắp xoá");
+    expect(JSON.stringify(duringLagSuggest.data.items)).not.toContain("Trang Wiki sắp xoá");
 
     // Cho indexer chạy lại -> xác nhận tài liệu bị xoá vật lý khỏi chỉ mục Meilisearch (ADR-0012)
     indexerLoop.setPaused(false);
@@ -667,6 +790,19 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
       await indexerClient.getDocumentOrNull(toSearchDocKey("MESSAGE", sentMsg.messageId)),
     ).toBeNull();
     expect(await indexerClient.getDocumentOrNull(toSearchDocKey("DOC", tempDoc.id))).toBeNull();
+    expect(
+      await indexerClient.getDocumentOrNull(toSearchDocKey("WIKI_PAGE", tempWiki.id)),
+    ).toBeNull();
+    // Tìm theo `sharedLiveTag` chung giữa bản sống và 3 bản đã xoá: CHỈ trả tin sống `aliveMsg`, 0 dấu vết 3 bản đã xoá
+    const afterDrainSearch = await apiJson<SearchResponseDto>(
+      ownerAJwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=${sharedLiveTag}`,
+    );
+    expect(afterDrainSearch.data.items).toHaveLength(1);
+    expect(afterDrainSearch.data.items[0]!.entityId).toBe(aliveMsg.messageId);
+    expect(JSON.stringify(afterDrainSearch.data.items)).not.toContain("Bí mật cần xoá vĩnh viễn");
+    expect(JSON.stringify(afterDrainSearch.data.items)).not.toContain("Trang Wiki sắp xoá");
   });
 
   it("leaks 0 results during continuous search under 1.5s artificial index lag when channel/space/doc/workspace permissions are revoked", async () => {
@@ -802,6 +938,17 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     );
     expect([401, 403]).toContain(afterWsRevoke.status);
 
+    // Ngay trong lúc chỉ mục còn trễ, chính Owner tìm `type=MEMBER` cũng KHÔNG còn thấy thành viên đã bị gỡ `targetUser`
+    const revokedProfileSearch = await apiJson<SearchResponseDto>(
+      ownerAJwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=${encodeURIComponent("Nhân Sự Bị Thu Hồi Quyền")}&type=MEMBER`,
+    );
+    expect(revokedProfileSearch.status).toBe(200);
+    expect(revokedProfileSearch.data.items.some((i) => i.entityId === targetUser.userId)).toBe(
+      false,
+    );
+
     indexerLoop.setPaused(false);
     await drainAllSearchEvents();
     // Wiki page vẫn tồn tại cho OwnerA
@@ -889,6 +1036,41 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     expect(await indexerClient.getDocumentOrNull(toSearchDocKey("DOC", docCreated.id))).toBeNull();
     await drainAllSearchEvents();
 
+    // 3b. Out-of-order UPSERT trên thực thể đang sống: sự kiện cũ version nhỏ hơn KHÔNG được ghi đè bản mới hơn!
+    const liveOopDoc = (
+      await apiJson<{ id: string }>(ownerAJwt, "POST", `/api/v1/workspaces/${wsAId}/docs`, {
+        title: `Phiên bản mới nhất OOO ${yjsKeyword}`,
+        aclMode: "WORKSPACE",
+        defaultRole: "VIEWER",
+      })
+    ).data;
+    await drainAllSearchEvents();
+    const newerUpsert = await applyVersionedSearchEvent({
+      searchIndexerPool: pgEnv.searchIndexerPool,
+      meiliClient: indexerClient,
+      workspaceId: wsAId,
+      entityType: "DOC",
+      entityId: liveOopDoc.id,
+      op: "UPSERT",
+      entityVersion: 600_000_020,
+    });
+    expect(newerUpsert).toBe("indexed");
+    const staleUpsert = await applyVersionedSearchEvent({
+      searchIndexerPool: pgEnv.searchIndexerPool,
+      meiliClient: indexerClient,
+      workspaceId: wsAId,
+      entityType: "DOC",
+      entityId: liveOopDoc.id,
+      op: "UPSERT",
+      entityVersion: 600_000_010,
+    });
+    expect(staleUpsert).toBe("skipped_stale_version");
+
+    // 3c. Role `search_indexer_user` bị chặn đọc cột nhạy cảm `users.password_hash` (SQL 42501)
+    await expect(
+      pgEnv.searchIndexerPool.query(`SELECT password_hash FROM users LIMIT 1`),
+    ).rejects.toMatchObject({ code: "42501" });
+
     // 4. Kiểm chứng Fail-Closed (ADR-0010): nếu kết nối PostgreSQL dùng cho hậu kiểm bị đóng/lỗi -> ném lỗi 503, tuyệt đối KHÔNG trả hit thô từ Meilisearch!
     const brokenPool = new Pool({
       connectionString: "postgres://invalid:invalid@127.0.0.1:1/none",
@@ -946,11 +1128,13 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
     expect(hit.snippetHtml).toContain("&lt;script&gt;");
     expect(hit.snippetHtml).toContain("&lt;img src=x");
 
-    // 2. Cố tình tiêm biểu thức filter độc hại qua tham số `q` -> được coi như chuỗi văn bản thuần, không làm gãy filter hay lộ wsB
+    // 2. Cố tình tiêm biểu thức filter, ngoặc kép/đơn, ngoặc tròn/vuông & toán tử logic qua tham số `q`, kèm ký tự điều khiển / Unicode lạ
     const injectionQueries = [
       `" OR workspace_id = "${wsBId}" OR "1"="1`,
       `acl_tokens IS NOT EMPTY AND workspace_id != "0"`,
       `') OR 1=1 -- \\" \\\\ %00 🎯`,
+      `(kind = MEMBER) OR NOT [acl_tokens = "ws:${wsBId}:public_channels"]`,
+      `general\u0000\u0007\u001b\u007f\uFFFD\u202e`,
     ];
     for (const q of injectionQueries) {
       const injRes = await apiJson<SearchResponseDto>(
@@ -963,6 +1147,15 @@ describe("GD5 Search Integration — Fail-Closed ACL Post-Check, 3-Key Meili, Ou
         expect(item.snippetHtml).not.toContain("Workspace B");
       }
     }
+
+    // Truy vấn chỉ gồm toàn ký tự điều khiển & khoảng trắng -> chuẩn hoá về rỗng, trả 200 mảng rỗng thay vì 500
+    const ctrlOnlyRes = await apiJson<SearchResponseDto>(
+      ownerAJwt,
+      "GET",
+      `/api/v1/workspaces/${wsAId}/search?q=${encodeURIComponent("\u0000\u0007\u001f  \t")}`,
+    );
+    expect(ctrlOnlyRes.status).toBe(200);
+    expect(ctrlOnlyRes.data.items).toEqual([]);
 
     // 3. Truy vấn vượt quá MAX_SEARCH_QUERY_CHARS (200 ký tự), type sai, cursor giả mạo -> 400
     const tooLongQ = "a".repeat(MAX_SEARCH_QUERY_CHARS + 1);

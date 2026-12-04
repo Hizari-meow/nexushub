@@ -6,6 +6,7 @@ import {
   foldVietnameseSearchText,
   INDEPENDENT_VN_CORPUS_DOCS,
   INDEPENDENT_VN_QUERY_CASES,
+  normalizeUserSearchQuery,
   parseSentinelHighlight,
 } from "./index.js";
 
@@ -17,6 +18,10 @@ describe("GĐ5 Search Shared Utilities (Vietnamese Folding, Safe XSS Highlight, 
     expect(foldVietnameseSearchText("  Kiểm\u0000soát\n\ttruy cập   HÀNG ĐỢI ")).toBe(
       "kiem soat truy cap hang doi",
     );
+    expect(normalizeUserSearchQuery("  \u0000\u0007tìm\u001fkiếm\u007f   \uFFFD  ")).toBe(
+      "tìm kiếm \uFFFD",
+    );
+    expect(normalizeUserSearchQuery("\u0000\u0001\t\n\u001f")).toBe("");
   });
 
   it("escapes hostile XSS HTML/attributes while allowing only bare <mark> tags in sentinel highlight", () => {

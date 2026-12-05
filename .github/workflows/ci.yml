@@ -54,6 +54,10 @@ jobs:
       - name: E2E test (Playwright + Testcontainers)
         run: pnpm test:e2e
 
+      - name: Report flaky Playwright tests
+        if: always()
+        run: pnpm audit:e2e-flaky
+
   docker-build-verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15

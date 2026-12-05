@@ -8,6 +8,7 @@ export default defineConfig({
   workers: 1,
   retries: isCI ? 1 : 0,
   timeout: 45_000,
+  reporter: [["list"], ["json", { outputFile: "test-results/playwright-report.json" }]],
   use: {
     baseURL: process.env.E2E_BASE_URL ?? "http://127.0.0.1:3005",
     headless: true,

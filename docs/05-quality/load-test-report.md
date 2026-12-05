@@ -295,3 +295,23 @@ Mỗi truy vấn được đo xen kẽ trên cùng 60 câu hỏi × 3 vòng (`18
 | **Hydrate HTTP (`POST /internal/.../batch-range`, `100` lần/vòng)** | `7,00 / 12,38` | **`6,42 / 13,06`** | Trước: `14,13 / 12,38 / 10,80`<br/>Sau: `13,92 / 10,34 / 13,06` | Fastify trả `res.end()` 1 gói TCP nên không bị khựng `+40 ms` như Meilisearch; `node:http Keep-Alive` vẫn hạ `p50` `8,3%` (`7,00 -> 6,42 ms`). |
 | **Revalidate HTTP (`POST /internal/.../revalidate`, `50` lần/vòng)** | `14,06 / 19,65` | **`13,61 / 18,49`** | Trước: `19,65 / 20,01 / 8,99`<br/>Sau: `20,96 / 18,49 / 7,72` | Giảm nhẹ cả `p50` (`-3,2%`) lẫn `p95` (`-5,9%`). |
 | **WS E2E + Gateway->API Hydrate thật (`60` tin/vòng, miss cache)** | `37,05 / 66,10` | **`35,53 / 54,56`** | Trước: `66,10 / 54,78 / 70,32`<br/>Sau: `53,54 / 54,56 / 60,74` | **Giảm `p95` E2E `-17,5%` (`-11,54 ms`)**; `p99` ở cả hai biến thể đạt `64,65..75,22 ms` (giới hạn bởi nhịp poll Outbox). |
+
+### 8.10 Đo lại Chat WS (`500` kết nối, kênh `5.000` thành viên) trong Mạng Docker Compose Linux (`internal: true`) vs macOS Host
+
+- **Điều kiện đo (`internal: true`):** Kênh `PUBLIC` `5.000` thành viên (`channel_members` + `channel_sequences`), `500` kết nối WS xác thực đồng thời qua `ws://gateway-nodelay:3101/ws/chat`, xác minh `isLargeChannel = true` & `presenceMode = "pull"`, chạy `3` vòng × `60` tin (`15 ms/tin` across `20` senders, `30.000` khung nhận/vòng = `90.000` khung) bằng `node /app/bench-worker.mjs` trong container `driver` (`cpus: "2.00"`, cùng mạng `internal: true`, [benchmark-compose-net-results.json](./benchmark-compose-net-results.json)).
+
+| Thông số so sánh | macOS Host (`7` tiến trình native `127.0.0.1`, uncapped 16 cores, 4 Driver Shards) | Linux Docker Compose (`internal: true`, `gateway cpus="1.00"`, `1` Driver `cpus="2.00"`) |
+| --- | --- | --- |
+| **Tỉ lệ giao gói thành công (`500 × 60 × 3`)** | **`100%`** | **`100%`** (`30.000/30.000` cả 3 vòng) |
+| **Độ trễ E2E `p50` (ms)** | `~100–110` (mặc định) | **`226,54` trung vị** (`R1: 564,92`, `R2: 226,54`, `R3: 189,09`) |
+| **Độ trễ E2E `p95` (ms)** | **`149,53`** (mặc định) / `191,48` (`poll=40ms`) | **`535,25` trung vị** (`R1: 888,36`, `R2: 535,25`, `R3: 530,00`) |
+| **Độ trễ E2E `p99` (ms)** | — | **`755,80` trung vị** (`R1: 920,15`, `R2: 755,80`, `R3: 631,04`) |
+| **Pull Presence (`GET /presence`)** | `7,79 ms` (`p95`) | `p50 = 9,26 ms` / **`p95 = 75,46 ms`** (`30` lượt) |
+| **Gateway RSS sau tải** | `284,1 MiB` (`tsx` + workspace dev) | **`56,64 MiB / 1 GiB`** (`node:22-alpine` bản `--prod`) |
+
+- **Giải thích vì sao `p95` trên Linux Docker Compose (`535,25 ms`, vòng ấm `530–535 ms`) cao hơn macOS host (`149,53 ms`):**
+  1. **Giới hạn CPU cgroup container (`cpus: "1.00"` trên Gateway, `1.00` trên API, `0.75` trên Worker):** Khi phát tán `60 tin × 500 socket = 30.000` khung WS trong ~`0,9 s`, 1 vCPU của Gateway bị bão hoà ngắn hạn trong từng burst (Vòng `1` có thêm JIT warm-up nên lên `888,36 ms`, từ Vòng `2–3` ổn định ở `530–535 ms`). Trên macOS host trước đó, các tiến trình chạy trực tiếp không bị cgroup trần `1.00` CPU.
+  2. **Toàn bộ `500` WS client nhận nằm chung trong `1` container `driver` (`cpus: "2.00"`, `1` event loop):** Khác với macOS chia `4` tiến trình Driver Shard, dồn `500` client `ws.on("message")` + `JSON.parse` vào cùng `1` event loop vừa gửi vừa đo làm cộng thêm độ trễ xếp hàng ở chính bên nhận (`driver`).
+  3. **Chặng bridge `veth` + `netfilter`/conntrack Linux VM (`7.0.12-linuxkit`):** Mọi hop `driver ↔ gateway ↔ api ↔ postgres/redis` đi qua bridge ảo trong Docker Desktop VM thay vì loopback trực tiếp `127.0.0.1` trên macOS kernel.
+  4. **Ngược lại, RSS Gateway production rất thấp (`56,64 MiB` vs `284,1 MiB`):** Do image chạy JS đã biên dịch + `--prod` prune thay vì nạp `tsx` compiler trong bộ nhớ.
+  - *Kết luận:* Một container Gateway `cpus: "1.00"` vẫn giao đủ `100%` `90.000` khung, nhưng nếu yêu cầu `p95 < 300 ms` (`NFR-03`) khi kênh `500` người nhận dồn `60` tin/`0,9 s` trên Linux container thật, cần nâng quota CPU Gateway lên `>= 2.00` vCPU hoặc chạy `>= 2` replica Gateway sau Caddy.

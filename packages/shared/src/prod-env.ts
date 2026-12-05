@@ -114,6 +114,14 @@ export function assertProductionSecurityConfig(
         "SECURITY CONFIG ERROR: Dịch vụ API chỉ được phép nhận khóa chỉ-tìm MEILI_SEARCH_KEY; cấm truyền MEILI_MASTER_KEY hoặc MEILI_INDEXER_KEY vào API ngoài dev/test.",
       );
     }
+    if (
+      env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER &&
+      env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER.trim() !== ""
+    ) {
+      throw new Error(
+        "SECURITY CONFIG ERROR: SEARCH_BENCH_ALLOW_SQL_MODE_HEADER chỉ hợp lệ khi NODE_ENV là development/test; cấm đặt ở production.",
+      );
+    }
   }
 
   if (profile === "worker") {

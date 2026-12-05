@@ -343,6 +343,24 @@ describe("@nexushub/shared constants and schemas", () => {
       }),
     ).toThrow(/MEILI_INDEXER_KEY/);
     expect(() =>
+      assertProductionSecurityConfig("api", {
+        ...apiEnv,
+        SEARCH_BENCH_ALLOW_SQL_MODE_HEADER: "true",
+      }),
+    ).toThrow(/SEARCH_BENCH_ALLOW_SQL_MODE_HEADER/);
+    expect(() =>
+      assertProductionSecurityConfig("api", {
+        ...apiEnv,
+        SEARCH_BENCH_ALLOW_SQL_MODE_HEADER: "false",
+      }),
+    ).toThrow(/SEARCH_BENCH_ALLOW_SQL_MODE_HEADER/);
+    expect(() =>
+      assertProductionSecurityConfig("api", {
+        NODE_ENV: "development",
+        SEARCH_BENCH_ALLOW_SQL_MODE_HEADER: "true",
+      }),
+    ).not.toThrow();
+    expect(() =>
       assertProductionSecurityConfig("worker", {
         ...workerEnv,
         MEILI_MASTER_KEY: bootstrapEnv.MEILI_MASTER_KEY,

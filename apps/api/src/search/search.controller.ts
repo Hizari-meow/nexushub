@@ -1,10 +1,6 @@
 import { Controller, Get, Inject, Param, Query, Req, Res, UseGuards } from "@nestjs/common";
 import type { Response } from "express";
-import {
-  DEFAULT_SEARCH_LIMIT,
-  isLocalDevOrTestEnv,
-  type SearchResponseDto,
-} from "@nexushub/shared";
+import { DEFAULT_SEARCH_LIMIT, type SearchResponseDto } from "@nexushub/shared";
 import { AuthGuard, type AuthenticatedRequest } from "../auth/auth.guards.js";
 import {
   SearchService,
@@ -36,8 +32,9 @@ export class SearchController {
     let benchBatchMode: SearchBatchMode | undefined;
     let benchMeiliMode: SearchMeiliMode | undefined;
     let emitTimingHeader = false;
+    const nodeEnvMode = (process.env.NODE_ENV ?? "").trim().toLowerCase();
     if (
-      isLocalDevOrTestEnv(process.env) &&
+      (nodeEnvMode === "development" || nodeEnvMode === "test") &&
       process.env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER === "true"
     ) {
       const hdr = req.headers["x-bench-sql-mode"];

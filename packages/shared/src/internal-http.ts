@@ -90,6 +90,9 @@ export class InternalHttpClient {
     path: string,
     opts: { headers?: Record<string, string>; body?: string } = {},
   ): Promise<InternalHttpResponse> {
+    if (!path.startsWith("/")) {
+      throw new Error(`InternalHttpClient path must start with '/': ${path}`);
+    }
     const mergedHeaders: Record<string, string> = {
       ...this.defaultHeaders,
       ...(opts.headers ?? {}),
@@ -115,10 +118,25 @@ export class InternalHttpClient {
         method,
         headers,
         body: bodyStr,
+        redirect: "error",
         signal: globalThis.AbortSignal.timeout(this.timeoutMs),
       });
-      const bodyText = res.status === 204 ? "" : await res.text();
-      return { status: res.status, bodyText };
+      const contentLen = Number(res.headers.get("content-length") ?? "0");
+      if (Number.isFinite(contentLen) && contentLen > this.maxResponseBytes) {
+        throw new Error(
+          `Internal HTTP response exceeded maxResponseBytes (${this.maxResponseBytes})`,
+        );
+      }
+      if (res.status === 204) {
+        return { status: res.status, bodyText: "" };
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > this.maxResponseBytes) {
+        throw new Error(
+          `Internal HTTP response exceeded maxResponseBytes (${this.maxResponseBytes})`,
+        );
+      }
+      return { status: res.status, bodyText: buf.toString("utf8") };
     }
 
     const payloadBuf = bodyStr !== undefined ? Buffer.from(bodyStr, "utf8") : null;

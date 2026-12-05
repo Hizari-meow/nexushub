@@ -69,6 +69,32 @@ describe("SearchController benchmark header gate", () => {
     );
   });
 
+  it("fails closed and ignores x-bench-* headers when NODE_ENV is unset", async () => {
+    delete process.env.NODE_ENV;
+    process.env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER = "true";
+    const { controller, searchMock, req, res } = makeControllerAndMocks();
+
+    await controller.searchWorkspace(
+      "00000000-0000-4000-8000-000000000002",
+      "test",
+      "ALL",
+      undefined,
+      undefined,
+      undefined,
+      req,
+      res,
+    );
+
+    expect(searchMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sqlMode: undefined,
+        batchMode: undefined,
+        meiliMode: undefined,
+        onTiming: undefined,
+      }),
+    );
+  });
+
   it("allows x-bench-* headers only when NODE_ENV is development or test and flag is true", async () => {
     process.env.NODE_ENV = "test";
     process.env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER = "true";

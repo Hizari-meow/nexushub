@@ -80,6 +80,7 @@ export function createYjsDocsManager(deps: {
   awarenessRateLimitWindowSec?: number;
 }) {
   const gwId = deps.gwId ?? `gw-${crypto.randomUUID().slice(0, 8)}`;
+  const ownsApiClient = !deps.apiClient;
   const apiClient =
     deps.apiClient ??
     new InternalHttpClient(deps.internalApiUrl, {
@@ -981,6 +982,7 @@ export function createYjsDocsManager(deps: {
         room.ydoc.destroy();
       }
       rooms.clear();
+      if (ownsApiClient) apiClient.close();
     },
     flushAllAndClose: async () => {
       for (const room of rooms.values()) {
@@ -990,6 +992,7 @@ export function createYjsDocsManager(deps: {
         room.ydoc.destroy();
       }
       rooms.clear();
+      if (ownsApiClient) apiClient.close();
     },
   };
 }

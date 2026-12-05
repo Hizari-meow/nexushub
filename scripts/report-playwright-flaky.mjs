@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const DEFAULT_REPORT_PATH = "test-results/playwright-report.json";
 
@@ -57,6 +58,23 @@ export function extractPlaywrightOutcomes(report) {
   return { total, passedFirstTry, flaky, failed };
 }
 
+function escapeWorkflowProperty(value) {
+  return String(value)
+    .replace(/%/g, "%25")
+    .replace(/\r/g, "%0D")
+    .replace(/\n/g, "%0A")
+    .replace(/:/g, "%3A")
+    .replace(/,/g, "%2C");
+}
+
+function escapeWorkflowMessage(value) {
+  return String(value).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+}
+
+function escapeMarkdownCell(value) {
+  return String(value).replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+}
+
 function main() {
   const args = process.argv.slice(2);
   const failOnFlaky = args.includes("--fail-on-flaky");
@@ -89,10 +107,12 @@ function main() {
 
   if (process.env.GITHUB_ACTIONS === "true") {
     for (const item of summary.flaky) {
-      const loc = item.line ? `file=${item.file},line=${item.line}` : `file=${item.file}`;
-      console.log(
-        `::warning ${loc}::Flaky Playwright test (${item.attempts} attempts): ${item.title}`,
+      const safeFile = escapeWorkflowProperty(item.file);
+      const loc = item.line ? `file=${safeFile},line=${Number(item.line)}` : `file=${safeFile}`;
+      const msg = escapeWorkflowMessage(
+        `Flaky Playwright test (${item.attempts} attempts): ${item.title}`,
       );
+      console.log(`::warning ${loc}::${msg}`);
     }
   }
 
@@ -104,10 +124,10 @@ function main() {
     if (summary.flaky.length > 0) {
       lines.push("", "| Test | File | Attempts | First Failure |", "|---|---|---:|---|");
       for (const item of summary.flaky) {
-        const firstErr = (item.errors[0] ?? "").replace(/\r?\n/g, " ").slice(0, 120);
-        lines.push(
-          `| ${item.title} | \`${item.file}:${item.line ?? ""}\` | ${item.attempts} | ${firstErr} |`,
-        );
+        const firstErr = escapeMarkdownCell((item.errors[0] ?? "").slice(0, 120));
+        const safeTitle = escapeMarkdownCell(item.title);
+        const safeFile = escapeMarkdownCell(`${item.file}:${item.line ?? ""}`);
+        lines.push(`| ${safeTitle} | \`${safeFile}\` | ${item.attempts} | ${firstErr} |`);
       }
     }
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join("\n")}\n`);
@@ -118,4 +138,6 @@ function main() {
   }
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

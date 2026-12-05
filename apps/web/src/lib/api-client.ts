@@ -189,28 +189,32 @@ export async function apiRequest<T>(
     signal: options.signal,
   });
 
-  if (
-    res.status === 401 &&
-    options.token === undefined &&
-    !path.startsWith("/api/v1/auth/refresh") &&
-    !path.startsWith("/api/v1/auth/login") &&
-    !path.startsWith("/api/v1/auth/register")
-  ) {
-    // Nếu một request song song vừa cập nhật accessToken xong thì tái sử dụng ngay, tránh xoay vòng refresh dư thừa
+  for (let retry = 0; retry < 2; retry += 1) {
+    if (
+      res.status !== 401 ||
+      options.token !== undefined ||
+      path.startsWith("/api/v1/auth/refresh") ||
+      path.startsWith("/api/v1/auth/login") ||
+      path.startsWith("/api/v1/auth/register")
+    ) {
+      break;
+    }
+    // Nếu một request/tab song song vừa cập nhật accessToken xong thì tái sử dụng ngay, tránh xoay vòng refresh dư thừa
     const refreshed =
       inMemoryAccessToken && inMemoryAccessToken !== activeToken
         ? inMemoryAccessToken
         : await refreshAccessToken(activeToken);
-    if (refreshed) {
-      activeToken = refreshed;
-      res = await fetch(path, {
-        method: options.method ?? "GET",
-        headers: buildHeaders(activeToken),
-        credentials: "include",
-        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-        signal: options.signal,
-      });
+    if (!refreshed) {
+      break;
     }
+    activeToken = refreshed;
+    res = await fetch(path, {
+      method: options.method ?? "GET",
+      headers: buildHeaders(activeToken),
+      credentials: "include",
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: options.signal,
+    });
   }
 
   const data = (await res.json().catch((err) => {

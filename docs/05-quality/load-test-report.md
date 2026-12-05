@@ -10,6 +10,24 @@
 
 ---
 
+## 0. Kết quả Hiện hành (Current Active Baseline)
+
+Bảng dưới đây tổng hợp **chỉ một dòng cho mỗi chỉ số đang có hiệu lực**; mọi bảng thử nghiệm cũ hơn (`§2`, `§8.2`, `§8.5`) đều đã được đánh dấu **"đã được thay thế"** ở bên dưới.
+
+| Chỉ số Hiện hành | Giá trị Đo Chính thức | Điều kiện Đo | Môi trường Đo | Tham chiếu |
+| --- | --- | --- | --- | --- |
+| **Chat WS `500` kết nối / `5.000` TV (`NFR-03`)** | **`100%` giao gói**, **`p95 = 149,53 ms`** (`p50 = 93,56`, `p99 = 174,08`), RSS `284,1 MiB`, Pull presence `7,79 ms` | `poll=75ms`, `batch=50`, `10/5s`, `3` vòng × `60` tin, `50` senders, `4` Driver Shards | **macOS Host** (`7` tiến trình native `127.0.0.1`, 16 cores uncapped) | [§3](#3-đo-lại-với-đúng-cấu-hình-mặc-định-triển-khai-poll75ms-batch50-ratelimit105s-backpressure256-kib200) |
+| **Chat WS `500` kết nối / `5.000` TV (Container)** | **`100%` giao gói** (`90.000/90.000`), trung vị **`p50 = 226,54 ms`**, **`p95 = 535,25 ms`**, `p99 = 755,80 ms`, Gateway RSS **`56,64 MiB`**, Pull presence `p50=9,26 / p95=75,46 ms` | `3` vòng × `60` tin (`15ms/tin`, `20` senders), `1` Gateway `cpus: "1.00"`, `1` Driver `cpus: "2.00"` | **Linux Docker Compose** (`internal: true`, Docker Desktop `7.0.12-linuxkit`) | [§8.10](#810-đo-lại-chat-ws-500-kết-nối-kênh-5000-thành-viên-trong-mạng-docker-compose-linux-internal-true-vs-macos-host) |
+| **Hydrate nội bộ `Gateway -> API` (`batch-range`)** | **`p50 = 6,42 ms`**, **`p95 = 13,06 ms`** (trước đó dùng `fetch`: `7,00 / 12,38 ms`) | `100` lần gọi tuần tự/vòng × `3` vòng xen kẽ (`InternalHttpClient node:http Keep-Alive + noDelay`) | **Linux Docker Compose** (`internal: true`, `driver -> api:3100`) | [§8.9](#89-rà-soát-mọi-lời-gọi-http-nội-bộ-giữa-container--chuẩn-hoá-internalhttpclient-nodehttp-keep-alive--nodelay-3-vòng-compose-internal-true) |
+| **WS E2E + `Gateway -> API` Hydrate (miss cache)** | **`p50 = 35,53 ms`**, **`p95 = 54,56 ms`** (giảm `17,5%` so với `fetch` `37,05 / 66,10 ms`) | `60` tin/vòng × `3` vòng xen kẽ, `gateway-nodelay` vs `gateway-legacy`, xoay vòng `8` senders | **Linux Docker Compose** (`internal: true`, `gateway <-> api`) | [§8.9](#89-rà-soát-mọi-lời-gọi-http-nội-bộ-giữa-container--chuẩn-hoá-internalhttpclient-nodehttp-keep-alive--nodelay-3-vòng-compose-internal-true) |
+| **Tìm kiếm Toàn cục ACL E2E HTTP (`50.000` docs)** | **`p50 = 19,44..21,24 ms`**, **`p95 = 24,58..25,35 ms`**, `p99 = 28,07..31,31 ms` | `100/300/500` scopes, `3` vòng xen kẽ, `node:http noDelay` + tắt crop Meili + `slim` `5` trường + `adaptive` | **Linux Docker Compose** (`internal: true`, `0` cổng host-mapped) | [§8.8](#88-giải-thích-vì-sao-meilisearch-p95--47-ms-ở-gđ5-so-với-1012-ms-ở-spike-03b--tối-ưu-3-vòng-trên-50000-tài-liệu) |
+| **Meilisearch nội bộ `API -> Meilisearch` (`50k`)** | **`p95 = 6,74..7,83 ms`** (giảm `83,1%–85,0%` từ `44,83..46,29 ms` ở `fetch/undici`) | `100/300/500` scopes × `3` vòng, `InternalHttpClient` + Tenant Token HS256 | **Linux Docker Compose** (`internal: true`, `api -> meilisearch:7700`) | [§8.8](#88-giải-thích-vì-sao-meilisearch-p95--47-ms-ở-gđ5-so-với-1012-ms-ở-spike-03b--tối-ưu-3-vòng-trên-50000-tài-liệu) |
+| **Search Indexer (`1` Worker vs `2` Sharded Workers)** | `1` Worker: TB **`168,9`** / max **`183,2 ev/s`** (đỉnh **`482`**), `20×100` đạt **`170,2 ev/s`** (đỉnh `507`); `2` Workers: TB **`149,1 ev/s`**, giảm đỉnh **`110` (`4,4×`)** | `10` kênh PUBLIC × `20×100` × `3` vòng, `batchSize = 100`, `0` DLQ | **Linux Docker Compose** (`internal: true`, `worker -> meilisearch`) | [§8.6](#86-tác-động-ghi-tin-nhắn-sendmessage-dưới-tải-thường--kênh-nóng-20--100-hàng-đợi-outbox-thông-lượng-indexer--giám-sát) · [§8.7](#87-rủi-ro-bão-hoà-hàng-đợi-indexer--thử-nghiệm-mở-rộng-1-vs-2-sharded-workers-giữ-thứ-tự-theo-đối-tượng) |
+| **Mở Tài liệu Yjs CRDT `50.000` updates (Compacted)** | **`47,68 ms`** (`1k`: `12,69 ms`, `10k`: `24,52 ms`), DB batch write **`1.283,1 batches/s`** | `5` vòng/cỡ, `mergeUpdatesInChunks(..., 250)` + `FORCE RLS` | **macOS Host** + PG `16` / Redis `7` Docker | [§6](#6-kết-quả-đo-hiệu-năng-soạn-thảo-cộng-tác-gđ4a-tiptap-mit--yjs--compaction) |
+| **Cây Wiki `10.000` trang (`Lazy Root` vs Full)** | **`77,57 ms`** (**`14.214` B** payload, `518×` nhỏ hơn full `187,27 ms` / `7.362.383` B); Worker stale `10k`: **`93,02 ms`** | `parentId=root&limit=50`, `5` vòng (tree) / `3` vòng (worker), `withTenantTx` (`FORCE RLS`) | **macOS Host** + PG `16` / Redis `7` Docker | [§7-kết-quả-đo-hiệu-năng-gđ4b-wiki-1k--10k-cây-trang-backlinks-acl--stale-worker](#7-kết-quả-đo-hiệu-năng-gđ4b-wiki-1k--10k-cây-trang-backlinks-acl--stale-worker) |
+
+---
+
 ## 1. Cấu hình Máy & Kiến trúc Tách Tiến trình Đo Thật
 
 - **Hệ điều hành:** macOS `Darwin 24.6.0` (`x64`)
@@ -27,6 +45,8 @@
 ---
 
 ## 2. Kết quả Đo Đa Mốc Tách Tiến trình & Chia `4` Shards Sinh Tải (`poll=40ms`, `MAX=100000`)
+
+> **Trạng thái mục này:** *(Số liệu cấu hình cũ `poll=40ms` đã được thay thế bởi [§3](#3-đo-lại-với-đúng-cấu-hình-mặc-định-triển-khai-poll75ms-batch50-ratelimit105s-backpressure256-kib200) cấu hình mặc định triển khai và [§8.10](#810-đo-lại-chat-ws-500-kết-nối-kênh-5000-thành-viên-trong-mạng-docker-compose-linux-internal-true-vs-macos-host) trong Docker Compose Linux.)*
 
 | Mốc WS | WS đạt được (`achieved`) | Giao đủ (%) | WS E2E `p50` (ms) | WS E2E `p95` (ms) | WS E2E `p99` *(chỉ báo)* (ms) | Pull Presence `p95` (ms) | **Gateway CPU / EL `p95` / RSS** | API CPU (%) | Worker CPU (%) | **Driver Max Shard CPU / EL `p95`** |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -141,6 +161,8 @@ Cấu hình chi tiết chuẩn triển khai được ghi tại [deployment-guide
 
 ### 8.2 Độ trễ Tìm kiếm E2E qua HTTP API Theo Quy mô Dữ liệu (`1k / 10k / 50k`, Gộp 3 Vòng, `180` truy vấn/ô)
 
+> **Trạng thái mục này:** *(Số liệu `50k` bản GĐ5 gốc dùng `legacy_3x` + `fetch/undici` ở bảng dưới đây **đã được thay thế** bởi [§8.8](#88-giải-thích-vì-sao-meilisearch-p95--47-ms-ở-gđ5-so-với-1012-ms-ở-spike-03b--tối-ưu-3-vòng-trên-50000-tài-liệu) sau tối ưu `node:http TCP_NODELAY + slim` xuống `24,58..25,35 ms`.)*
+
 Mỗi truy vấn đi đủ toàn bộ chuỗi: `AuthGuard` (JWT + Redis session/user revoke + PostgreSQL membership) -> Đọc ACL 1 câu SQL -> Meilisearch `POST /indexes/.../search` (với Tenant Token HS256) -> Hậu kiểm fail-closed live trên PostgreSQL (`FORCE RLS`).
 
 | Quy mô Corpus | Số phạm vi quyền | E2E `p50` (gộp 3 vòng) | E2E `p95` (gộp 3 vòng) | E2E `p99` (gộp 3 vòng) | Theo từng Vòng `p95` (`R1 / R2 / R3`) | Thời gian `reindex` (`R1 / R2 / R3`) |
@@ -176,6 +198,8 @@ Thay vì thực thi 4 câu SQL rời rạc để tổng hợp `acl_tokens` và m
 | **`sendMessage` có Search Trigger + Worker chạy nền** | `360` tin nhắn (`120` × 3 vòng), `6` SQL client | **`p50 17,05 ms` \| `p95 31,28 ms` \| `p99 39,31 ms`** (`+1,23 ms` ở `p50`) | Vẫn giữ nguyên **`O(1)` (`6` câu SQL phía API)**, hoàn toàn không gọi Meilisearch đồng bộ trong request chat. |
 
 ### 8.5 Đối chiếu PASS/FAIL với Tiêu chí Khoá trước `SPIKE-03B`, Phân rã Độ trễ Theo Chặng & Tối ưu Lô Ứng viên (`50.000` tài liệu, 3 Vòng)
+
+> **Trạng thái mục này:** *(Các con số `p95` `63,98..67,92 ms` tiền-`TCP_NODELAY` ở bảng này **đã được thay thế** bởi kết quả tối ưu hiện hành `24,58..25,35 ms` tại [§8.8](#88-giải-thích-vì-sao-meilisearch-p95--47-ms-ở-gđ5-so-với-1012-ms-ở-spike-03b--tối-ưu-3-vòng-trên-50000-tài-liệu).)*
 
 **Nguồn đo mới:** `node scripts/run-benchmark-gd5.mjs --breakdown-only` ([benchmark-gd5-breakdown.json](./benchmark-gd5-breakdown.json), `0` cổng host-mapped, `180` truy vấn/ô gộp 3 vòng, `50.000` docs).
 

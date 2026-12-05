@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
-import http from "node:http";
-import https from "node:https";
+import { InternalHttpClient } from "./internal-http.js";
 import { isLocalDevOrTestEnv, type EnvMap } from "./prod-env.js";
 
 export const MEILI_SEARCH_INDEX_UID = "nexushub_search";
@@ -78,11 +77,7 @@ export interface MeiliHttpClientOptions {
 
 export class MeiliHttpClient {
   private readonly baseUrl: string;
-  private readonly timeoutMs: number;
-  private readonly useFetch: boolean;
-  private readonly parsedBaseUrl: URL;
-  private readonly httpAgent: http.Agent | null;
-  private readonly httpsAgent: https.Agent | null;
+  private readonly httpClient: InternalHttpClient;
 
   constructor(
     host: string,
@@ -90,137 +85,17 @@ export class MeiliHttpClient {
     timeoutOrOptions: number | MeiliHttpClientOptions = 8_000,
   ) {
     this.baseUrl = host.replace(/\/+$/, "");
-    this.parsedBaseUrl = new URL(this.baseUrl);
-    if (this.parsedBaseUrl.protocol !== "http:" && this.parsedBaseUrl.protocol !== "https:") {
-      throw new Error(`Unsupported Meilisearch protocol: ${this.parsedBaseUrl.protocol}`);
-    }
     const opts =
       typeof timeoutOrOptions === "number" ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
-    this.timeoutMs = opts.timeoutMs ?? 8_000;
-    this.useFetch = Boolean(opts.useFetch);
-    if (!this.useFetch) {
-      this.httpAgent =
-        this.parsedBaseUrl.protocol === "http:"
-          ? new http.Agent({ keepAlive: true, noDelay: true, maxSockets: 64 })
-          : null;
-      this.httpsAgent =
-        this.parsedBaseUrl.protocol === "https:"
-          ? new https.Agent({ keepAlive: true, noDelay: true, maxSockets: 64 })
-          : null;
-    } else {
-      this.httpAgent = null;
-      this.httpsAgent = null;
-    }
+    this.httpClient = new InternalHttpClient(this.baseUrl, {
+      timeoutMs: opts.timeoutMs ?? 8_000,
+      useFetch: opts.useFetch,
+      maxSockets: 64,
+    });
   }
 
   close(): void {
-    this.httpAgent?.destroy();
-    this.httpsAgent?.destroy();
-  }
-
-  private async rawRequest(
-    method: string,
-    path: string,
-    headers: Record<string, string>,
-    bodyStr?: string,
-  ): Promise<{ status: number; bodyText: string }> {
-    if (this.useFetch) {
-      const res = await fetch(`${this.baseUrl}${path}`, {
-        method,
-        headers,
-        body: bodyStr,
-        signal: globalThis.AbortSignal.timeout(this.timeoutMs),
-      });
-      const bodyText = res.status === 204 ? "" : await res.text();
-      return { status: res.status, bodyText };
-    }
-
-    // Dùng node:http/https Keep-Alive + TCP_NODELAY + Content-Length tường minh để loại bỏ
-    // khựng TCP Delayed ACK (~40 ms trên Linux bridge Docker) gặp ở fetch/undici.
-    const payloadBuf = bodyStr !== undefined ? Buffer.from(bodyStr, "utf8") : null;
-    const reqHeaders: Record<string, string> = { ...headers };
-    if (payloadBuf !== null) {
-      reqHeaders["Content-Length"] = String(payloadBuf.byteLength);
-    }
-
-    const basePath = this.parsedBaseUrl.pathname === "/" ? "" : this.parsedBaseUrl.pathname;
-    const isHttps = this.parsedBaseUrl.protocol === "https:";
-    const transport = isHttps ? https : http;
-    const agent = isHttps ? (this.httpsAgent ?? undefined) : (this.httpAgent ?? undefined);
-    const maxResponseBytes = 64 * 1024 * 1024;
-
-    return new Promise<{ status: number; bodyText: string }>((resolve, reject) => {
-      let settled = false;
-      let req: http.ClientRequest | null = null;
-      const deadline = setTimeout(() => {
-        const err = new Error(`Meilisearch request timed out after ${this.timeoutMs}ms`);
-        if (req) {
-          req.destroy(err);
-        } else if (!settled) {
-          settled = true;
-          reject(err);
-        }
-      }, this.timeoutMs);
-
-      const finish = (err: Error | null, value?: { status: number; bodyText: string }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(deadline);
-        if (err) {
-          reject(err);
-        } else {
-          resolve(value!);
-        }
-      };
-
-      req = transport.request(
-        {
-          protocol: this.parsedBaseUrl.protocol,
-          hostname: this.parsedBaseUrl.hostname,
-          port: this.parsedBaseUrl.port ? Number(this.parsedBaseUrl.port) : isHttps ? 443 : 80,
-          path: `${basePath}${path}`,
-          method,
-          agent,
-          headers: reqHeaders,
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          let totalBytes = 0;
-          res.on("data", (chunk: Buffer | string) => {
-            const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-            totalBytes += buf.byteLength;
-            if (totalBytes > maxResponseBytes) {
-              const sizeErr = new Error(
-                `Meilisearch response exceeded maxResponseBytes (${maxResponseBytes})`,
-              );
-              req?.destroy(sizeErr);
-              finish(sizeErr);
-              return;
-            }
-            chunks.push(buf);
-          });
-          res.on("end", () => {
-            finish(null, {
-              status: res.statusCode ?? 500,
-              bodyText: chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "",
-            });
-          });
-          res.on("close", () => {
-            if (!settled && !res.complete) {
-              finish(new Error("Meilisearch response stream closed prematurely"));
-            }
-          });
-          res.on("error", (err) => finish(err));
-        },
-      );
-      req.setNoDelay(true);
-      req.on("error", (err) => finish(err));
-      if (payloadBuf !== null) {
-        req.end(payloadBuf);
-      } else {
-        req.end();
-      }
-    });
+    this.httpClient.close();
   }
 
   private async request<T>(
@@ -241,7 +116,7 @@ export class MeiliHttpClient {
       headers["Content-Type"] = "application/json";
     }
 
-    const res = await this.rawRequest(method, path, headers, bodyStr);
+    const res = await this.httpClient.request(method, path, { headers, body: bodyStr });
 
     if (res.status < 200 || res.status >= 300) {
       let errMsg = `Meilisearch HTTP ${res.status} on ${method} ${path}`;

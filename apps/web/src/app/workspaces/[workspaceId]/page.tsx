@@ -348,7 +348,7 @@ export default function WorkspaceDetailPage() {
         if (!token || cancelled) return;
         const [cfgRes, ticketRes] = await Promise.all([
           fetch("/api/runtime-config").then((r) => r.json() as Promise<{ wsUrl: string }>),
-          apiRequest<{ ticket: string }>("/api/v1/ws-ticket", { method: "POST", token }),
+          apiRequest<{ ticket: string }>("/api/v1/ws-ticket", { method: "POST" }),
         ]);
         if (cancelled) return;
 

@@ -19,6 +19,7 @@ import {
   type DocRole,
   type WorkspaceRole,
 } from "@nexushub/shared";
+import { InternalHttpClient } from "@nexushub/shared/internal-http";
 import type { Logger, ServiceMetrics } from "@nexushub/observability";
 import { runSingleFlight } from "./single-flight.js";
 import { createYjsDocsManager } from "./yjs-docs.js";
@@ -90,12 +91,23 @@ export function createGatewayServer(deps: {
   yjsRateLimitMax?: number;
   yjsMaxAwarenessBytes?: number;
   yjsAwarenessRateLimitMax?: number;
+  useFetchInternalHttp?: boolean;
 }) {
   const secretKey = resolveJwtSecret();
   const graceSeconds = deps.expiryGraceSeconds ?? 60;
   const internalApiUrl =
-    deps.internalApiUrl ?? `http://127.0.0.1:${process.env.API_PORT ?? "3100"}`;
+    deps.internalApiUrl ??
+    process.env.INTERNAL_API_URL ??
+    `http://127.0.0.1:${process.env.API_PORT ?? "3100"}`;
   const internalSecret = deps.internalApiSecret ?? resolveInternalApiSecret();
+  const apiClient = new InternalHttpClient(internalApiUrl, {
+    timeoutMs: 8_000,
+    maxSockets: 128,
+    useFetch: deps.useFetchInternalHttp ?? process.env.INTERNAL_HTTP_USE_FETCH === "true",
+    defaultHeaders: {
+      "x-internal-secret": internalSecret,
+    },
+  });
   const heartbeatMs = deps.heartbeatIntervalMs ?? WS_HEARTBEAT_INTERVAL_MS;
   const revalidateMs =
     deps.channelRevalidateIntervalMs ??
@@ -118,6 +130,7 @@ export function createGatewayServer(deps: {
     logger: deps.logger,
     internalApiUrl,
     internalSecret,
+    apiClient,
     debounceMs: deps.yjsDebounceMs,
     maxBufferedBytes,
     maxPendingFrames,
@@ -295,22 +308,15 @@ export function createGatewayServer(deps: {
 
     const fetchMin = Math.min(...targetSeqs);
     const fetchMax = Math.max(...targetSeqs);
-    const res = await fetch(`${internalApiUrl}/internal/v1/chat/messages/batch-range`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-internal-secret": internalSecret,
-      },
-      body: JSON.stringify({
-        workspaceId: wsId,
-        channelId,
-        minSeq: fetchMin,
-        maxSeq: fetchMax,
-      }),
+    const res = await apiClient.postJson("/internal/v1/chat/messages/batch-range", {
+      workspaceId: wsId,
+      channelId,
+      minSeq: fetchMin,
+      maxSeq: fetchMax,
     });
     if (!res.ok) return;
 
-    const data = (await res.json()) as { items: ChatMessageItem[] };
+    const data = res.json<{ items: ChatMessageItem[] }>();
     for (const item of data.items) {
       const k = cacheKeyFor(wsId, channelId, item.seq);
       const epochBefore = localEpochBefore.get(item.seq) ?? 0;
@@ -730,16 +736,12 @@ export function createGatewayServer(deps: {
 
     for (const [wsId, channelSet] of byWs.entries()) {
       try {
-        const res = await fetch(`${internalApiUrl}/internal/v1/chat/seq-snapshot`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-internal-secret": internalSecret,
-          },
-          body: JSON.stringify({ workspaceId: wsId, channelIds: Array.from(channelSet) }),
+        const res = await apiClient.postJson("/internal/v1/chat/seq-snapshot", {
+          workspaceId: wsId,
+          channelIds: Array.from(channelSet),
         });
         if (!res.ok) continue;
-        const data = (await res.json()) as { channelSeqs?: Record<string, number> };
+        const data = res.json<{ channelSeqs?: Record<string, number> }>();
         const fullSeqs = data.channelSeqs ?? {};
         for (const conn of connections) {
           if (conn.workspaceId !== wsId || conn.subscribedChannels.size === 0) continue;
@@ -904,12 +906,11 @@ export function createGatewayServer(deps: {
           const targets = getChannelTargets(wsId, channelId);
 
           if (evt.eventType === "chat.message_updated") {
-            const res = await fetch(
-              `${internalApiUrl}/internal/v1/chat/messages/${encodeURIComponent(messageId)}?workspaceId=${encodeURIComponent(wsId)}`,
-              { headers: { "x-internal-secret": internalSecret } },
+            const res = await apiClient.get(
+              `/internal/v1/chat/messages/${encodeURIComponent(messageId)}?workspaceId=${encodeURIComponent(wsId)}`,
             );
             if (!res.ok) return;
-            const updatedItem = (await res.json()) as ChatMessageItem;
+            const updatedItem = res.json<ChatMessageItem>();
             putLocalCache(wsId, channelId, updatedItem);
             if (targets.length === 0) return;
             for (const target of targets) {
@@ -1010,21 +1011,20 @@ export function createGatewayServer(deps: {
       }
       const { channelId } = subParsed.data;
       try {
-        const accessRes = await fetch(
-          `${internalApiUrl}/internal/v1/chat/channels/${channelId}/access?workspaceId=${encodeURIComponent(conn.workspaceId)}&userId=${encodeURIComponent(conn.userId)}&role=${encodeURIComponent(conn.role)}`,
-          { headers: { "x-internal-secret": internalSecret } },
+        const accessRes = await apiClient.get(
+          `/internal/v1/chat/channels/${channelId}/access?workspaceId=${encodeURIComponent(conn.workspaceId)}&userId=${encodeURIComponent(conn.userId)}&role=${encodeURIComponent(conn.role)}`,
         );
         if (!accessRes.ok) {
           sendSocketEnvelope(conn, "ws.error", { code: "CHANNEL_ACCESS_DENIED", channelId });
           return;
         }
-        const accessJson = (await accessRes.json()) as {
+        const accessJson = accessRes.json<{
           allowed: boolean;
           currentLastSeq: number;
           memberCount?: number;
           isLargeChannel?: boolean;
           presenceMode?: "push" | "pull";
-        };
+        }>();
         if (!accessJson.allowed) {
           sendSocketEnvelope(conn, "ws.error", { code: "CHANNEL_ACCESS_DENIED", channelId });
           return;
@@ -1100,30 +1100,25 @@ export function createGatewayServer(deps: {
         return;
       }
       try {
-        const apiRes = await fetch(`${internalApiUrl}/internal/v1/chat/messages`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-internal-secret": internalSecret,
-          },
-          body: JSON.stringify({
-            workspaceId: conn.workspaceId,
-            channelId: sendParsed.data.channelId,
-            senderId: conn.userId,
-            senderRole: conn.role,
-            content: sendParsed.data.content,
-            clientMessageId: sendParsed.data.clientMessageId,
-            parentMessageId: sendParsed.data.parentMessageId,
-            alsoSendToChannel: sendParsed.data.alsoSendToChannel,
-            mentionedUserIds: sendParsed.data.mentionedUserIds,
-            mentionChannel: sendParsed.data.mentionChannel,
-          }),
+        const apiRes = await apiClient.postJson("/internal/v1/chat/messages", {
+          workspaceId: conn.workspaceId,
+          channelId: sendParsed.data.channelId,
+          senderId: conn.userId,
+          senderRole: conn.role,
+          content: sendParsed.data.content,
+          clientMessageId: sendParsed.data.clientMessageId,
+          parentMessageId: sendParsed.data.parentMessageId,
+          alsoSendToChannel: sendParsed.data.alsoSendToChannel,
+          mentionedUserIds: sendParsed.data.mentionedUserIds,
+          mentionChannel: sendParsed.data.mentionChannel,
         });
         if (!apiRes.ok) {
-          const errJson = (await apiRes.json().catch(() => ({}))) as {
-            code?: string;
-            message?: string;
-          };
+          let errJson: { code?: string; message?: string } = {};
+          try {
+            errJson = apiRes.json<{ code?: string; message?: string }>();
+          } catch {
+            // bỏ qua body lỗi không phải JSON
+          }
           sendEnvelope(conn.ws, "ws.error", {
             code: errJson.code ?? "CHAT_SEND_FAILED",
             message: errJson.message ?? "Gửi tin nhắn thất bại",
@@ -1131,12 +1126,12 @@ export function createGatewayServer(deps: {
           });
           return;
         }
-        const ack = (await apiRes.json()) as {
+        const ack = apiRes.json<{
           status: "CREATED" | "DUPLICATE";
           messageId: string;
           seq: number;
           createdAt: string;
-        };
+        }>();
         sendEnvelope(conn.ws, "chat.ack", {
           channelId: sendParsed.data.channelId,
           clientMessageId: sendParsed.data.clientMessageId,
@@ -1395,19 +1390,15 @@ export function createGatewayServer(deps: {
           userId,
           channelIds: Array.from(chSet),
         }));
-        const res = await fetch(`${internalApiUrl}/internal/v1/chat/subscriptions/revalidate`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-internal-secret": internalSecret,
-          },
-          body: JSON.stringify({ workspaceId: wsId, checks }),
+        const res = await apiClient.postJson("/internal/v1/chat/subscriptions/revalidate", {
+          workspaceId: wsId,
+          checks,
         });
         if (!res.ok) continue;
-        const data = (await res.json()) as {
+        const data = res.json<{
           activeUserIds: string[];
           allowedByUser: Record<string, string[]>;
-        };
+        }>();
         const activeSet = new Set(data.activeUserIds);
 
         for (const conn of connections) {
@@ -1478,6 +1469,7 @@ export function createGatewayServer(deps: {
       }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      apiClient.close();
     },
     close: async () => {
       clearInterval(expiryTimer);
@@ -1498,6 +1490,7 @@ export function createGatewayServer(deps: {
       }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      apiClient.close();
     },
   };
 }

@@ -21,6 +21,7 @@ const deployGuide = readText("docs/04-operations/deployment-guide.md");
 const meiliOpt = readJson("docs/05-quality/benchmark-gd5-meili-opt.json");
 const indexerScaling = readJson("docs/05-quality/benchmark-gd5-indexer-scaling.json");
 const writeImpact = readJson("docs/05-quality/benchmark-gd5-write-impact.json");
+const composeNet = readJson("docs/05-quality/benchmark-compose-net-results.json");
 
 const errors = [];
 
@@ -131,6 +132,43 @@ for (const token of [
 ]) {
   assertPresentAll(loadReport, "load-test-report.md (JSON parity)", [token]);
   assertPresentAll(readme, "README.md (JSON parity)", [token]);
+}
+
+// 4. Kiểm tra bảng "## 0. Kết quả Hiện hành" và đánh dấu mục cũ "đã được thay thế"
+const startIdx = loadReport.indexOf("## 0. Kết quả Hiện hành");
+const endIdx = loadReport.indexOf("## 1. Cấu hình Máy");
+if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) {
+  errors.push('load-test-report.md: missing "## 0. Kết quả Hiện hành" summary table at top');
+} else {
+  const activeTableSection = loadReport.slice(startIdx, endIdx);
+  assertPresentAll(activeTableSection, "load-test-report.md §0", [
+    "macOS Host",
+    "Linux Docker Compose",
+    "149,53 ms",
+    normalizeNumText(composeNet.load500Ws.p50MedianMs),
+    normalizeNumText(composeNet.load500Ws.p95MedianMs),
+    normalizeNumText(composeNet.containerStats.after["nhcomposenet-gateway-nodelay-1"].usedMiB),
+    normalizeNumText(composeNet.internalHttp.hydrateBatchRange.afterNoDelayP50Median),
+    normalizeNumText(composeNet.internalHttp.hydrateBatchRange.afterNoDelayP95Median),
+    normalizeNumText(composeNet.wsHydrateE2e.afterNoDelayP50Median),
+    normalizeNumText(composeNet.wsHydrateE2e.afterNoDelayP95Median),
+    opt500P95,
+    opt500MeiliP95,
+    max1Worker,
+    avg1Worker,
+    avg2Worker,
+    peak1Worker,
+    peak2Worker,
+    "47,68 ms",
+    "1.283,1 batches/s",
+    "77,57 ms",
+    "14.214",
+    "93,02 ms",
+  ]);
+}
+
+if (!loadReport.toLowerCase().includes("đã được thay thế")) {
+  errors.push('load-test-report.md: superseded sections must be marked "đã được thay thế"');
 }
 
 if (errors.length > 0) {

@@ -12,6 +12,7 @@ import {
   type ChatMessageItem,
   type UnreadChannelSummaryItem,
 } from "@nexushub/shared";
+import { InternalHttpClient } from "@nexushub/shared/internal-http";
 import { startOutboxRelayLoop } from "@nexushub/worker";
 import {
   startPostgresTestEnv,
@@ -970,30 +971,31 @@ describe("GD3b Collaboration Integration (Edit/Delete, Threads, Reactions, Menti
       staleBatchEntered = resolve;
     });
 
-    const origFetch = globalThis.fetch.bind(globalThis);
+    const origReq = InternalHttpClient.prototype.request;
     let intercepted = false;
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (
-        !intercepted &&
-        url.includes("/internal/v1/chat/messages/batch-range") &&
-        typeof init?.body === "string" &&
-        init.body.includes(ch.id)
+    const reqSpy = vi
+      .spyOn(InternalHttpClient.prototype, "request")
+      .mockImplementation(async function (
+        this: InternalHttpClient,
+        method: string,
+        urlPath: string,
+        opts?: { headers?: Record<string, string>; body?: string },
       ) {
-        intercepted = true;
-        // Đọc bản cũ tại T=0 rồi giữ response lơ lửng chờ mutation chen ngang xảy ra
-        const realRes = await origFetch(input, init);
-        const bodyText = await realRes.text();
-        staleBatchEntered();
-        await staleBatchHolding;
-        return new Response(bodyText, {
-          status: realRes.status,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return origFetch(input, init);
-    });
+        if (
+          !intercepted &&
+          urlPath.includes("/internal/v1/chat/messages/batch-range") &&
+          typeof opts?.body === "string" &&
+          opts.body.includes(ch.id)
+        ) {
+          intercepted = true;
+          // Đọc bản cũ tại T=0 rồi giữ response lơ lửng chờ mutation chen ngang xảy ra
+          const realRes = await origReq.call(this, method, urlPath, opts);
+          staleBatchEntered();
+          await staleBatchHolding;
+          return realRes;
+        }
+        return origReq.call(this, method, urlPath, opts);
+      });
 
     try {
       // Gửi tin seq=1 -> kích hoạt batch-range đọc bản "original-v0" tại T=0 rồi đứng chờ
@@ -1063,7 +1065,8 @@ describe("GD3b Collaboration Integration (Edit/Delete, Threads, Reactions, Menti
       );
       expect(await gwRedis.get(`cache:msg:${wsId}:${ch.id}:${msg2.seq}`)).toBeNull();
     } finally {
-      fetchSpy.mockRestore();
+      releaseStaleBatch();
+      reqSpy.mockRestore();
       bobConn.ws.close();
     }
   });

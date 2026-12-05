@@ -21,6 +21,7 @@ import {
   type DocRole,
   type WorkspaceRole,
 } from "@nexushub/shared";
+import { InternalHttpClient } from "@nexushub/shared/internal-http";
 import type { Logger } from "@nexushub/observability";
 
 export const DOC_MSG_SYNC = 0;
@@ -64,6 +65,7 @@ export function createYjsDocsManager(deps: {
   logger: Logger;
   internalApiUrl: string;
   internalSecret: string;
+  apiClient?: InternalHttpClient;
   debounceMs?: number;
   maxBufferedBytes: number;
   maxPendingFrames: number;
@@ -78,6 +80,13 @@ export function createYjsDocsManager(deps: {
   awarenessRateLimitWindowSec?: number;
 }) {
   const gwId = deps.gwId ?? `gw-${crypto.randomUUID().slice(0, 8)}`;
+  const ownsApiClient = !deps.apiClient;
+  const apiClient =
+    deps.apiClient ??
+    new InternalHttpClient(deps.internalApiUrl, {
+      timeoutMs: 8_000,
+      defaultHeaders: { "x-internal-secret": deps.internalSecret },
+    });
   const debounceMs =
     deps.debounceMs ?? Number(process.env.YJS_BATCH_DEBOUNCE_MS ?? YJS_BATCH_DEBOUNCE_MS);
   const maxFrameBytes =
@@ -186,18 +195,11 @@ export function createYjsDocsManager(deps: {
     const merged = batch.length === 1 ? batch[0]! : Y.mergeUpdates(batch);
 
     const run = (async () => {
-      const res = await fetch(
-        `${deps.internalApiUrl}/internal/v1/docs/${encodeURIComponent(room.docId)}/yjs-updates`,
+      const res = await apiClient.postJson(
+        `/internal/v1/docs/${encodeURIComponent(room.docId)}/yjs-updates`,
         {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-internal-secret": deps.internalSecret,
-          },
-          body: JSON.stringify({
-            workspaceId: room.workspaceId,
-            updateBase64: Buffer.from(merged).toString("base64"),
-          }),
+          workspaceId: room.workspaceId,
+          updateBase64: Buffer.from(merged).toString("base64"),
         },
       );
       if (!res.ok) {
@@ -287,9 +289,8 @@ export function createYjsDocsManager(deps: {
         await deps.redisSub.subscribe(redisTopic);
       }
 
-      const stateRes = await fetch(
-        `${deps.internalApiUrl}/internal/v1/docs/${encodeURIComponent(docId)}/state?workspaceId=${encodeURIComponent(workspaceId)}`,
-        { headers: { "x-internal-secret": deps.internalSecret } },
+      const stateRes = await apiClient.get(
+        `/internal/v1/docs/${encodeURIComponent(docId)}/state?workspaceId=${encodeURIComponent(workspaceId)}`,
       );
       if (!stateRes.ok) {
         if (subscribedDocTopics.delete(redisTopic)) {
@@ -297,7 +298,7 @@ export function createYjsDocsManager(deps: {
         }
         throw new Error(`Failed loading doc state (${stateRes.status})`);
       }
-      const stateData = (await stateRes.json()) as { stateBase64?: string };
+      const stateData = stateRes.json<{ stateBase64?: string }>();
       if (stateData.stateBase64) {
         const buf = new Uint8Array(Buffer.from(stateData.stateBase64, "base64"));
         if (buf.length > 0) {
@@ -533,21 +534,14 @@ export function createYjsDocsManager(deps: {
           userId,
           docIds: Array.from(docSet),
         }));
-        const res = await fetch(
-          `${deps.internalApiUrl}/internal/v1/docs/subscriptions/revalidate`,
-          {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-internal-secret": deps.internalSecret,
-            },
-            body: JSON.stringify({ workspaceId: wsId, checks }),
-          },
-        );
+        const res = await apiClient.postJson("/internal/v1/docs/subscriptions/revalidate", {
+          workspaceId: wsId,
+          checks,
+        });
         if (!res.ok) continue;
-        const data = (await res.json()) as {
+        const data = res.json<{
           rolesByUserDoc?: Record<string, Record<string, DocRole>>;
-        };
+        }>();
         const rolesByUserDoc = data.rolesByUserDoc ?? {};
         for (const room of rooms.values()) {
           if (room.workspaceId !== wsId) continue;
@@ -579,15 +573,14 @@ export function createYjsDocsManager(deps: {
     earlyQueue: RawData[];
     bindLiveHandler: (handler: (data: RawData) => void) => void;
   }): Promise<void> {
-    const aclRes = await fetch(
-      `${deps.internalApiUrl}/internal/v1/docs/${encodeURIComponent(opts.docId)}/acl?workspaceId=${encodeURIComponent(opts.workspaceId)}&userId=${encodeURIComponent(opts.userId)}&wsRole=${encodeURIComponent(opts.wsRole)}`,
-      { headers: { "x-internal-secret": deps.internalSecret } },
+    const aclRes = await apiClient.get(
+      `/internal/v1/docs/${encodeURIComponent(opts.docId)}/acl?workspaceId=${encodeURIComponent(opts.workspaceId)}&userId=${encodeURIComponent(opts.userId)}&wsRole=${encodeURIComponent(opts.wsRole)}`,
     );
     if (!aclRes.ok) {
       opts.ws.close(4003, "FORBIDDEN");
       return;
     }
-    const acl = (await aclRes.json()) as { role: DocRole; displayName?: string };
+    const acl = aclRes.json<{ role: DocRole; displayName?: string }>();
     if (acl.role === "NONE") {
       opts.ws.close(4003, "FORBIDDEN");
       return;
@@ -989,6 +982,7 @@ export function createYjsDocsManager(deps: {
         room.ydoc.destroy();
       }
       rooms.clear();
+      if (ownsApiClient) apiClient.close();
     },
     flushAllAndClose: async () => {
       for (const room of rooms.values()) {
@@ -998,6 +992,7 @@ export function createYjsDocsManager(deps: {
         room.ydoc.destroy();
       }
       rooms.clear();
+      if (ownsApiClient) apiClient.close();
     },
   };
 }

@@ -10,6 +10,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./internal-http": {
+      "types": "./dist/internal-http.d.ts",
+      "import": "./dist/internal-http.js"
+    },
     "./meili-client": {
       "types": "./dist/meili-client.d.ts",
       "import": "./dist/meili-client.js"

@@ -26,6 +26,7 @@
     "test:e2e": "node scripts/run-e2e.mjs",
     "test": "vitest run",
     "audit:deps": "node scripts/check-deps.mjs",
+    "audit:e2e-flaky": "node scripts/report-playwright-flaky.mjs",
     "audit:perf": "node scripts/check-perf-consistency.mjs",
     "audit:docs": "node scripts/check-docs-links.mjs && node scripts/check-perf-consistency.mjs"
   },

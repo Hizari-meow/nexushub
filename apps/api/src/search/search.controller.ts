@@ -32,7 +32,11 @@ export class SearchController {
     let benchBatchMode: SearchBatchMode | undefined;
     let benchMeiliMode: SearchMeiliMode | undefined;
     let emitTimingHeader = false;
-    if (process.env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER === "true") {
+    const nodeEnvMode = (process.env.NODE_ENV ?? "").trim().toLowerCase();
+    if (
+      (nodeEnvMode === "development" || nodeEnvMode === "test") &&
+      process.env.SEARCH_BENCH_ALLOW_SQL_MODE_HEADER === "true"
+    ) {
       const hdr = req.headers["x-bench-sql-mode"];
       if (hdr === "legacy_multi_query" || hdr === "optimized") {
         benchSqlMode = hdr;

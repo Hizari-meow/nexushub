@@ -192,7 +192,6 @@ function buildComposeYaml(
       ALLOWED_WS_ORIGINS: https://bench.nexushub.internal
       CHAT_RATE_LIMIT_MAX: "100000"
       SEARCH_RATE_LIMIT_MAX: "100000"
-      SEARCH_BENCH_ALLOW_SQL_MODE_HEADER: "true"
     networks:
       - gd5_internal
     mem_limit: 512m

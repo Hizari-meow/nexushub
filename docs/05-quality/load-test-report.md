@@ -277,3 +277,21 @@ Mỗi truy vấn được đo xen kẽ trên cùng 60 câu hỏi × 3 vòng (`18
 | **`300` scopes** | **Sau (`node:http noDelay + slim`)** | **`5,91 / 7,45 / 8,58`** (`-83,6%`) | **`20,35 / 24,58 / 28,79`** | **`24,58 / 24,20 / 24,10`** | **`-58,7%`** |
 | **`500` scopes** | Trước (`legacy_fetch_crop`) | `9,27 / 46,29 / 46,84` | `24,89 / 60,31 / 62,92` | `60,00 / 60,52 / 59,12` | — |
 | **`500` scopes** | **Sau (`node:http noDelay + slim`)** | **`6,56 / 7,83 / 8,99`** (`-83,1%`) | **`21,24 / 25,35 / 28,07`** | **`24,73 / 27,21 / 25,03`** | **`-58,0%`** (`~4×` dưới trần `100 ms`) |
+
+### 8.9 Rà soát Mọi Lời gọi HTTP Nội bộ Giữa Container & Chuẩn hoá `InternalHttpClient` (`node:http Keep-Alive + noDelay`, 3 vòng Compose `internal: true`)
+
+- **Kết quả rà soát toàn bộ lời gọi `fetch(...)` giữa container trong repo:**
+  - `apps/gateway/src/gateway-server.ts` (`6` lời gọi tuần tự/lặp sang `api`: `/internal/v1/chat/messages/batch-range` hydrate, `/internal/v1/chat/seq-snapshot`, `/internal/v1/chat/messages/:id`, `/internal/v1/chat/channels/:id/access`, `/internal/v1/chat/messages`, `/internal/v1/chat/subscriptions/revalidate`).
+  - `apps/gateway/src/yjs-docs.ts` (`4` lời gọi sang `api`: `/internal/v1/docs/:id/yjs-updates`, `/state`, `/acl`, `/subscriptions/revalidate`).
+  - `packages/shared/src/meili-client.ts` (`API`/`Worker` -> `Meilisearch`): đã dùng `node:http Keep-Alive + noDelay: true` (nay hợp nhất dùng chung [internal-http.ts](../../packages/shared/src/internal-http.ts) tránh trùng lặp logic socket).
+  - `apps/web/src/app/api/v1/[...path]/route.ts`: proxy BFF chỉ phục vụ local/dev (trên production [Caddyfile.prod](../../deploy/caddy/Caddyfile.prod) chuyển thẳng `/api/v1/*` tới `api:3100`). `apps/api` và `apps/worker` không gọi `fetch()` nội bộ nào ngoài `MeiliHttpClient`.
+  - **Lỗi thật phát hiện khi kiểm chứng Compose:** `gateway-server.ts` trước đây bỏ sót `process.env.INTERNAL_API_URL`, nên trong Docker Compose bị fallback về `http://127.0.0.1:3100`; đã sửa đọc `deps.internalApiUrl ?? process.env.INTERNAL_API_URL ?? http://127.0.0.1:${API_PORT}`.
+- **Môi trường & cấu hình máy đo ([benchmark-compose-net-results.json](./benchmark-compose-net-results.json)):**
+  - Mạng Docker Compose `internal: true` (`0` cổng publish ra host; image production `nexushub/api:prod`, `nexushub/gateway:prod`, `nexushub/worker:prod`, driver chạy trong container `nexushub/gateway:prod` trên cùng mạng `internal: true`).
+  - Host: macOS `24.6.0` (`Intel Core i9-9880H @ 2.30GHz`, `16` cores, `16 GiB` RAM); Docker Linux VM: Docker Desktop `7.0.12-linuxkit` (`x86_64`, `16` vCPU, `7,75 GiB` RAM); giới hạn container: `api` (`1.00` CPU / `768m`), `gateway-legacy` & `gateway-nodelay` (`1.00` CPU / `1024m`), `postgres` (`1.50` CPU / `1024m`), `redis` (`0.50` CPU / `512m`).
+
+| Hạng mục đo (`internal: true`, `3` vòng xen kẽ) | Trước (`fetch` / `undici`) — Trung vị `p50 / p95` (ms) | Sau (`InternalHttpClient node:http Keep-Alive + noDelay`) — Trung vị `p50 / p95` (ms) | Các vòng `p95` (`R1 / R2 / R3`, ms) | Nhận xét |
+| --- | --- | --- | --- | --- |
+| **Hydrate HTTP (`POST /internal/.../batch-range`, `100` lần/vòng)** | `7,00 / 12,38` | **`6,42 / 13,06`** | Trước: `14,13 / 12,38 / 10,80`<br/>Sau: `13,92 / 10,34 / 13,06` | Fastify trả `res.end()` 1 gói TCP nên không bị khựng `+40 ms` như Meilisearch; `node:http Keep-Alive` vẫn hạ `p50` `8,3%` (`7,00 -> 6,42 ms`). |
+| **Revalidate HTTP (`POST /internal/.../revalidate`, `50` lần/vòng)** | `14,06 / 19,65` | **`13,61 / 18,49`** | Trước: `19,65 / 20,01 / 8,99`<br/>Sau: `20,96 / 18,49 / 7,72` | Giảm nhẹ cả `p50` (`-3,2%`) lẫn `p95` (`-5,9%`). |
+| **WS E2E + Gateway->API Hydrate thật (`60` tin/vòng, miss cache)** | `37,05 / 66,10` | **`35,53 / 54,56`** | Trước: `66,10 / 54,78 / 70,32`<br/>Sau: `53,54 / 54,56 / 60,74` | **Giảm `p95` E2E `-17,5%` (`-11,54 ms`)**; `p99` ở cả hai biến thể đạt `64,65..75,22 ms` (giới hạn bởi nhịp poll Outbox). |
